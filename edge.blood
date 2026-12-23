@@ -1,0 +1,354 @@
+// vessel.edge - edge provider ops/outcomes, the deterministic memory provider and the Cloudflare curl provider.
+namespace vessel.edge;
+
+pub const OP_ENSURE_ACCESS: str = "ensure_access"
+pub const OP_ENSURE_ROUTE: str = "ensure_route"
+pub const OP_ENSURE_DNS: str = "ensure_dns"
+pub const OP_REMOVE_ROUTE: str = "remove_route"
+pub const OP_REMOVE_DNS: str = "remove_dns"
+
+pub const CF_API_BASE: str = "https://api.cloudflare.com/client/v4"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EdgeOp {
+    pub kind: str,
+    pub host: str,
+    pub path: str = "/",
+    pub zone: str = "",
+    pub target: str = "",
+    pub project: str = "",
+    pub environment: str = "",
+    pub account_id: str = "",
+    pub zone_id: str = "",
+    pub tunnel_id: str = "",
+    pub service: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EdgeOutcome {
+    pub ok: bool,
+    pub id: str = "",
+    pub error: str = "",
+}
+
+pub fn memory_provider(op: vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome {
+    vessel.edge.EdgeOutcome { ok: true, id: "${op.kind}:${op.host}", error: "" }
+}
+
+pub fn failure(message: str) -> vessel.edge.EdgeOutcome {
+    vessel.edge.EdgeOutcome { ok: false, id: "", error: message.clone() }
+}
+
+pub fn valid_cf_id(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            ()
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Cloudflare API response shapes (unknown fields are ignored by std.Json decoding).
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfError {
+    pub code: u64 = 0u64,
+    pub message: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfErrWrap {
+    pub success: bool = false,
+    pub errors: Vec<vessel.edge.CfError> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfAccessApp {
+    pub id: str = "",
+    pub name: str = "",
+    pub domain: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfAccessApps {
+    pub success: bool = false,
+    pub errors: Vec<vessel.edge.CfError> = [],
+    pub result: Vec<vessel.edge.CfAccessApp> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfAccessAppResult {
+    pub success: bool = false,
+    pub errors: Vec<vessel.edge.CfError> = [],
+    pub result: vessel.edge.CfAccessApp = vessel.edge.CfAccessApp {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfPolicy {
+    pub id: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfPolicies {
+    pub success: bool = false,
+    pub errors: Vec<vessel.edge.CfError> = [],
+    pub result: Vec<vessel.edge.CfPolicy> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfDnsRecord {
+    pub id: str = "",
+    pub name: str = "",
+    pub content: str = "",
+    pub proxied: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfDnsList {
+    pub success: bool = false,
+    pub errors: Vec<vessel.edge.CfError> = [],
+    pub result: Vec<vessel.edge.CfDnsRecord> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfDnsCreate {
+    pub success: bool = false,
+    pub errors: Vec<vessel.edge.CfError> = [],
+    pub result: vessel.edge.CfDnsRecord = vessel.edge.CfDnsRecord {},
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CfReply {
+    pub ok: bool = false,
+    pub body: str = "",
+    pub error: str = "",
+}
+
+/// Builds the fixed-argv curl invocation for the Cloudflare API.
+/// The API token lives in the curl config file (`--config`), never in argv or payloads.
+pub fn cf_curl_spec(config_path: str, method: str, url: str, body: str) -> vessel.exec.RunSpec {
+    let argv: Vec<str> = ["curl", "--config", config_path.clone(), "--proto", "=https", "--silent", "--show-error", "--fail-with-body", "--max-time", "20", "--request", method.clone(), "--url", url.clone(), "--header", "Content-Type: application/json"]
+    if body.len() > 0u64 {
+        argv.push("--data-binary")
+        argv.push(body.clone())
+    }
+    vessel.exec.RunSpec { argv, timeout_ns: 25_000_000_000u64 }
+}
+
+priv fn cf_error_text(errors: Vec<vessel.edge.CfError>, fallback: str) -> str {
+    if errors.len() > 0u64 {
+        let first: vessel.edge.CfError = errors.get_cloned(0u64) ?? vessel.edge.CfError {}
+        return "${first.code}: ${first.message}"
+    }
+    fallback.clone()
+}
+
+priv fn cf_call(method: str, url: str, body: str, config_path: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.CfReply {
+    let res: vessel.exec.RunResult = run(vessel.edge.cf_curl_spec(config_path.clone(), method.clone(), url.clone(), body.clone()))
+    if res.ok {
+        return vessel.edge.CfReply { ok: true, body: res.stdout.clone(), error: "" }
+    }
+    let detail: str = vessel.deploy.clip(res.stderr.clone(), 512u64)
+    let reason: str = if res.timed_out { "curl timed out" } else if res.error.len() > 0u64 { res.error.clone() } else { "curl exit ${res.exit_code}" }
+    vessel.edge.CfReply { ok: false, body: res.stdout.clone(), error: "${reason}: ${detail}" }
+}
+
+/// Cloudflare edge provider.
+///
+/// * `ensure_access` looks up (or creates) the Access application for the host, then ensures at
+///   least one Access policy exists (allow authenticated users) so the host is never left
+///   unprotected behind an empty app.
+/// * `ensure_dns` creates/reuses the proxied CNAME `<host>` to `<tunnel_id>.cfargotunnel.com`;
+///   existing records that do not match are reported as conflicts and never overwritten.
+/// * `remove_dns` deletes only a record whose content matches this server's tunnel target.
+/// * `ensure_route`/`remove_route` are local no-ops here: Compose publishes loopback-only ports
+///   and the cloudflared ingress mapping is expected to be pre-provisioned for the host.
+///
+/// All requests go through `run` (fixed-argv curl). The API token is read from `--config`.
+pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.EdgeOutcome {
+    if config_path.len() == 0u64 {
+        return vessel.edge.failure("cloudflare provider needs a curl config path (--cloudflare-config)")
+    }
+    if !vessel.model.valid_hostname(op.host.clone()) {
+        return vessel.edge.failure("cloudflare provider: invalid route host")
+    }
+
+    if op.kind == vessel.edge.OP_ENSURE_ACCESS {
+        if !vessel.edge.valid_cf_id(op.account_id.clone()) {
+            return vessel.edge.failure("cloudflare ensure_access needs a valid account id (inventory zone.account)")
+        }
+        let apps_url: str = "${vessel.edge.CF_API_BASE}/accounts/${op.account_id}/access/apps"
+        let list_url: str = "${apps_url}?domain=${op.host}"
+        let listed: vessel.edge.CfReply = vessel.edge.cf_call("GET", list_url, "", config_path.clone(), run)
+        if !listed.ok {
+            return vessel.edge.failure("cloudflare ensure_access: ${listed.error}")
+        }
+        let apps: vessel.edge.CfAccessApps = match vessel.model.decode_json<vessel.edge.CfAccessApps>(listed.body.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return vessel.edge.failure("cloudflare ensure_access: invalid response"),
+        }
+        if !apps.success {
+            let msg: str = vessel.edge.cf_error_text(apps.errors.clone(), "cloudflare ensure_access failed")
+            return vessel.edge.failure(msg)
+        }
+        let app_id: str = ""
+        if apps.result.len() > 0u64 {
+            let first_app: vessel.edge.CfAccessApp = apps.result.get_cloned(0u64) ?? vessel.edge.CfAccessApp {}
+            app_id = first_app.id.clone()
+        } else {
+            let body: str = "{\"name\":\"${op.host}\",\"domain\":\"${op.host}\",\"type\":\"self_hosted\",\"session_duration\":\"24h\"}"
+            let created: vessel.edge.CfReply = vessel.edge.cf_call("POST", apps_url.clone(), body, config_path.clone(), run)
+            if !created.ok {
+                return vessel.edge.failure("cloudflare ensure_access create: ${created.error}")
+            }
+            let app_res: vessel.edge.CfAccessAppResult = match vessel.model.decode_json<vessel.edge.CfAccessAppResult>(created.body.clone()) {
+                Result.Ok(v) => v,
+                Result.Err(_) => return vessel.edge.failure("cloudflare ensure_access create: invalid response"),
+            }
+            if !app_res.success {
+                let msg: str = vessel.edge.cf_error_text(app_res.errors.clone(), "cloudflare ensure_access create failed")
+                return vessel.edge.failure(msg)
+            }
+            app_id = app_res.result.id.clone()
+        }
+        if app_id.len() == 0u64 {
+            return vessel.edge.failure("cloudflare ensure_access: missing application id")
+        }
+        let pol_url: str = "${apps_url}/${app_id}/policies"
+        let pol_listed: vessel.edge.CfReply = vessel.edge.cf_call("GET", pol_url.clone(), "", config_path.clone(), run)
+        if !pol_listed.ok {
+            return vessel.edge.failure("cloudflare ensure_access policies: ${pol_listed.error}")
+        }
+        let policies: vessel.edge.CfPolicies = match vessel.model.decode_json<vessel.edge.CfPolicies>(pol_listed.body.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return vessel.edge.failure("cloudflare ensure_access policies: invalid response"),
+        }
+        if !policies.success {
+            let msg: str = vessel.edge.cf_error_text(policies.errors.clone(), "cloudflare ensure_access policies failed")
+            return vessel.edge.failure(msg)
+        }
+        if policies.result.len() == 0u64 {
+            let body: str = r#"{"name":"vessel-allow-authenticated","decision":"allow","include":[{"everyone":{}}],"precedence":1}"#
+            let pol_created: vessel.edge.CfReply = vessel.edge.cf_call("POST", pol_url.clone(), body, config_path.clone(), run)
+            if !pol_created.ok {
+                return vessel.edge.failure("cloudflare ensure_access policy: ${pol_created.error}")
+            }
+            let wrap: vessel.edge.CfErrWrap = match vessel.model.decode_json<vessel.edge.CfErrWrap>(pol_created.body.clone()) {
+                Result.Ok(v) => v,
+                Result.Err(_) => return vessel.edge.failure("cloudflare ensure_access policy: invalid response"),
+            }
+            if !wrap.success {
+                let msg: str = vessel.edge.cf_error_text(wrap.errors.clone(), "cloudflare ensure_access policy failed")
+                return vessel.edge.failure(msg)
+            }
+        }
+        return vessel.edge.EdgeOutcome { ok: true, id: app_id.clone(), error: "" }
+    }
+
+    if op.kind == vessel.edge.OP_ENSURE_ROUTE {
+        return vessel.edge.EdgeOutcome { ok: true, id: "local:${op.host}", error: "" }
+    }
+
+    if op.kind == vessel.edge.OP_ENSURE_DNS {
+        if !vessel.edge.valid_cf_id(op.zone_id.clone()) {
+            return vessel.edge.failure("cloudflare ensure_dns needs a valid zone_id in inventory zone.zone_id")
+        }
+        if !vessel.edge.valid_cf_id(op.tunnel_id.clone()) {
+            return vessel.edge.failure("cloudflare ensure_dns needs a valid tunnel_id in inventory server.tunnel_id")
+        }
+        let target: str = "${op.tunnel_id}.cfargotunnel.com"
+        let zone_url: str = "${vessel.edge.CF_API_BASE}/zones/${op.zone_id}/dns_records"
+        let list_url: str = "${zone_url}?type=CNAME&name=${op.host}"
+        let listed: vessel.edge.CfReply = vessel.edge.cf_call("GET", list_url, "", config_path.clone(), run)
+        if !listed.ok {
+            return vessel.edge.failure("cloudflare ensure_dns: ${listed.error}")
+        }
+        let recs: vessel.edge.CfDnsList = match vessel.model.decode_json<vessel.edge.CfDnsList>(listed.body.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return vessel.edge.failure("cloudflare ensure_dns: invalid response"),
+        }
+        if !recs.success {
+            let msg: str = vessel.edge.cf_error_text(recs.errors.clone(), "cloudflare ensure_dns failed")
+            return vessel.edge.failure(msg)
+        }
+        if recs.result.len() > 0u64 {
+            let rec: vessel.edge.CfDnsRecord = recs.result.get_cloned(0u64) ?? vessel.edge.CfDnsRecord {}
+            if rec.content == target && rec.proxied {
+                return vessel.edge.EdgeOutcome { ok: true, id: rec.id.clone(), error: "" }
+            }
+            return vessel.edge.failure("cloudflare ensure_dns: existing DNS record for '${op.host}' is not managed by Vessel")
+        }
+        let body: str = "{\"type\":\"CNAME\",\"name\":\"${op.host}\",\"content\":\"${target}\",\"proxied\":true}"
+        let created: vessel.edge.CfReply = vessel.edge.cf_call("POST", zone_url, body, config_path.clone(), run)
+        if !created.ok {
+            return vessel.edge.failure("cloudflare ensure_dns create: ${created.error}")
+        }
+        let rec_res: vessel.edge.CfDnsCreate = match vessel.model.decode_json<vessel.edge.CfDnsCreate>(created.body.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return vessel.edge.failure("cloudflare ensure_dns create: invalid response"),
+        }
+        if !rec_res.success {
+            let msg: str = vessel.edge.cf_error_text(rec_res.errors.clone(), "cloudflare ensure_dns create failed")
+            return vessel.edge.failure(msg)
+        }
+        if rec_res.result.id.len() == 0u64 {
+            return vessel.edge.failure("cloudflare ensure_dns: missing record id")
+        }
+        return vessel.edge.EdgeOutcome { ok: true, id: rec_res.result.id.clone(), error: "" }
+    }
+
+    if op.kind == vessel.edge.OP_REMOVE_DNS {
+        if !vessel.edge.valid_cf_id(op.zone_id.clone()) {
+            return vessel.edge.failure("cloudflare remove_dns needs a valid zone_id in inventory zone.zone_id")
+        }
+        if !vessel.edge.valid_cf_id(op.tunnel_id.clone()) {
+            return vessel.edge.failure("cloudflare remove_dns needs a valid tunnel_id in inventory server.tunnel_id")
+        }
+        let target: str = "${op.tunnel_id}.cfargotunnel.com"
+        let zone_url: str = "${vessel.edge.CF_API_BASE}/zones/${op.zone_id}/dns_records"
+        let list_url: str = "${zone_url}?type=CNAME&name=${op.host}"
+        let listed: vessel.edge.CfReply = vessel.edge.cf_call("GET", list_url, "", config_path.clone(), run)
+        if !listed.ok {
+            return vessel.edge.failure("cloudflare remove_dns: ${listed.error}")
+        }
+        let recs: vessel.edge.CfDnsList = match vessel.model.decode_json<vessel.edge.CfDnsList>(listed.body.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return vessel.edge.failure("cloudflare remove_dns: invalid response"),
+        }
+        if !recs.success {
+            let msg: str = vessel.edge.cf_error_text(recs.errors.clone(), "cloudflare remove_dns failed")
+            return vessel.edge.failure(msg)
+        }
+        if recs.result.len() == 0u64 {
+            return vessel.edge.EdgeOutcome { ok: true, id: "", error: "" }
+        }
+        let rec: vessel.edge.CfDnsRecord = recs.result.get_cloned(0u64) ?? vessel.edge.CfDnsRecord {}
+        if rec.content != target {
+            return vessel.edge.failure("cloudflare remove_dns: refusing to delete DNS record for '${op.host}' not managed by Vessel")
+        }
+        let del_url: str = "${zone_url}/${rec.id}"
+        let deleted: vessel.edge.CfReply = vessel.edge.cf_call("DELETE", del_url, "", config_path.clone(), run)
+        if !deleted.ok {
+            return vessel.edge.failure("cloudflare remove_dns: ${deleted.error}")
+        }
+        let wrap: vessel.edge.CfErrWrap = match vessel.model.decode_json<vessel.edge.CfErrWrap>(deleted.body.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return vessel.edge.failure("cloudflare remove_dns: invalid response"),
+        }
+        if !wrap.success {
+            let msg: str = vessel.edge.cf_error_text(wrap.errors.clone(), "cloudflare remove_dns failed")
+            return vessel.edge.failure(msg)
+        }
+        return vessel.edge.EdgeOutcome { ok: true, id: rec.id.clone(), error: "" }
+    }
+
+    if op.kind == vessel.edge.OP_REMOVE_ROUTE {
+        return vessel.edge.EdgeOutcome { ok: true, id: "", error: "" }
+    }
+
+    vessel.edge.failure("unsupported edge op '${op.kind}'")
+}

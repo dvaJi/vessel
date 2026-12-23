@@ -1,0 +1,108 @@
+// Tests for vessel.fleet inventory editing, zone matching and fleet status.
+namespace vessel.tests.fleet;
+
+fn transport_mixed(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let host: str = spec.argv.get_cloned(7u64) ?? ""
+    if host == "ssh-home.example.net" {
+        vessel.exec.RunResult { ok: false, timed_out: true, error: "timeout" }
+    } else {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: r#"{"servers":1}"# }
+    }
+}
+
+test "inventory server and zone edits validate and persist" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let inv = vessel.model.Inventory {}
+        let inv1 = vessel.fleet.add_server(inv, "hel-1", "ssh-hel.example.net", "arm64", ["hetzner"])?
+        assert inv1.servers.len() == 1u64
+        assert inv1.servers[0].alias == "hel-1"
+        assert inv1.servers[0].arch == "arm64"
+        let inv2 = vessel.fleet.add_server(inv1, "home-1", "ssh-home.example.net", "amd64", [])?
+        assert inv2.servers.len() == 2u64
+        let inv3 = vessel.fleet.add_server(inv2, "hel-1", "ssh-hel2.example.net", "arm64", [])?
+        assert inv3.servers.len() == 2u64
+        assert inv3.servers[0].ssh == "ssh-hel2.example.net"
+
+        let bad_alias: bool = try {
+            let _ = vessel.fleet.add_server(inv3.clone(), "Bad_Alias!", "ssh.example.net", "amd64", [])?
+            true
+        } catch { _ => false }
+        assert !bad_alias
+        let bad_ssh: bool = try {
+            let _ = vessel.fleet.add_server(inv3.clone(), "ok", "-oProxyCommand=evil", "amd64", [])?
+            true
+        } catch { _ => false }
+        assert !bad_ssh
+        let bad_arch: bool = try {
+            let _ = vessel.fleet.add_server(inv3.clone(), "ok", "ssh.example.net", "sparc", [])?
+            true
+        } catch { _ => false }
+        assert !bad_arch
+
+        let zoned = vessel.fleet.add_zone(inv3, "example.com", "acct-1")?
+        assert zoned.zones.len() == 1u64
+        vessel.fleet.write_inventory("inventory.json", zoned.clone())?
+        let back = vessel.fleet.read_inventory("inventory.json")?
+        assert back.servers.len() == 2u64
+        assert back.zones.len() == 1u64
+        let missing = vessel.fleet.read_inventory("nope.json")?
+        assert missing.servers.len() == 0u64
+    }
+}
+
+test "zones match the longest suffix" {
+    let inv = vessel.model.Inventory {
+        zones: [vessel.model.ZoneSpec { name: "example.com" }, vessel.model.ZoneSpec { name: "sub.example.com" }],
+    }
+    let a = vessel.model.zone_for_host(inv.clone(), "api.sub.example.com")
+    match a {
+        Option.Some(z) => assert z.name == "sub.example.com",
+        Option.None => assert false,
+    }
+    let b = vessel.model.zone_for_host(inv.clone(), "api.example.com")
+    match b {
+        Option.Some(z) => assert z.name == "example.com",
+        Option.None => assert false,
+    }
+    assert (vessel.model.zone_for_host(inv, "api.other.org") is .None)
+}
+
+test "fleet status returns partial results and marks unreachable servers unknown" {
+    let inv = vessel.model.Inventory {
+        servers: [
+            vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", arch: "arm64" },
+            vessel.model.ServerSpec { alias: "home-1", ssh: "ssh-home.example.net", arch: "amd64" },
+        ],
+    }
+    let st = vessel.fleet.status(inv, { spec => transport_mixed(spec) })
+    assert st.partial
+    assert st.servers.len() == 2u64
+    assert st.servers[0].alias == "hel-1"
+    assert st.servers[0].status == "online"
+    assert st.servers[1].alias == "home-1"
+    assert st.servers[1].status == "unknown"
+    assert st.servers[1].detail == "timeout"
+}
+
+test "ssh status argv is fixed and carries host key checking" {
+    let spec = vessel.exec.ssh_status("ssh-hel.example.net")
+    assert spec.argv.len() == 10u64
+    assert spec.argv[0] == "ssh"
+    assert spec.argv[1] == "-o"
+    assert spec.argv[2] == "BatchMode=yes"
+    assert spec.argv[6] == "StrictHostKeyChecking=yes"
+    assert spec.argv[7] == "ssh-hel.example.net"
+    assert spec.argv[8] == "vessel"
+    assert spec.argv[9] == "status"
+    assert spec.timeout_ns > 0u64
+
+    let pull = vessel.exec.compose_pull("/state/compose.yaml")
+    assert pull.argv.len() == 5u64
+    assert pull.argv[0] == "docker"
+    assert pull.argv[1] == "compose"
+    assert pull.argv[4] == "pull"
+
+    let probe = vessel.exec.probe(8080u64, "/health")
+    assert probe.argv[0] == "curl"
+    assert probe.argv[4] == "http://127.0.0.1:8080/health"
+}

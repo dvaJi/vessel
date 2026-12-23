@@ -1,0 +1,89 @@
+// vessel.exec - process execution abstraction and fixed-argv builders for docker compose, curl probes and ssh status.
+namespace vessel.exec;
+
+@derive(std.Json, std.Eq)
+pub struct RunSpec {
+    pub argv: Vec<str>,
+    pub cwd: str = "",
+    pub timeout_ns: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RunResult {
+    pub ok: bool = false,
+    pub exit_code: i64 = -1,
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub timed_out: bool = false,
+    pub error: str = "",
+}
+
+pub fn live_run(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Process } {
+    let argv: Vec<str> = spec.argv.clone()
+    if argv.len() == 0u64 {
+        return vessel.exec.RunResult { error: "empty argv" }
+    }
+    let cmd: std.sys.Command = std.sys.command(argv[0].clone())
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+    }
+    if spec.cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, spec.cwd.clone())
+    }
+    if spec.timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, spec.timeout_ns)
+    }
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        let code: i64 = match out.status {
+            std.sys.Exit.Code { code } => code.to_i64(),
+            _ => -1i64,
+        }
+        vessel.exec.RunResult {
+            ok: code == 0i64,
+            exit_code: code,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+            timed_out: out.timed_out,
+            error: "",
+        }
+    } catch {
+        e => vessel.exec.RunResult {
+            ok: false,
+            exit_code: -1i64,
+            stdout: "",
+            stderr: "",
+            timed_out: e.kind is std.sys.IoKind.TimedOut,
+            error: "process error",
+        },
+    }
+}
+
+pub fn compose_pull(compose_path: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["docker", "compose", "-f", compose_path.clone(), "pull"],
+        timeout_ns: 600_000_000_000u64,
+    }
+}
+
+pub fn compose_up(compose_path: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["docker", "compose", "-f", compose_path.clone(), "up", "-d"],
+        timeout_ns: 300_000_000_000u64,
+    }
+}
+
+pub fn probe(port: u64, path: str) -> vessel.exec.RunSpec {
+    let url: str = "http://127.0.0.1:${port}${path}"
+    vessel.exec.RunSpec {
+        argv: ["curl", "-fsS", "--max-time", "3", url],
+        timeout_ns: 8_000_000_000u64,
+    }
+}
+
+pub fn ssh_status(ssh_host: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", ssh_host.clone(), "vessel", "status"],
+        timeout_ns: 15_000_000_000u64,
+    }
+}

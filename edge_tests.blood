@@ -1,0 +1,190 @@
+// Tests for vessel.edge Cloudflare adapter (fake runner) and fixed-argv curl construction.
+namespace vessel.tests.edge;
+
+priv fn arg_after(spec: vessel.exec.RunSpec, flag: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < spec.argv.len() {
+        if (spec.argv.get_cloned(i) ?? "") == flag {
+            return spec.argv.get_cloned(i + 1u64) ?? ""
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn json_out(body: str) -> vessel.exec.RunResult {
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: body.clone() }
+}
+
+fn cf_fake_new(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let url: str = vessel.tests.edge.arg_after(spec.clone(), "--url")
+    let method: str = vessel.tests.edge.arg_after(spec, "--request")
+    if method == "GET" && url.contains("/access/apps?domain=") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[]}"#) }
+    if method == "POST" && url.ends_with("/access/apps") { return vessel.tests.edge.json_out(r#"{"success":true,"result":{"id":"app-1","name":"api.example.com","domain":"api.example.com"}}"#) }
+    if method == "GET" && url.ends_with("/policies") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[]}"#) }
+    if method == "POST" && url.ends_with("/policies") { return vessel.tests.edge.json_out(r#"{"success":true,"result":{"id":"pol-1"}}"#) }
+    if method == "GET" && url.contains("/dns_records?type=CNAME") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[]}"#) }
+    if method == "POST" && url.ends_with("/dns_records") { return vessel.tests.edge.json_out(r#"{"success":true,"result":{"id":"dns-1","name":"api.example.com","content":"tun-1.cfargotunnel.com","proxied":true}}"#) }
+    vessel.tests.edge.json_out(r#"{"success":true,"result":{}}"#)
+}
+
+fn cf_fake_existing(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let url: str = vessel.tests.edge.arg_after(spec.clone(), "--url")
+    let method: str = vessel.tests.edge.arg_after(spec, "--request")
+    if method == "GET" && url.contains("/access/apps?domain=") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[{"id":"app-existing","name":"api.example.com","domain":"api.example.com"}]}"#) }
+    if method == "GET" && url.ends_with("/policies") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[{"id":"pol-existing"}]}"#) }
+    if method == "GET" && url.contains("/dns_records?type=CNAME") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[{"id":"dns-ex","name":"api.example.com","content":"tun-1.cfargotunnel.com","proxied":true}]}"#) }
+    vessel.tests.edge.json_out(r#"{"success":true,"result":{}}"#)
+}
+
+fn cf_fake_conflict(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let url: str = vessel.tests.edge.arg_after(spec.clone(), "--url")
+    let method: str = vessel.tests.edge.arg_after(spec, "--request")
+    if method == "GET" && url.contains("/dns_records?type=CNAME") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[{"id":"dns-other","name":"api.example.com","content":"other.example.net","proxied":true}]}"#) }
+    vessel.tests.edge.json_out(r#"{"success":true,"result":{}}"#)
+}
+
+fn cf_fake_fail(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let _ = spec
+    vessel.exec.RunResult { ok: false, exit_code: 6i64, stderr: "Could not resolve host: api.cloudflare.com" }
+}
+
+fn access_op() -> vessel.edge.EdgeOp {
+    vessel.edge.EdgeOp {
+        kind: vessel.edge.OP_ENSURE_ACCESS,
+        host: "api.example.com",
+        zone: "example.com",
+        target: "api",
+        project: "shop",
+        environment: "production",
+        account_id: "acct-1",
+        zone_id: "zone-1",
+        tunnel_id: "tun-1",
+    }
+}
+
+fn dns_op(kind: str) -> vessel.edge.EdgeOp {
+    vessel.edge.EdgeOp {
+        kind: kind.clone(),
+        host: "api.example.com",
+        zone: "example.com",
+        target: "hel-1",
+        project: "shop",
+        environment: "production",
+        account_id: "acct-1",
+        zone_id: "zone-1",
+        tunnel_id: "tun-1",
+        service: "http://127.0.0.1:18080",
+    }
+}
+
+test "cloudflare curl argv keeps the token in --config and forces https" {
+    let spec = vessel.edge.cf_curl_spec("/etc/vessel/cloudflare-curl.conf", "GET", "https://api.cloudflare.com/client/v4/zones/z1/dns_records", "")
+    assert spec.argv[0] == "curl"
+    let joined: str = std.text.join(spec.argv.clone(), " ")
+    assert joined.contains("--config /etc/vessel/cloudflare-curl.conf")
+    assert joined.contains("--proto =https")
+    assert joined.contains("--request GET")
+    assert joined.contains("https://api.cloudflare.com/client/v4/zones/z1/dns_records")
+    assert !joined.contains("Authorization")
+    assert !joined.contains("--data-binary")
+    let with_body = vessel.edge.cf_curl_spec("/etc/vessel/cloudflare-curl.conf", "POST", "https://api.cloudflare.com/client/v4/x", "{\"name\":\"api.example.com\"}")
+    let joined_body: str = std.text.join(with_body.argv.clone(), " ")
+    assert joined_body.contains("--data-binary {\"name\":\"api.example.com\"}")
+    assert joined_body.contains("--request POST")
+    assert vessel.edge.valid_cf_id("acct-123_x")
+    assert !vessel.edge.valid_cf_id("")
+    assert !vessel.edge.valid_cf_id("../zones")
+    assert !vessel.edge.valid_cf_id("bad id")
+}
+
+test "cloudflare ensure_access creates app and policy, or reuses existing ones" {
+    let created = vessel.edge.cloudflare_op(access_op(), "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
+    assert created.ok
+    assert created.id == "app-1"
+    let existing = vessel.edge.cloudflare_op(access_op(), "/etc/vessel/cf.conf", { spec => cf_fake_existing(spec) })
+    assert existing.ok
+    assert existing.id == "app-existing"
+}
+
+test "cloudflare ensure_dns creates, reuses, or refuses conflicting records" {
+    let created = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_ENSURE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
+    assert created.ok
+    assert created.id == "dns-1"
+    let reused = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_ENSURE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_existing(spec) })
+    assert reused.ok
+    assert reused.id == "dns-ex"
+    let conflict = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_ENSURE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_conflict(spec) })
+    assert !conflict.ok
+    assert conflict.error.contains("not managed by Vessel")
+}
+
+test "cloudflare remove_dns deletes only managed records" {
+    let unmanaged = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_REMOVE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_conflict(spec) })
+    assert !unmanaged.ok
+    assert unmanaged.error.contains("refusing to delete")
+    let managed = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_REMOVE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_existing(spec) })
+    assert managed.ok
+    assert managed.id == "dns-ex"
+    let missing = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_REMOVE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
+    assert missing.ok
+    assert missing.id == ""
+    let route = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_REMOVE_ROUTE), "/etc/vessel/cf.conf", { spec => cf_fake_fail(spec) })
+    assert route.ok
+}
+
+test "cloudflare provider reports config, inventory metadata and transport errors" {
+    let no_config = vessel.edge.cloudflare_op(access_op(), "", { spec => cf_fake_new(spec) })
+    assert !no_config.ok
+    assert no_config.error.contains("curl config path")
+    let base = access_op()
+    let no_account: vessel.edge.EdgeOp = vessel.edge.EdgeOp {
+        kind: base.kind.clone(),
+        host: base.host.clone(),
+        zone: base.zone.clone(),
+        target: base.target.clone(),
+        project: base.project.clone(),
+        environment: base.environment.clone(),
+        account_id: "",
+        zone_id: base.zone_id.clone(),
+        tunnel_id: base.tunnel_id.clone(),
+    }
+    let missing_account = vessel.edge.cloudflare_op(no_account, "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
+    assert !missing_account.ok
+    assert missing_account.error.contains("account id")
+    let dbase = dns_op(vessel.edge.OP_ENSURE_DNS)
+    let no_zone: vessel.edge.EdgeOp = vessel.edge.EdgeOp {
+        kind: dbase.kind.clone(),
+        host: dbase.host.clone(),
+        zone: dbase.zone.clone(),
+        target: dbase.target.clone(),
+        project: dbase.project.clone(),
+        environment: dbase.environment.clone(),
+        account_id: dbase.account_id.clone(),
+        zone_id: "",
+        tunnel_id: dbase.tunnel_id.clone(),
+    }
+    let missing_zone = vessel.edge.cloudflare_op(no_zone, "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
+    assert !missing_zone.ok
+    assert missing_zone.error.contains("zone_id")
+    let no_tunnel: vessel.edge.EdgeOp = vessel.edge.EdgeOp {
+        kind: dbase.kind.clone(),
+        host: dbase.host.clone(),
+        zone: dbase.zone.clone(),
+        target: dbase.target.clone(),
+        project: dbase.project.clone(),
+        environment: dbase.environment.clone(),
+        account_id: dbase.account_id.clone(),
+        zone_id: dbase.zone_id.clone(),
+        tunnel_id: "",
+    }
+    let missing_tunnel = vessel.edge.cloudflare_op(no_tunnel, "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
+    assert !missing_tunnel.ok
+    assert missing_tunnel.error.contains("tunnel_id")
+    let transport = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_ENSURE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_fail(spec) })
+    assert !transport.ok
+    assert transport.error.contains("curl exit 6")
+    assert transport.error.contains("Could not resolve host")
+    let unknown = vessel.edge.cloudflare_op(dns_op("wat"), "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
+    assert !unknown.ok
+}

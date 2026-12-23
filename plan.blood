@@ -1,0 +1,303 @@
+// vessel.plan - plan creation (validation + hashing + expiry) and apply (ordered route provisioning with compensation).
+namespace vessel.plan;
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreatePlanRequest {
+    pub manifest: vessel.model.Manifest,
+    pub inventory: vessel.model.Inventory,
+    pub server: str = "",
+    pub ttl_s: i64 = 3600i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreatePlanResult {
+    pub plan_id: i64,
+    pub hash: str,
+    pub generation: i64,
+    pub expires_at: i64,
+    pub actions: Vec<vessel.model.PlanAction>,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct ApplyRequest {
+    pub plan_id: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApplyResult {
+    pub plan_id: i64,
+    pub server: str,
+    pub generation: i64,
+    pub routes: Vec<vessel.store.RouteRow>,
+}
+
+pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role, "plan.create") {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot create plans" }
+    }
+    let m: vessel.model.Manifest = req.manifest.clone()
+    if role == vessel.policy.ROLE_DEPLOYMENT_AGENT && m.environment == "production" {
+        fail vessel.err.VError.Forbidden { message: "deployment agents cannot plan production changes" }
+    }
+    let target: str = if req.server.len() > 0u64 { req.server.clone() } else { m.destination.clone() }
+    if target != m.destination {
+        fail vessel.err.VError.BadRequest { message: "server '${target}' does not match manifest destination '${m.destination}'" }
+    }
+    let inv: vessel.model.Inventory = req.inventory.clone()
+    let issues: Vec<str> = vessel.model.validate_manifest(m.clone(), inv.clone())
+    if issues.len() > 0u64 {
+        fail vessel.err.VError.BadRequest { message: std.text.join(issues, "; ") }
+    }
+    let tunnel_id: str = match vessel.model.find_server(inv.clone(), target.clone()) {
+        Option.Some(srv) => {
+            vessel.store.register_server(target.clone(), srv.ssh.clone(), srv.arch.clone())?
+            srv.tunnel_id.clone()
+        }
+        Option.None => fail vessel.err.VError.BadRequest { message: "destination '${target}' is not in the inventory" },
+    }
+    let generation: i64 = vessel.store.server_generation(target.clone())?
+    let workloads: Vec<vessel.model.WorkloadSpec> = m.workloads.clone()
+    let actions: Vec<vessel.model.PlanAction> = []
+    let plan_routes: Vec<vessel.model.PlanRoute> = []
+
+    for w in workloads {
+        let wname: str = w.name.clone()
+        let wport: u64 = w.port
+        let whost_port: u64 = w.host_port
+        actions.push(vessel.model.PlanAction { kind: "placement", target: wname.clone(), detail: "place on ${target}" })
+        let routes: Vec<vessel.model.RouteSpec> = w.routes.clone()
+        for r in routes {
+            let host: str = r.host.clone()
+            let existing = vessel.store.get_route(host.clone())?
+            let skip: bool = match existing {
+                Option.Some(row) => {
+                    if row.project != m.project || row.environment != m.environment || row.workload != wname || row.server != target {
+                        fail vessel.err.VError.Conflict { message: "route '${host}' is already owned by another placement" }
+                    }
+                    if row.path != r.path || row.exposure != r.exposure {
+                        fail vessel.err.VError.Conflict { message: "route '${host}' exists with different settings; create an explicit change instead" }
+                    }
+                    row.state == "active"
+                }
+                Option.None => false,
+            }
+            if !skip {
+                let zone_obj: vessel.model.ZoneSpec = match vessel.model.zone_for_host(inv.clone(), host.clone()) {
+                    Option.Some(z) => z.clone(),
+                    Option.None => vessel.model.ZoneSpec { name: "" },
+                }
+                let zone_name: str = zone_obj.name.clone()
+                if r.exposure == vessel.model.EXPOSURE_ACCESS {
+                    actions.push(vessel.model.PlanAction { kind: "access", target: host.clone(), detail: "provision Access protection before DNS for ${wname}" })
+                }
+                actions.push(vessel.model.PlanAction { kind: "route", target: host.clone(), detail: "${r.exposure} route to ${wname}:${wport} in zone ${zone_name}" })
+                let hp: u64 = if whost_port != 0u64 { whost_port } else { wport }
+                plan_routes.push(vessel.model.PlanRoute {
+                    host: host.clone(),
+                    path: r.path.clone(),
+                    exposure: r.exposure.clone(),
+                    workload: wname.clone(),
+                    zone: zone_name.clone(),
+                    port: wport,
+                    host_port: hp,
+                    account_id: zone_obj.account.clone(),
+                    zone_id: zone_obj.zone_id.clone(),
+                    tunnel_id: tunnel_id.clone(),
+                })
+            }
+        }
+    }
+
+    let manifest_text: str = std.json.encode(m.clone())
+    let hash_u: u64 = vessel.model.fnv1a("${manifest_text}|${target}|${generation}")
+    let hash: str = "${hash_u}"
+    let payload: vessel.model.PlanPayload = vessel.model.PlanPayload {
+        server: target.clone(),
+        project: m.project.clone(),
+        environment: m.environment.clone(),
+        generation,
+        manifest_hash: hash.clone(),
+        workloads: m.workloads.clone(),
+        routes: plan_routes.clone(),
+        actions: actions.clone(),
+    }
+    let payload_json: str = std.json.encode(payload)
+    let created_at: i64 = vessel.store.now_ns()
+    let expires_at: i64 = created_at + req.ttl_s * 1_000_000_000i64
+    let plan_id: i64 = vessel.store.insert_plan(target.clone(), generation, hash.clone(), payload_json, created_at, expires_at)?
+    vessel.store.insert_event(created_at, principal.clone(), role.clone(), "plan.create", target.clone(), "ok", hash.clone())?
+    vessel.plan.CreatePlanResult { plan_id, hash, generation, expires_at, actions }
+}
+
+pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> ApplyResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role, "apply") {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot apply plans" }
+    }
+    let plan_opt = vessel.store.get_plan(req.plan_id)?
+    let plan = match plan_opt {
+        Option.Some(p) => p,
+        Option.None => fail vessel.err.VError.NotFound { what: "plan ${req.plan_id}" },
+    }
+    if plan.state != "pending" {
+        fail vessel.err.VError.Conflict { message: "plan ${plan.id} is ${plan.state}, not pending" }
+    }
+    let now: i64 = vessel.store.now_ns()
+    if now > plan.expires_at {
+        vessel.store.set_plan_state(plan.id, "expired")?
+        fail vessel.err.VError.Conflict { message: "plan ${plan.id} has expired; create a new plan" }
+    }
+    let payload: vessel.model.PlanPayload = match vessel.model.decode_json<vessel.model.PlanPayload>(plan.payload.clone()) {
+        Result.Ok(p) => p,
+        Result.Err(e) => fail e,
+    }
+    let current: i64 = vessel.store.server_generation(plan.server.clone())?
+    if current != plan.generation {
+        fail vessel.err.VError.Conflict { message: "stale plan: server generation is ${current}, plan expected ${plan.generation}; create a new plan" }
+    }
+
+    let routes: Vec<vessel.model.PlanRoute> = payload.routes.clone()
+    for r in routes.clone() {
+        match vessel.store.get_route(r.host.clone())? {
+            Option.Some(row) => {
+                if row.project != payload.project || row.environment != payload.environment || row.workload != r.workload || row.server != plan.server {
+                    fail vessel.err.VError.Conflict { message: "route '${r.host}' is already owned by another placement" }
+                }
+            }
+            Option.None => (),
+        }
+    }
+
+    let applied: Vec<vessel.model.PlanRoute> = []
+    let failure: str = ""
+    for r in routes.clone() {
+        let host: str = r.host.clone()
+        let hp: u64 = if r.host_port != 0u64 { r.host_port } else { r.port }
+        let svc: str = "http://127.0.0.1:${hp}"
+        let access_id: str = ""
+        if r.exposure == vessel.model.EXPOSURE_ACCESS {
+            let out = edge(vessel.edge.EdgeOp {
+                kind: vessel.edge.OP_ENSURE_ACCESS,
+                host: host.clone(),
+                path: r.path.clone(),
+                zone: r.zone.clone(),
+                target: r.workload.clone(),
+                project: payload.project.clone(),
+                environment: payload.environment.clone(),
+                account_id: r.account_id.clone(),
+                zone_id: r.zone_id.clone(),
+                tunnel_id: r.tunnel_id.clone(),
+                service: svc.clone(),
+            })
+            if !out.ok {
+                failure = "access provisioning failed for ${host}: ${out.error}"
+                break
+            }
+            access_id = out.id.clone()
+        }
+        let route_out = edge(vessel.edge.EdgeOp {
+            kind: vessel.edge.OP_ENSURE_ROUTE,
+            host: host.clone(),
+            path: r.path.clone(),
+            zone: r.zone.clone(),
+            target: "${r.workload}:${r.port}",
+            project: payload.project.clone(),
+            environment: payload.environment.clone(),
+            account_id: r.account_id.clone(),
+            zone_id: r.zone_id.clone(),
+            tunnel_id: r.tunnel_id.clone(),
+            service: svc.clone(),
+        })
+        if !route_out.ok {
+            if r.exposure == vessel.model.EXPOSURE_ACCESS {
+                let _ = try {
+                    vessel.store.upsert_route(host.clone(), r.path.clone(), r.exposure.clone(), payload.project.clone(), payload.environment.clone(), r.workload.clone(), plan.server.clone(), r.zone.clone(), access_id.clone(), "", "access_only", now)?
+                    true
+                } catch {
+                    _ => false,
+                }
+            }
+            failure = "local route failed for ${host}: ${route_out.error}"
+            break
+        }
+        let dns_out = edge(vessel.edge.EdgeOp {
+            kind: vessel.edge.OP_ENSURE_DNS,
+            host: host.clone(),
+            path: r.path.clone(),
+            zone: r.zone.clone(),
+            target: plan.server.clone(),
+            project: payload.project.clone(),
+            environment: payload.environment.clone(),
+            account_id: r.account_id.clone(),
+            zone_id: r.zone_id.clone(),
+            tunnel_id: r.tunnel_id.clone(),
+            service: svc.clone(),
+        })
+        if !dns_out.ok {
+            let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_ROUTE, host: host.clone(), path: r.path.clone(), zone: r.zone.clone(), target: r.workload.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: svc.clone() })
+            if r.exposure == vessel.model.EXPOSURE_ACCESS {
+                let _ = try {
+                    vessel.store.upsert_route(host.clone(), r.path.clone(), r.exposure.clone(), payload.project.clone(), payload.environment.clone(), r.workload.clone(), plan.server.clone(), r.zone.clone(), access_id.clone(), "", "access_only", now)?
+                    true
+                } catch {
+                    _ => false,
+                }
+            }
+            failure = "dns apply failed for ${host}: ${dns_out.error}"
+            break
+        }
+        let stored: bool = try {
+            vessel.store.upsert_route(host.clone(), r.path.clone(), r.exposure.clone(), payload.project.clone(), payload.environment.clone(), r.workload.clone(), plan.server.clone(), r.zone.clone(), access_id.clone(), dns_out.id.clone(), "active", now)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !stored {
+            let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_DNS, host: host.clone(), path: r.path.clone(), zone: r.zone.clone(), target: plan.server.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: svc.clone() })
+            let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_ROUTE, host: host.clone(), path: r.path.clone(), zone: r.zone.clone(), target: r.workload.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: svc.clone() })
+            failure = "failed to record route ${host}"
+            break
+        }
+        applied.push(r.clone())
+    }
+
+    if failure.len() > 0u64 {
+        let idx: u64 = applied.len()
+        while idx > 0u64 {
+            idx = idx - 1u64
+            let rr: vessel.model.PlanRoute = applied[idx].clone()
+            let h: str = rr.host.clone()
+            let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_DNS, host: h.clone(), path: rr.path.clone(), zone: rr.zone.clone(), target: plan.server.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: rr.account_id.clone(), zone_id: rr.zone_id.clone(), tunnel_id: rr.tunnel_id.clone(), service: "" })
+            let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_ROUTE, host: h.clone(), path: rr.path.clone(), zone: rr.zone.clone(), target: rr.workload.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: rr.account_id.clone(), zone_id: rr.zone_id.clone(), tunnel_id: rr.tunnel_id.clone(), service: "" })
+            let _ = try {
+                vessel.store.clear_route_dns(h.clone(), now)?
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        vessel.store.set_plan_state(plan.id, "failed")?
+        vessel.store.insert_event(now, principal.clone(), role.clone(), "apply", plan.server.clone(), "failed", failure.clone())?
+        fail vessel.err.VError.Execution { message: failure.clone() }
+    }
+
+    let new_gen: i64 = plan.generation + 1i64
+    let workloads: Vec<vessel.model.WorkloadSpec> = payload.workloads.clone()
+    for w in workloads {
+        let spec_json: str = std.json.encode(w.clone())
+        vessel.store.upsert_workload(plan.server.clone(), payload.project.clone(), payload.environment.clone(), w.name.clone(), spec_json, new_gen)?
+        vessel.store.upsert_placement(plan.server.clone(), payload.project.clone(), payload.environment.clone(), w.name.clone(), new_gen, now)?
+    }
+    vessel.store.set_server_generation(plan.server.clone(), new_gen)?
+    vessel.store.set_plan_state(plan.id, "applied")?
+    vessel.store.insert_event(now, principal.clone(), role.clone(), "apply", plan.server.clone(), "ok", "generation ${new_gen}")?
+
+    let final_routes: Vec<vessel.store.RouteRow> = []
+    let planned: Vec<vessel.model.PlanRoute> = payload.routes.clone()
+    for r in planned {
+        match vessel.store.get_route(r.host.clone())? {
+            Option.Some(row) => final_routes.push(row),
+            Option.None => (),
+        }
+    }
+    vessel.plan.ApplyResult { plan_id: plan.id, server: plan.server.clone(), generation: new_gen, routes: final_routes }
+}

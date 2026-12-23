@@ -1,0 +1,294 @@
+// vessel.rpc - NDJSON request/response envelope, role-checked op dispatch, and response encoding.
+namespace vessel.rpc;
+
+pub const MAX_FRAME_BYTES: u64 = 65_536u64;
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Request {
+    pub v: u64 = 1u64,
+    pub id: str = "",
+    pub op: str,
+    pub payload: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Response {
+    pub v: u64 = 1u64,
+    pub id: str = "",
+    pub ok: bool,
+    pub result: str = "",
+    pub error_code: str = "",
+    pub error_message: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Identity {
+    pub name: str,
+    pub role: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RoutesFilter {
+    pub server: str = "",
+    pub project: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RoutesResult {
+    pub routes: Vec<vessel.store.RouteRow>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ServersResult {
+    pub servers: Vec<vessel.store.ServerRow>,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct JobIdRequest {
+    pub id: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkloadQuery {
+    pub server: str,
+    pub project: str = "",
+    pub environment: str = "production",
+    pub workload: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LogsResult {
+    pub workload: str,
+    pub jobs: Vec<vessel.store.JobRow>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistoryResult {
+    pub workload: str,
+    pub releases: Vec<vessel.store.ReleaseRow>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EventsResult {
+    pub events: Vec<vessel.store.EventRow>,
+}
+
+pub fn parse_request(line: str) -> Result<vessel.rpc.Request, vessel.err.VError> {
+    vessel.model.decode_json<vessel.rpc.Request>(line)
+}
+
+pub fn encode_response(resp: vessel.rpc.Response) -> str {
+    std.json.encode(resp)
+}
+
+priv fn respond(id: str, outcome: Result<str, vessel.err.VError>) -> vessel.rpc.Response {
+    match outcome {
+        Result.Ok(text) => vessel.rpc.Response {
+            v: 1u64,
+            id: id.clone(),
+            ok: true,
+            result: text.clone(),
+            error_code: "",
+            error_message: "",
+        },
+        Result.Err(e) => {
+            let info = vessel.err.detail(e.clone())
+            vessel.rpc.Response {
+                v: 1u64,
+                id: id.clone(),
+                ok: false,
+                result: "",
+                error_code: info.code.clone(),
+                error_message: info.message.clone(),
+            }
+        }
+    }
+}
+
+pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    let req_id: str = req.id.clone()
+    if req.v != 1u64 {
+        return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.BadRequest { message: "unsupported protocol version ${req.v}" }))
+    }
+    if !vessel.policy.valid_role(identity.role.clone()) {
+        return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "unknown role '${identity.role}'" }))
+    }
+
+    if req.op == "status" {
+        if !vessel.policy.allowed(identity.role.clone(), "status") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot read status" }))
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let info = vessel.store.stats()?
+            Result.Ok(std.json.encode(info))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "servers.list" {
+        if !vessel.policy.allowed(identity.role.clone(), "server.list") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot list servers" }))
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let rows = vessel.store.list_servers()?
+            Result.Ok(std.json.encode(vessel.rpc.ServersResult { servers: rows }))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "routes.list" {
+        if !vessel.policy.allowed(identity.role.clone(), "routes.list") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot list routes" }))
+        }
+        let filter: vessel.rpc.RoutesFilter = if req.payload.len() == 0u64 {
+            vessel.rpc.RoutesFilter {}
+        } else {
+            match vessel.model.decode_json<vessel.rpc.RoutesFilter>(req.payload.clone()) {
+                Result.Ok(f) => f,
+                Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+            }
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let rows = vessel.store.list_routes()?
+            let filtered: Vec<vessel.store.RouteRow> = []
+            for r in rows {
+                let keep: bool = (filter.server.len() == 0u64 || r.server == filter.server) && (filter.project.len() == 0u64 || r.project == filter.project)
+                if keep { filtered.push(r.clone()) }
+            }
+            Result.Ok(std.json.encode(vessel.rpc.RoutesResult { routes: filtered }))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "job.get" {
+        if !vessel.policy.allowed(identity.role.clone(), "job.get") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot inspect jobs" }))
+        }
+        let parsed = match vessel.model.decode_json<vessel.rpc.JobIdRequest>(req.payload.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            match vessel.store.get_job(parsed.id)? {
+                Option.Some(j) => Result.Ok(std.json.encode(j.clone())),
+                Option.None => Result.Err(vessel.err.VError.NotFound { what: "job ${parsed.id}" }),
+            }
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "logs" || req.op == "history" {
+        if !vessel.policy.allowed(identity.role.clone(), req.op.clone()) {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot read ${req.op}" }))
+        }
+        let q = match vessel.model.decode_json<vessel.rpc.WorkloadQuery>(req.payload.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let project: str = vessel.deploy.resolve_project(q.server.clone(), q.environment.clone(), q.workload.clone(), q.project.clone())?
+            if req.op == "logs" {
+                let target: str = vessel.deploy.job_target(q.server.clone(), project.clone(), q.environment.clone(), q.workload.clone())
+                let jobs = vessel.store.list_jobs_for_target(target)?
+                Result.Ok(std.json.encode(vessel.rpc.LogsResult { workload: q.workload.clone(), jobs }))
+            } else {
+                let rels = vessel.store.list_releases(q.server.clone(), project.clone(), q.environment.clone(), q.workload.clone())?
+                Result.Ok(std.json.encode(vessel.rpc.HistoryResult { workload: q.workload.clone(), releases: rels }))
+            }
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "plan.create" {
+        if !vessel.policy.allowed(identity.role.clone(), "plan.create") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot create plans" }))
+        }
+        let parsed = match vessel.model.decode_json<vessel.plan.CreatePlanRequest>(req.payload.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let res = vessel.plan.create(parsed, identity.name.clone(), identity.role.clone())?
+            Result.Ok(std.json.encode(res))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "apply" {
+        if !vessel.policy.allowed(identity.role.clone(), "apply") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot apply plans" }))
+        }
+        let parsed = match vessel.model.decode_json<vessel.plan.ApplyRequest>(req.payload.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let res = vessel.plan.apply(parsed, identity.name.clone(), identity.role.clone(), edge)?
+            Result.Ok(std.json.encode(res))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "deploy" {
+        if !vessel.policy.allowed(identity.role.clone(), "deploy") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot deploy" }))
+        }
+        let parsed = match vessel.model.decode_json<vessel.deploy.DeployRequest>(req.payload.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let job = vessel.deploy.deploy(parsed, identity.name.clone(), identity.role.clone(), state_dir.clone(), run)?
+            Result.Ok(std.json.encode(job))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "rollback" {
+        if !vessel.policy.allowed(identity.role.clone(), "rollback") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot roll back" }))
+        }
+        let parsed = match vessel.model.decode_json<vessel.deploy.RollbackRequest>(req.payload.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let out = vessel.deploy.rollback(parsed, identity.name.clone(), identity.role.clone(), run)?
+            Result.Ok(std.json.encode(out))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "audit.list" {
+        if !vessel.policy.allowed(identity.role.clone(), "audit.list") {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot read audit events" }))
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            let events = vessel.store.list_events()?
+            Result.Ok(std.json.encode(vessel.rpc.EventsResult { events }))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }))
+}

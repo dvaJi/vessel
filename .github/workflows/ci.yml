@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  linux-x64:
+    name: Check, lint, test, build (Linux x86-64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood toolchain and Clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld curl ca-certificates git
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh --version "${BLOOD_VERSION}"
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          clang --version | head -1
+
+      - name: Lock and fetch packages
+        run: |
+          blood pkg lock
+          blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build binary
+        run: |
+          mkdir -p dist
+          blood build vessel.main -o dist/vessel
+          dist/vessel help | head -2
+
+      - name: Integration test: daemon socket, RPC, audit, secrets sync
+        run: bash scripts/e2e-linux.sh dist/vessel
+
+      - name: Install OpenSSH server
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-server
+
+      - name: Integration test: sshd forced-command identity path
+        run: sudo bash scripts/e2e-sshd.sh dist/vessel
+
+  docker:
+    name: Build Docker image
+    runs-on: ubuntu-24.04
+    needs: [linux-x64]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: vessel:ci
+          build-args: |
+            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
+            VERSION=ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        run: docker run --rm vessel:ci help | head -2

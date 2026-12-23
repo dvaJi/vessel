@@ -1,0 +1,167 @@
+// Tests for vessel.model and vessel.policy.
+namespace vessel.tests.core;
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct Basic {
+    priv name: str,
+    priv count: u64 = 2,
+}
+
+pub fn inventory_demo() -> vessel.model.Inventory {
+    vessel.model.Inventory {
+        servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", arch: "arm64" }],
+        zones: [vessel.model.ZoneSpec { name: "example.com" }],
+    }
+}
+
+pub fn manifest_demo() -> vessel.model.Manifest {
+    vessel.model.Manifest {
+        project: "shop",
+        environment: "production",
+        destination: "hel-1",
+        workloads: [
+            vessel.model.WorkloadSpec {
+                name: "api",
+                image: "ghcr.io/owner/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                port: 8080u64,
+                readiness: "/health",
+                routes: [vessel.model.RouteSpec { host: "api.example.com", exposure: "public" }],
+                arches: ["arm64"],
+            },
+            vessel.model.WorkloadSpec {
+                name: "pg",
+                image: "postgres:16",
+                volume: "pg-data",
+                mount_path: "/var/lib/postgresql/data",
+                exposure: "internal",
+            },
+        ],
+    }
+}
+
+test "hostname validation accepts exact lowercase hosts and rejects bad ones" {
+    assert vessel.model.valid_hostname("api.example.com")
+    assert vessel.model.valid_hostname("a.b")
+    assert vessel.model.valid_hostname("pr-42-agents.example.com")
+    assert !vessel.model.valid_hostname("")
+    assert !vessel.model.valid_hostname("API.example.com?")
+    assert !vessel.model.valid_hostname("api.example.com.")
+    assert !vessel.model.valid_hostname("-api.example.com")
+    assert !vessel.model.valid_hostname("api-.example.com")
+    assert !vessel.model.valid_hostname("api..example.com")
+    assert !vessel.model.valid_hostname("bad_host.example.com")
+    assert !vessel.model.valid_hostname("example")
+}
+
+test "ascii_lower and fnv1a behave deterministically" {
+    assert vessel.model.ascii_lower("API.Example.COM") == "api.example.com"
+    assert vessel.model.fnv1a("vessel") == vessel.model.fnv1a("vessel")
+    assert vessel.model.fnv1a("a") != vessel.model.fnv1a("b")
+}
+
+test "json decode fills defaults and reports bad input as VError" {
+    let parsed = vessel.model.decode_json<Basic>(r#"{"name":"x"}"#)
+    match parsed {
+        Result.Ok(v) => assert v.count == 2u64,
+        Result.Err(_) => assert false,
+    }
+    let bad = vessel.model.decode_json<Basic>("not json")
+    assert bad.is_err()
+}
+
+test "valid manifest passes validation" {
+    let issues = vessel.model.validate_manifest(manifest_demo(), inventory_demo())
+    assert issues.len() == 0u64
+}
+
+test "validation rejects unknown zone, mixed exposure, duplicate host and wrong arch" {
+    let base = manifest_demo()
+    let inv = inventory_demo()
+
+    let bad_zone = vessel.model.Manifest {
+        project: "shop",
+        environment: "production",
+        destination: "hel-1",
+        workloads: [vessel.model.WorkloadSpec {
+            name: "api",
+            image: "img",
+            port: 8080u64,
+            routes: [vessel.model.RouteSpec { host: "api.unknown.org", exposure: "public" }],
+        }],
+    }
+    let issues = vessel.model.validate_manifest(bad_zone, inv.clone())
+    assert std.text.join(issues, "; ").contains("not owned by any zone")
+
+    let mixed = vessel.model.Manifest {
+        project: "shop",
+        environment: "production",
+        destination: "hel-1",
+        workloads: [vessel.model.WorkloadSpec {
+            name: "api",
+            image: "img",
+            port: 8080u64,
+            routes: [
+                vessel.model.RouteSpec { host: "api.example.com", exposure: "public" },
+                vessel.model.RouteSpec { host: "admin.example.com", exposure: "access" },
+            ],
+        }],
+    }
+    let issues2 = vessel.model.validate_manifest(mixed, inv.clone())
+    assert std.text.join(issues2, "; ").contains("mixes public and access routes")
+
+    let dup = vessel.model.Manifest {
+        project: "shop",
+        environment: "production",
+        destination: "hel-1",
+        workloads: [
+            vessel.model.WorkloadSpec {
+                name: "a",
+                image: "img",
+                port: 8081u64,
+                routes: [vessel.model.RouteSpec { host: "same.example.com", exposure: "public" }],
+            },
+            vessel.model.WorkloadSpec {
+                name: "b",
+                image: "img",
+                port: 8081u64,
+                routes: [vessel.model.RouteSpec { host: "same.example.com", exposure: "access" }],
+            },
+        ],
+    }
+    let issues3 = vessel.model.validate_manifest(dup, inv.clone())
+    let joined3 = std.text.join(issues3, "; ")
+    assert joined3.contains("duplicate route host")
+    assert joined3.contains("host port")
+
+    let wrong_arch = vessel.model.Manifest {
+        project: "shop",
+        environment: "production",
+        destination: "hel-1",
+        workloads: [vessel.model.WorkloadSpec {
+            name: "api",
+            image: "img",
+            arches: ["amd64"],
+        }],
+    }
+    let issues4 = vessel.model.validate_manifest(wrong_arch, inv)
+    assert std.text.join(issues4, "; ").contains("does not support destination arch")
+
+    assert base.workloads.len() == 2u64
+}
+
+test "role policy matrix" {
+    assert vessel.policy.allowed("observer", "status")
+    assert !vessel.policy.allowed("observer", "deploy")
+    assert vessel.policy.allowed("deployment_agent", "deploy")
+    assert vessel.policy.allowed("deployment_agent", "plan.create")
+    assert !vessel.policy.allowed("deployment_agent", "apply")
+    assert !vessel.policy.env_allowed("deployment_agent", "deploy", "production")
+    assert vessel.policy.env_allowed("deployment_agent", "deploy", "staging")
+    assert vessel.policy.allowed("production_ci", "deploy")
+    assert !vessel.policy.allowed("production_ci", "plan.create")
+    assert vessel.policy.allowed("edge_operator", "apply")
+    assert !vessel.policy.allowed("edge_operator", "deploy")
+    assert vessel.policy.allowed("administrator", "apply")
+    assert vessel.policy.allowed("administrator", "delete")
+    assert !vessel.policy.allowed("unknown", "status")
+}

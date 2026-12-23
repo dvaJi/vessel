@@ -1,0 +1,595 @@
+namespace vessel.cli;
+
+// vessel.cli: argument parsing, JSON output envelopes, and per-command handlers.
+// Local CLI commands run as principal "operator" with role "administrator".
+// Remote agents use `vessel rpc`; see daemon.blood and docs/daemon-rpc.md.
+
+pub const DEFAULT_DB: str = ".vessel/vessel.db"
+pub const DEFAULT_INVENTORY: str = "vessel-inventory.json"
+pub const DEFAULT_STATE_DIR: str = ".vessel/data"
+pub const DEFAULT_SOCKET: str = "/run/vessel/daemon.sock"
+pub const DEFAULT_CLOUDFLARE_CONFIG: str = "/etc/vessel/cloudflare-curl.conf"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorEnvelope {
+    pub ok: bool,
+    pub error: vessel.err.ErrorInfo,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Args {
+    pub words: Vec<str> = [],
+    pub db: str = "",
+    pub state_dir: str = "",
+    pub inventory: str = "",
+    pub server: str = "",
+    pub project: str = "",
+    pub environment: str = "",
+    pub image: str = "",
+    pub ssh: str = "",
+    pub arch: str = "",
+    pub file: str = "",
+    pub plan: str = "",
+    pub to: str = "",
+    pub idempotency_key: str = "",
+    pub request_id: str = "",
+    pub role: str = "",
+    pub uid: str = "",
+    pub socket: str = "",
+    pub labels: str = "",
+    pub account: str = "",
+    pub provider: str = "",
+    pub cloudflare_config: str = "",
+    pub source: str = "",
+    pub base: str = "",
+    pub dry_run: bool = false,
+    pub json: bool = false,
+    pub help: bool = false,
+}
+
+pub fn is_help(argv: Vec<str>) -> bool {
+    if argv.len() == 0u64 { return true }
+    let first: str = argv.get_cloned(0u64) ?? ""
+    first == "help" || first == "--help" || first == "-h"
+}
+
+pub fn option_value(argv: Vec<str>, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < argv.len() {
+        let t: str = argv.get_cloned(i) ?? ""
+        if t == name {
+            return Option.Some(argv.get_cloned(i + 1u64) ?? "")
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+pub fn usage() -> str {
+    r#"vessel - agent-native deployment platform (Blood MVP)
+
+Usage:
+  vessel [--db PATH] command [args]
+
+Commands:
+  server add ALIAS --ssh HOST [--arch amd64|arm64] [--labels a,b] [--inventory PATH]
+  server list [--inventory PATH]
+  zone add NAME [--account ID] [--inventory PATH]
+  fleet status [--inventory PATH]
+  status
+  plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]
+  apply --plan PLAN_ID [--provider memory|cloudflare] [--cloudflare-config PATH]
+  routes list [--server ALIAS] [--project NAME]
+  deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV] [--project NAME]
+         [--idempotency-key KEY] [--request-id ID] [--state-dir DIR]
+  rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME]
+           [--dry-run] [--idempotency-key KEY]
+  job get JOB_ID
+  logs WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+  history WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+  principal add NAME --role ROLE --uid UID
+  secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]
+  audit list [--json]
+  rpc [--socket PATH]
+  daemon [--socket PATH] [--state-dir DIR] [--provider memory|cloudflare] [--cloudflare-config PATH]
+
+Defaults: --db .vessel/vessel.db, --inventory vessel-inventory.json,
+          --state-dir .vessel/data, --socket /run/vessel/daemon.sock, --provider memory.
+
+All local commands print JSON on stdout. Errors print {"ok":false,"error":{...}} and exit 2.
+A failed deploy/rollback prints its job JSON and exits 1.
+"#
+}
+
+pub fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    let line: str = "${text}\n"
+    try {
+        std.sys.Stdio.write_out(line)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn output<T: std.Json>(value: T) -> bool needs { std.sys.Stdio } {
+    vessel.cli.emit(std.json.encode(value))
+}
+
+pub fn emit_error(code: str, message: str) -> bool needs { std.sys.Stdio } {
+    let info = vessel.err.ErrorInfo { code: code.clone(), message: message.clone() }
+    let env = vessel.cli.ErrorEnvelope { ok: false, error: info }
+    vessel.cli.output(env)
+}
+
+pub fn emit_verror(e: vessel.err.VError) -> bool needs { std.sys.Stdio } {
+    let info = vessel.err.detail(e.clone())
+    let env = vessel.cli.ErrorEnvelope { ok: false, error: info }
+    vessel.cli.output(env)
+}
+
+priv fn take_value(argv: Vec<str>, i: u64, flag: str) -> Result<str, vessel.err.VError> {
+    if i + 1u64 >= argv.len() {
+        return Result.Err(vessel.err.VError.BadRequest { message: "flag '${flag}' needs a value" })
+    }
+    Result.Ok(argv.get_cloned(i + 1u64) ?? "")
+}
+
+pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> {
+    let args: vessel.cli.Args = vessel.cli.Args {}
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let t: str = argv.get_cloned(i) ?? ""
+        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" {
+            let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
+            let v = match value {
+                Result.Ok(v) => v,
+                Result.Err(e) => return Result.Err(e),
+            }
+            if t == "--db" { args.db = v }
+            else if t == "--state-dir" { args.state_dir = v }
+            else if t == "--inventory" { args.inventory = v }
+            else if t == "--server" { args.server = v }
+            else if t == "--project" { args.project = v }
+            else if t == "--env" { args.environment = v }
+            else if t == "--image" { args.image = v }
+            else if t == "--ssh" { args.ssh = v }
+            else if t == "--arch" { args.arch = v }
+            else if t == "--file" { args.file = v }
+            else if t == "--plan" { args.plan = v }
+            else if t == "--to" { args.to = v }
+            else if t == "--idempotency-key" { args.idempotency_key = v }
+            else if t == "--request-id" { args.request_id = v }
+            else if t == "--role" { args.role = v }
+            else if t == "--uid" { args.uid = v }
+            else if t == "--socket" { args.socket = v }
+            else if t == "--labels" { args.labels = v }
+            else if t == "--account" { args.account = v }
+            else if t == "--provider" { args.provider = v }
+            else if t == "--cloudflare-config" { args.cloudflare_config = v }
+            else if t == "--source" { args.source = v }
+            else if t == "--base" { args.base = v }
+            i = i + 2u64
+        } else if t == "--dry-run" {
+            args.dry_run = true
+            i = i + 1u64
+        } else if t == "--json" {
+            args.json = true
+            i = i + 1u64
+        } else if t == "--help" || t == "-h" {
+            args.help = true
+            i = i + 1u64
+        } else if t.starts_with("--") || t == "-h" {
+            return Result.Err(vessel.err.VError.BadRequest { message: "unknown flag '${t}'" })
+        } else {
+            args.words.push(t.clone())
+            i = i + 1u64
+        }
+    }
+    Result.Ok(args)
+}
+
+priv fn parse_i64_arg(s: str, label: str) -> i64 fails { vessel.err.VError } {
+    if s.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "${label} is required" }
+    }
+    try {
+        std.num.parse_i64(s.clone())?
+    } catch {
+        _ => fail vessel.err.VError.BadRequest { message: "${label} must be an integer" },
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { vessel.err.VError } {
+    try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail vessel.err.VError.NotFound { what: "file '${path}'" },
+        std.Malformed { .. } => fail vessel.err.VError.BadRequest { message: "file '${path}' is not valid UTF-8" },
+    }
+}
+
+priv fn split_labels(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.len() == 0u64 { return out }
+    let parts: Vec<str> = raw.split(",")
+    for p in parts {
+        let t: str = p.trim()
+        if t.len() > 0u64 {
+            let owned: str = t.clone()
+            out.push(owned)
+        }
+    }
+    out
+}
+
+priv fn inv_path(args: vessel.cli.Args) -> str {
+    if args.inventory.len() > 0u64 { args.inventory.clone() } else { vessel.cli.DEFAULT_INVENTORY.clone() }
+}
+
+priv fn state_dir_of(args: vessel.cli.Args) -> str {
+    if args.state_dir.len() > 0u64 { args.state_dir.clone() } else { vessel.cli.DEFAULT_STATE_DIR.clone() }
+}
+
+priv fn filter_routes(rows: Vec<vessel.store.RouteRow>, server: str, project: str) -> Vec<vessel.store.RouteRow> {
+    let kept: Vec<vessel.store.RouteRow> = []
+    for r in rows {
+        let keep: bool = (server.len() == 0u64 || r.server == server) && (project.len() == 0u64 || r.project == project)
+        if keep { kept.push(r.clone()) }
+    }
+    kept
+}
+
+priv fn handle_server(args: vessel.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let path: str = vessel.cli.inv_path(args.clone())
+    if sub == "add" {
+        let alias: str = args.words.get_cloned(2u64) ?? ""
+        if alias.len() == 0u64 || args.ssh.len() == 0u64 {
+            fail vessel.err.VError.BadRequest { message: "usage: vessel server add ALIAS --ssh HOST [--arch amd64|arm64]" }
+        }
+        let arch: str = if args.arch.len() > 0u64 { args.arch.clone() } else { "amd64" }
+        let labels: Vec<str> = vessel.cli.split_labels(args.labels.clone())
+        let inv = vessel.fleet.read_inventory(path.clone())?
+        let next = vessel.fleet.add_server(inv, alias.clone(), args.ssh.clone(), arch.clone(), labels)?
+        vessel.fleet.write_inventory(path.clone(), next.clone())?
+        let _ = vessel.cli.output(next)
+        return 0u8
+    }
+    if sub == "list" {
+        let inv = vessel.fleet.read_inventory(path.clone())?
+        let _ = vessel.cli.output(inv)
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown server subcommand '${sub}'" }
+}
+
+priv fn handle_zone(args: vessel.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let path: str = vessel.cli.inv_path(args.clone())
+    if sub == "add" {
+        let name: str = args.words.get_cloned(2u64) ?? ""
+        if name.len() == 0u64 {
+            fail vessel.err.VError.BadRequest { message: "usage: vessel zone add NAME [--account ID]" }
+        }
+        let inv = vessel.fleet.read_inventory(path.clone())?
+        let next = vessel.fleet.add_zone(inv, name.clone(), args.account.clone())?
+        vessel.fleet.write_inventory(path.clone(), next.clone())?
+        let _ = vessel.cli.output(next)
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown zone subcommand '${sub}'" }
+}
+
+priv fn handle_fleet(args: vessel.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    if sub == "status" {
+        let inv = vessel.fleet.read_inventory(vessel.cli.inv_path(args.clone()))?
+        let st: vessel.fleet.FleetStatus = vessel.fleet.status(inv, { spec => vessel.exec.live_run(spec) })
+        let _ = vessel.cli.output(st)
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown fleet subcommand '${sub}'" }
+}
+
+priv fn handle_status(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
+    let _ = args
+    let info = vessel.store.stats()?
+    let _ = vessel.cli.output(info)
+    0u8
+}
+
+priv fn handle_plan(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { vessel.err.VError } {
+    if args.file.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "--file is required" }
+    }
+    let text: str = vessel.cli.read_text_file(args.file.clone())?
+    let manifest: vessel.model.Manifest = match vessel.model.decode_json<vessel.model.Manifest>(text) {
+        Result.Ok(m) => m,
+        Result.Err(e) => fail e,
+    }
+    let inv = vessel.fleet.read_inventory(vessel.cli.inv_path(args.clone()))?
+    let res = vessel.plan.create(
+        vessel.plan.CreatePlanRequest { manifest, inventory: inv, server: args.server.clone(), ttl_s: 3600i64 },
+        "operator",
+        "administrator",
+    )?
+    let _ = vessel.cli.output(res)
+    0u8
+}
+
+priv fn handle_apply(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    if args.plan.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "--plan is required" }
+    }
+    let plan_id: i64 = vessel.cli.parse_i64_arg(args.plan.clone(), "--plan")?
+    let provider: str = if args.provider.len() > 0u64 { args.provider.clone() } else { "memory".clone() }
+    let cf_path: str = if args.cloudflare_config.len() > 0u64 { args.cloudflare_config.clone() } else { vessel.cli.DEFAULT_CLOUDFLARE_CONFIG.clone() }
+    let res = if provider == "cloudflare" {
+        vessel.plan.apply(
+            vessel.plan.ApplyRequest { plan_id },
+            "operator",
+            "administrator",
+            { op => vessel.edge.cloudflare_op(op, cf_path.clone(), { spec => vessel.exec.live_run(spec) }) },
+        )?
+    } else if provider == "memory" {
+        vessel.plan.apply(
+            vessel.plan.ApplyRequest { plan_id },
+            "operator",
+            "administrator",
+            { op => vessel.edge.memory_provider(op) },
+        )?
+    } else {
+        fail vessel.err.VError.BadRequest { message: "unknown provider '${provider}' (use memory or cloudflare)" }
+    }
+    let _ = vessel.cli.output(res)
+    0u8
+}
+
+priv fn handle_routes(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    if sub == "list" {
+        let rows = vessel.store.list_routes()?
+        let filtered = vessel.cli.filter_routes(rows, args.server.clone(), args.project.clone())
+        let _ = vessel.cli.output(vessel.rpc.RoutesResult { routes: filtered })
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown routes subcommand '${sub}'" }
+}
+
+priv fn handle_deploy(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let workload: str = args.words.get_cloned(1u64) ?? ""
+    if workload.len() == 0u64 || args.server.len() == 0u64 || args.image.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel deploy WORKLOAD --server S --image IMG [--env E] [--project P]" }
+    }
+    let env: str = if args.environment.len() > 0u64 { args.environment.clone() } else { "production" }
+    let job = vessel.deploy.deploy(
+        vessel.deploy.DeployRequest {
+            server: args.server.clone(),
+            project: args.project.clone(),
+            environment: env,
+            workload,
+            image: args.image.clone(),
+            idempotency_key: args.idempotency_key.clone(),
+            request_id: args.request_id.clone(),
+        },
+        "operator",
+        "administrator",
+        vessel.cli.state_dir_of(args.clone()),
+        { spec => vessel.exec.live_run(spec) },
+    )?
+    let _ = vessel.cli.output(job.clone())
+    if job.state == "failed" { return 1u8 }
+    0u8
+}
+
+priv fn handle_rollback(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let workload: str = args.words.get_cloned(1u64) ?? ""
+    if workload.len() == 0u64 || args.server.len() == 0u64 || args.to.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel rollback WORKLOAD --server S --to RELEASE_ID [--dry-run]" }
+    }
+    let to_release: i64 = vessel.cli.parse_i64_arg(args.to.clone(), "--to")?
+    let env: str = if args.environment.len() > 0u64 { args.environment.clone() } else { "production" }
+    let out = vessel.deploy.rollback(
+        vessel.deploy.RollbackRequest {
+            server: args.server.clone(),
+            project: args.project.clone(),
+            environment: env,
+            workload,
+            to_release,
+            dry_run: args.dry_run,
+            idempotency_key: args.idempotency_key.clone(),
+            request_id: args.request_id.clone(),
+        },
+        "operator",
+        "administrator",
+        { spec => vessel.exec.live_run(spec) },
+    )?
+    let _ = vessel.cli.output(out.clone())
+    if !out.dry_run && out.state == "failed" { return 1u8 }
+    0u8
+}
+
+priv fn handle_job(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    if sub == "get" {
+        let id_text: str = args.words.get_cloned(2u64) ?? ""
+        let id: i64 = vessel.cli.parse_i64_arg(id_text, "job id")?
+        match vessel.store.get_job(id)? {
+            Option.Some(job) => {
+                let _ = vessel.cli.output(job.clone())
+                return 0u8
+            }
+            Option.None => fail vessel.err.VError.NotFound { what: "job ${id}" },
+        }
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown job subcommand '${sub}'" }
+}
+
+priv fn handle_logs_history(args: vessel.cli.Args, cmd: str) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
+    let workload: str = args.words.get_cloned(1u64) ?? ""
+    if workload.len() == 0u64 || args.server.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel ${cmd} WORKLOAD --server S [--env ENV] [--project NAME]" }
+    }
+    let env: str = if args.environment.len() > 0u64 { args.environment.clone() } else { "production" }
+    let project: str = vessel.deploy.resolve_project(args.server.clone(), env.clone(), workload.clone(), args.project.clone())?
+    if cmd == "logs" {
+        let target: str = vessel.deploy.job_target(args.server.clone(), project.clone(), env.clone(), workload.clone())
+        let jobs = vessel.store.list_jobs_for_target(target)?
+        let _ = vessel.cli.output(vessel.rpc.LogsResult { workload, jobs })
+        return 0u8
+    }
+    let rels = vessel.store.list_releases(args.server.clone(), project.clone(), env.clone(), workload.clone())?
+    let _ = vessel.cli.output(vessel.rpc.HistoryResult { workload, releases: rels })
+    0u8
+}
+
+priv fn handle_principal(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    if sub == "add" {
+        let name: str = args.words.get_cloned(2u64) ?? ""
+        if name.len() == 0u64 || args.role.len() == 0u64 {
+            fail vessel.err.VError.BadRequest { message: "usage: vessel principal add NAME --role ROLE --uid UID" }
+        }
+        if !vessel.policy.valid_role(args.role.clone()) {
+            fail vessel.err.VError.BadRequest { message: "unknown role '${args.role}'" }
+        }
+        let uid: i64 = if args.uid.len() > 0u64 { vessel.cli.parse_i64_arg(args.uid.clone(), "--uid")? } else { -1i64 }
+        vessel.store.upsert_principal(name.clone(), args.role.clone(), uid)?
+        let _ = vessel.cli.output(vessel.store.PrincipalRow { name, role: args.role.clone(), uid })
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown principal subcommand '${sub}'" }
+}
+
+priv fn handle_secrets(args: vessel.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    if sub != "sync" {
+        fail vessel.err.VError.BadRequest { message: "unknown secrets subcommand '${sub}'" }
+    }
+    if args.file.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "--file is required" }
+    }
+    if args.source.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "--source is required" }
+    }
+    let text: str = vessel.cli.read_text_file(args.file.clone())?
+    let manifest: vessel.model.Manifest = match vessel.model.decode_json<vessel.model.Manifest>(text) {
+        Result.Ok(m) => m,
+        Result.Err(e) => fail e,
+    }
+    let req = vessel.secrets.SyncRequest {
+        manifest,
+        source: args.source.clone(),
+        base: args.base.clone(),
+        dry_run: args.dry_run,
+    }
+    let res = vessel.secrets.sync(req, { spec => vessel.exec.live_run(spec) })?
+    let _ = vessel.cli.output(res.clone())
+    if res.failed.len() > 0u64 { 1u8 } else { 0u8 }
+}
+
+priv fn handle_audit(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    if sub == "list" {
+        let events = vessel.store.list_events()?
+        let _ = vessel.cli.output(vessel.rpc.EventsResult { events })
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown audit subcommand '${sub}'" }
+}
+
+pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net } fails { vessel.err.VError } {
+    let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) {
+        Result.Ok(a) => a,
+        Result.Err(e) => fail e,
+    }
+    if args.help || args.words.len() == 0u64 {
+        let _ = vessel.cli.emit(vessel.cli.usage())
+        return 0u8
+    }
+    let cmd: str = args.words.get_cloned(0u64) ?? ""
+    if cmd == "server" {
+        return vessel.cli.handle_server(args)?
+    } else if cmd == "zone" {
+        return vessel.cli.handle_zone(args)?
+    } else if cmd == "fleet" {
+        return vessel.cli.handle_fleet(args)?
+    } else if cmd == "status" {
+        return vessel.cli.handle_status(args)?
+    } else if cmd == "plan" {
+        return vessel.cli.handle_plan(args)?
+    } else if cmd == "apply" {
+        return vessel.cli.handle_apply(args)?
+    } else if cmd == "routes" {
+        return vessel.cli.handle_routes(args)?
+    } else if cmd == "deploy" {
+        return vessel.cli.handle_deploy(args)?
+    } else if cmd == "rollback" {
+        return vessel.cli.handle_rollback(args)?
+    } else if cmd == "job" {
+        return vessel.cli.handle_job(args)?
+    } else if cmd == "logs" || cmd == "history" {
+        return vessel.cli.handle_logs_history(args, cmd)?
+    } else if cmd == "principal" {
+        return vessel.cli.handle_principal(args)?
+    } else if cmd == "secrets" {
+        return vessel.cli.handle_secrets(args)?
+    } else if cmd == "audit" {
+        return vessel.cli.handle_audit(args)?
+    } else if cmd == "rpc" {
+        let sock: str = if args.socket.len() > 0u64 { args.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }
+        return vessel.daemon.rpc_bridge(sock)?
+    } else if cmd == "daemon" {
+        let sock: str = if args.socket.len() > 0u64 { args.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }
+        let sd: str = vessel.cli.state_dir_of(args.clone())
+        let provider: str = if args.provider.len() > 0u64 { args.provider.clone() } else { "memory".clone() }
+        let cf_path: str = if args.cloudflare_config.len() > 0u64 { args.cloudflare_config.clone() } else { vessel.cli.DEFAULT_CLOUDFLARE_CONFIG.clone() }
+        return vessel.daemon.serve(sock, sd, provider, cf_path)?
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown command '${cmd}'" }
+}
+
+pub fn run_rpc(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let outcome: Result<u8, vessel.err.VError> = try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) {
+            Result.Ok(a) => a,
+            Result.Err(e) => fail e,
+        }
+        let sock: str = if args.socket.len() > 0u64 { args.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }
+        Result.Ok(vessel.daemon.rpc_bridge(sock)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
+}
+
+pub fn run(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let init_ok: bool = try {
+        vessel.store.init_schema()?
+        true
+    } catch {
+        _ => false,
+    }
+    if !init_ok {
+        let _ = vessel.cli.emit_error("storage", "cannot initialize database schema")
+        return 2u8
+    }
+    let outcome: Result<u8, vessel.err.VError> = try {
+        Result.Ok(vessel.cli.dispatch(argv.clone())?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
+}

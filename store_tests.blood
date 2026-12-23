@@ -1,0 +1,156 @@
+// Tests for vessel.store SQLite roundtrips.
+namespace vessel.tests.store;
+
+priv fn must<T: std.Clone>(o: Option<T>, what: str) -> T fails { vessel.err.VError } {
+    match o {
+        Option.Some(v) => v.clone(),
+        Option.None => fail vessel.err.VError.NotFound { what: what.clone() },
+    }
+}
+
+test "store schema, server and workload roundtrips" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        vessel.store.init_schema()?
+
+        vessel.store.register_server("hel-1", "ssh-hel.example.net", "arm64")?
+        let s = vessel.store.get_server("hel-1")?
+        match s {
+            Option.Some(row) => {
+                assert row.ssh == "ssh-hel.example.net"
+                assert row.arch == "arm64"
+                assert row.generation == 0i64
+            }
+            Option.None => assert false,
+        }
+        vessel.store.upsert_server("hel-1", "ssh-hel.example.net", "arm64", 3i64)?
+        assert vessel.store.server_generation("hel-1")? == 3i64
+        assert vessel.store.list_servers()?.len() == 1u64
+
+        vessel.store.upsert_workload("hel-1", "shop", "production", "api", r#"{"name":"api"}"#, 3i64)?
+        let w = vessel.store.get_workload("hel-1", "shop", "production", "api")?
+        assert w.is_some()
+        let wm = vessel.store.get_workload("hel-1", "shop", "production", "missing")?
+        assert wm is .None
+    }
+}
+
+test "store placements, releases, plans and jobs" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        vessel.store.register_server("hel-1", "ssh-hel.example.net", "arm64")?
+        vessel.store.upsert_placement("hel-1", "shop", "production", "api", 1i64, 0i64)?
+        let p = vessel.store.get_placement("hel-1", "shop", "production", "api")?
+        match p {
+            Option.Some(row) => {
+                assert row.active_release == 0i64
+                assert row.desired_generation == 1i64
+                assert row.status == "planned"
+            }
+            Option.None => assert false,
+        }
+        vessel.store.set_placement_active("hel-1", "shop", "production", "api", 5i64, "deployed", 1i64)?
+        let after = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?
+        assert after.status == "deployed"
+        assert after.active_release == 5i64
+
+        let r1 = vessel.store.insert_release("hel-1", "shop", "production", "api", "img@sha256:aaa", 0i64, 10i64)?
+        vessel.store.set_release_config(r1, "/tmp/r1/compose.yaml", "h1")?
+        vessel.store.set_release_state(r1, "active")?
+        let rr = vessel.store.get_release(r1)?
+        match rr {
+            Option.Some(row) => {
+                assert row.image == "img@sha256:aaa"
+                assert row.compose_path == "/tmp/r1/compose.yaml"
+                assert row.state == "active"
+                assert row.prev_release == 0i64
+            }
+            Option.None => assert false,
+        }
+        let r2 = vessel.store.insert_release("hel-1", "shop", "production", "api", "img@sha256:bbb", r1, 20i64)?
+        assert r2 != r1
+        assert vessel.store.list_releases("hel-1", "shop", "production", "api")?.len() == 2u64
+
+        let plan_id = vessel.store.insert_plan("hel-1", 0i64, "mh", "{}", 0i64, 3600i64)?
+        let plan_first = must(vessel.store.get_plan(plan_id)?, "plan")?
+        assert plan_first.state == "pending"
+        vessel.store.set_plan_state(plan_id, "applied")?
+        let plan_second = must(vessel.store.get_plan(plan_id)?, "plan")?
+        assert plan_second.state == "applied"
+
+        let j1 = vessel.store.insert_job("operator", "administrator", "deploy", "t", "req1", "", "ph", 0i64)?
+        let j2 = vessel.store.insert_job("operator", "administrator", "deploy", "t", "req2", "", "ph", 0i64)?
+        assert j1 != j2
+        let jk = vessel.store.insert_job("operator", "administrator", "deploy", "t", "req3", "key-1", "ph7", 0i64)?
+        let found = vessel.store.find_job_by_idempotency("key-1")?
+        match found {
+            Option.Some(row) => {
+                assert row.id == jk
+                assert row.payload_hash == "ph7"
+                assert row.state == "queued"
+            }
+            Option.None => assert false,
+        }
+        let dup_ok: bool = try {
+            let _ = vessel.store.insert_job("operator", "administrator", "deploy", "t", "req4", "key-1", "ph8", 0i64)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !dup_ok
+        vessel.store.set_job_progress(jk, "done", "done", r#"{"release":1}"#, "output text", 5i64)?
+        let jrow = must(vessel.store.get_job(jk)?, "job")?
+        assert jrow.state == "done"
+        assert vessel.store.list_jobs_for_target("t")?.len() == 3u64
+    }
+}
+
+test "store routes, events, principals and stats" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        vessel.store.upsert_route("api.example.com", "/", "public", "shop", "production", "api", "hel-1", "example.com", "", "dns-1", "active", 1i64)?
+        vessel.store.upsert_route("api.example.com", "/", "public", "shop", "production", "api", "hel-1", "example.com", "", "dns-2", "active", 2i64)?
+        let routes = vessel.store.list_routes()?
+        assert routes.len() == 1u64
+        assert routes[0].dns_record_id == "dns-2"
+        vessel.store.clear_route_dns("api.example.com", 3i64)?
+        let rt = must(vessel.store.get_route("api.example.com")?, "route")?
+        assert rt.dns_record_id == ""
+
+        vessel.store.insert_event(1i64, "operator", "administrator", "deploy", "t", "ok", "detail")?
+        assert vessel.store.list_events()?.len() == 1u64
+
+        vessel.store.upsert_principal("admin", "administrator", 0i64)?
+        let p = vessel.store.get_principal_by_uid(0i64)?
+        match p {
+            Option.Some(row) => {
+                assert row.name == "admin"
+                assert row.role == "administrator"
+            }
+            Option.None => assert false,
+        }
+        let admin_row = must(vessel.store.get_principal("admin")?, "principal")?
+        assert admin_row.uid == 0i64
+        let st = vessel.store.stats()?
+        assert st.routes == 1i64 && st.plans == 0i64
+    }
+}
+
+test "store schema version, durability pragma and newer-schema refusal" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        assert vessel.store.schema_version()? == 1i64
+        assert vessel.store.synchronous_mode()? == 2i64
+        assert vessel.store.stats()?.schema_version == 1i64
+        vessel.store.init_schema()?
+        assert vessel.store.schema_version()? == 1i64
+        let _ = sql.exec("UPDATE meta SET value = '99' WHERE key = 'schema_version'", [])?
+        let blocked: bool = try {
+            vessel.store.init_schema()?
+            false
+        } catch {
+            _ => true,
+        }
+        assert blocked
+    }
+}

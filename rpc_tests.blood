@@ -1,0 +1,155 @@
+// Tests for vessel.rpc protocol dispatch and role enforcement.
+namespace vessel.tests.rpc;
+
+const IMG: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+
+priv fn result_of<T: std.Json>(resp: vessel.rpc.Response) -> Result<T, vessel.err.VError> {
+    if !resp.ok {
+        return Result.Err(vessel.err.VError.Execution { message: "${resp.error_code}: ${resp.error_message}" })
+    }
+    vessel.model.decode_json<T>(resp.result.clone())
+}
+
+fn identity(name: str, role: str) -> vessel.rpc.Identity {
+    vessel.rpc.Identity { name: name.clone(), role: role.clone() }
+}
+
+fn rpc_inventory() -> vessel.model.Inventory {
+    vessel.model.Inventory {
+        servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", arch: "arm64" }],
+        zones: [vessel.model.ZoneSpec { name: "example.com" }, vessel.model.ZoneSpec { name: "example.org" }],
+    }
+}
+
+fn rpc_manifest() -> vessel.model.Manifest {
+    vessel.model.Manifest {
+        project: "shop",
+        environment: "production",
+        destination: "hel-1",
+        workloads: [
+            vessel.model.WorkloadSpec {
+                name: "api",
+                image: IMG,
+                port: 8080u64,
+                readiness: "/health",
+                routes: [vessel.model.RouteSpec { host: "api.example.com", exposure: "public" }],
+            },
+            vessel.model.WorkloadSpec {
+                name: "admin",
+                image: IMG,
+                port: 9090u64,
+                routes: [vessel.model.RouteSpec { host: "admin.example.org", exposure: "access" }],
+            },
+        ],
+    }
+}
+
+fn runner_ok(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let _ = spec
+    vessel.exec.RunResult { ok: true, exit_code: 0i64 }
+}
+
+priv fn call(ident: vessel.rpc.Identity, op: str, payload: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    let req = vessel.rpc.Request { id: "req-1", op: op.clone(), payload: payload.clone() }
+    vessel.rpc.handle(ident.clone(), req, state_dir.clone(), run, { op2 => vessel.edge.memory_provider(op2) })
+}
+
+test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let edge = identity("edge", "edge_operator")
+        let obs = identity("obs", "observer")
+        let ci = identity("ci", "production_ci")
+
+        let create_payload = std.json.encode(vessel.plan.CreatePlanRequest { manifest: rpc_manifest(), inventory: rpc_inventory() })
+        let r1 = call(edge.clone(), "plan.create", create_payload.clone(), "/state", { spec => runner_ok(spec) })
+        assert r1.ok
+        let created: vessel.plan.CreatePlanResult = result_of<vessel.plan.CreatePlanResult>(r1.clone())?
+        assert created.generation == 0i64
+
+        let apply_payload = std.json.encode(vessel.plan.ApplyRequest { plan_id: created.plan_id })
+        let r2 = call(edge.clone(), "apply", apply_payload, "/state", { spec => runner_ok(spec) })
+        assert r2.ok
+        let applied: vessel.plan.ApplyResult = result_of<vessel.plan.ApplyResult>(r2.clone())?
+        assert applied.generation == 1i64
+        assert applied.routes.len() == 2u64
+
+        let deploy_payload = std.json.encode(vessel.deploy.DeployRequest {
+            server: "hel-1",
+            project: "shop",
+            environment: "production",
+            workload: "api",
+            image: IMG,
+            idempotency_key: "rpc-1",
+            request_id: "req-1",
+        })
+        let denied = call(obs.clone(), "deploy", deploy_payload.clone(), "/state", { spec => runner_ok(spec) })
+        assert !denied.ok
+        assert denied.error_code == "forbidden"
+
+        let r3 = call(ci.clone(), "deploy", deploy_payload.clone(), "/state", { spec => runner_ok(spec) })
+        assert r3.ok
+        let job: vessel.store.JobRow = result_of<vessel.store.JobRow>(r3.clone())?
+        assert job.state == "done"
+        assert job.principal == "ci"
+        let r3b = call(ci.clone(), "deploy", deploy_payload.clone(), "/state", { spec => runner_ok(spec) })
+        assert r3b.ok
+        let job2: vessel.store.JobRow = result_of<vessel.store.JobRow>(r3b.clone())?
+        assert job2.id == job.id
+
+        let id_payload = std.json.encode(vessel.rpc.JobIdRequest { id: job.id })
+        let r4 = call(obs.clone(), "job.get", id_payload, "/state", { spec => runner_ok(spec) })
+        assert r4.ok
+        let fetched: vessel.store.JobRow = result_of<vessel.store.JobRow>(r4.clone())?
+        assert fetched.id == job.id
+
+        let q_payload = std.json.encode(vessel.rpc.WorkloadQuery { server: "hel-1", project: "shop", environment: "production", workload: "api" })
+        let r5 = call(obs.clone(), "logs", q_payload.clone(), "/state", { spec => runner_ok(spec) })
+        assert r5.ok
+        let logs: vessel.rpc.LogsResult = result_of<vessel.rpc.LogsResult>(r5.clone())?
+        assert logs.jobs.len() >= 1u64
+        let r6 = call(obs.clone(), "history", q_payload.clone(), "/state", { spec => runner_ok(spec) })
+        assert r6.ok
+        let hist: vessel.rpc.HistoryResult = result_of<vessel.rpc.HistoryResult>(r6.clone())?
+        assert hist.releases.len() == 1u64
+
+        let filter_payload = std.json.encode(vessel.rpc.RoutesFilter { server: "hel-1" })
+        let r7 = call(obs.clone(), "routes.list", filter_payload, "/state", { spec => runner_ok(spec) })
+        assert r7.ok
+        let routes: vessel.rpc.RoutesResult = result_of<vessel.rpc.RoutesResult>(r7.clone())?
+        assert routes.routes.len() == 2u64
+
+        let r8 = call(ci.clone(), "plan.create", create_payload, "/state", { spec => runner_ok(spec) })
+        assert !r8.ok
+        assert r8.error_code == "forbidden"
+
+        let r9 = call(obs.clone(), "does.not.exist", "", "/state", { spec => runner_ok(spec) })
+        assert !r9.ok
+        assert r9.error_code == "bad_request"
+
+        let bad_ver = vessel.rpc.Request { v: 2u64, id: "x", op: "status" }
+        let r10 = vessel.rpc.handle(obs.clone(), bad_ver, "/state", { spec => runner_ok(spec) }, { op2 => vessel.edge.memory_provider(op2) })
+        assert !r10.ok
+        assert r10.error_code == "bad_request"
+
+        let status_req = vessel.rpc.Request { id: "s", op: "status" }
+        let r11 = vessel.rpc.handle(obs.clone(), status_req, "/state", { spec => runner_ok(spec) }, { op2 => vessel.edge.memory_provider(op2) })
+        assert r11.ok
+        let info: vessel.store.StatusInfo = result_of<vessel.store.StatusInfo>(r11.clone())?
+        assert info.routes == 2i64
+        assert info.jobs == 1i64
+        assert info.schema_version == 1i64
+
+        let audit_denied = call(obs.clone(), "audit.list", "", "/state", { spec => runner_ok(spec) })
+        assert !audit_denied.ok
+        assert audit_denied.error_code == "forbidden"
+        let admin = identity("root", "administrator")
+        let audit_ok = call(admin.clone(), "audit.list", "", "/state", { spec => runner_ok(spec) })
+        assert audit_ok.ok
+        let events: vessel.rpc.EventsResult = result_of<vessel.rpc.EventsResult>(audit_ok.clone())?
+        assert events.events.len() >= 3u64
+
+        let parsed = vessel.rpc.parse_request("not-json")
+        assert parsed.is_err()
+    }
+}

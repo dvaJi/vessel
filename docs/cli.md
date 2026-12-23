@@ -1,0 +1,248 @@
+# CLI reference
+
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+
+`vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
+
+## Conventions
+
+- **Output:** every local command writes JSON to stdout (one JSON document plus newline). `--json` is accepted for compatibility but does not change output. `vessel help`, `--help` and `-h` print plain-text usage.
+- **Errors:** `{"ok":false,"error":{"code":"<code>","message":"..."}}` with exit code `2`. Codes: `bad_request`, `not_found`, `conflict`, `forbidden`, `storage`, `execution`, `unsupported`. Usage mistakes (missing/unknown flag, unknown command or subcommand) are `bad_request`.
+- **Deploy/rollback outcome:** a deployment or rollback that executes and fails prints its **job JSON** (or rollback outcome JSON) and exits `1`. Policy/validation errors (before side effects) still exit `2` with the error envelope.
+- **Flags:** `--flag value` pairs may appear before, between or after positional words. Unknown flags fail with `bad_request`. `--dry-run`, `--json`, `--help`/`-h` take no value.
+- **Defaults:** `--db .vessel/vessel.db`, `--inventory vessel-inventory.json`, `--state-dir .vessel/data`, `--socket /run/vessel/daemon.sock`, `--provider memory`, `--cloudflare-config /etc/vessel/cloudflare-curl.conf`.
+- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 1`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
+- **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
+- **Project resolution:** `deploy`, `rollback`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
+
+## Commands
+
+| Command | Purpose | Needs DB? | Roles (RPC) |
+|---|---|---|---|
+| `server add` / `server list` | Edit or show `vessel-inventory.json` | no | local only |
+| `zone add` | Register a Cloudflare zone in the inventory | no | local only |
+| `fleet status` | Probe servers from the inventory via `ssh` | no | observer+ (`fleet.status`) |
+| `status` | Control DB counters | yes | observer+ |
+| `plan` | Validate a manifest + inventory, store a plan | yes | deployment_agent (non-prod), edge_operator, administrator |
+| `apply` | Apply a stored plan (routes + placements) | yes | edge_operator, administrator |
+| `routes list` | Show route records | yes | observer+ |
+| `deploy` | Deploy an image to an existing placement | yes | deployment_agent (non-prod), production_ci, administrator |
+| `rollback` | Restore a prior release (dry-run or real) | yes | same as `deploy` |
+| `job get` | Show one job with stage/result/output | yes | observer+ |
+| `logs` | Recent jobs (with outputs) for a workload | yes | observer+ |
+| `history` | Releases for a workload, newest first | yes | observer+ |
+| `principal add` | Register a daemon principal (`uid` → role) | yes | local only |
+| `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
+| `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
+| `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
+| `daemon` | Serve the control-plane Unix socket | yes | — |
+| `help` / `--help` / `-h` | Usage text | no | — |
+
+## Command reference
+
+### `vessel server add ALIAS --ssh HOST [--arch amd64|arm64] [--labels a,b] [--inventory PATH]`
+
+Adds or updates a server in the inventory file (creates it if missing) and prints the whole inventory.
+
+- `ALIAS` must be a lowercase slug (`a-z 0-9 - _`, max 63, not starting with `-`).
+- `HOST` must pass `valid_ssh_host` (letters, digits, `.`, `-`, `_`, `:`, `@`, max 253, no leading `-`).
+- `--arch` defaults to `amd64`; only `amd64` and `arm64` are accepted.
+- `--labels` is a comma-separated list; whitespace is trimmed.
+
+Response:
+
+```json
+{"version":1,"servers":[{"alias":"hel-1","ssh":"ssh-hel.example.net","arch":"arm64","labels":["hetzner"]}],"zones":[]}
+```
+
+### `vessel server list [--inventory PATH]`
+
+Prints the inventory JSON as-is (empty inventory if the file does not exist).
+
+### `vessel zone add NAME [--account ID] [--inventory PATH]`
+
+Registers or updates a zone in the inventory; `NAME` must be a lowercase hostname (`valid_hostname`). Prints the inventory. The inventory JSON also accepts optional `zone_id` on zones and `tunnel_id` on servers for the Cloudflare provider (edit those fields directly; see [Manifests and Compose](manifest.md#inventory)).
+
+### `vessel fleet status [--inventory PATH]`
+
+For each server in the inventory, runs the fixed argv `ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes <ssh> vessel status` (15 s timeout). The output shape is:
+
+```json
+{"servers":[{"alias":"hel-1","status":"online","detail":"..."},{"alias":"home-1","status":"unknown","detail":"timeout"}],"partial":true}
+```
+
+- `online`: the remote command exited 0 (`detail` is its stdout, expected to be the remote `vessel status` JSON).
+- `unknown`: unreachable, timeout, or a connection failure (`detail`: `timeout` / `unreachable` / process error). `partial` is `true` when any server is `unknown`.
+- The command exits `0` even when results are partial; inspect `partial` and each status.
+
+### `vessel status`
+
+Prints the control DB schema version and counters:
+
+```json
+{"schema_version":1,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
+```
+
+### `vessel plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]`
+
+Reads and decodes the manifest, validates it against the inventory and existing routes, stores a plan and prints:
+
+```json
+{
+  "plan_id": 1,
+  "hash": "15629541359390078300",
+  "generation": 0,
+  "expires_at": 1798053691277809400,
+  "actions": [
+    {"kind":"placement","target":"api","detail":"place on hel-1"},
+    {"kind":"route","target":"api.example.com","detail":"public route to api:8080 in zone example.com"},
+    {"kind":"access","target":"admin.example.org","detail":"provision Access protection before DNS for admin"}
+  ]
+}
+```
+
+- `--server` must match the manifest's `destination`; when omitted, `destination` is used.
+- `actions` kinds: `placement` (one per workload), `access` (one per non-skipped `access` route), `route` (one per non-skipped route).
+- `hash` is FNV-1a of `manifest JSON | server | generation`; `expires_at` is wall-clock nanoseconds (default TTL 3600 s). `generation` is the server generation the plan expects (0 for a new server).
+- Re-plan with identical active routes skips those route actions; conflicting ownership/settings fail with `conflict`. Validation failures are `bad_request` with all issues joined by `; `. See [Manifests and Compose](manifest.md).
+
+### `vessel apply --plan PLAN_ID [--provider memory|cloudflare] [--cloudflare-config PATH]`
+
+Applies a pending, non-expired, non-stale plan as principal `operator`/`administrator`. Returns:
+
+```json
+{
+  "plan_id": 1,
+  "server": "hel-1",
+  "generation": 1,
+  "routes": [
+    {"id":1,"host":"api.example.com","path":"/","exposure":"public","project":"shop","environment":"production","workload":"api","server":"hel-1","zone":"example.com","access_app_id":"","dns_record_id":"ensure_dns:api.example.com","state":"active"}
+  ]
+}
+```
+
+- Route provider fields come from the selected edge provider. With the default `memory` provider ids look like `ensure_access:<host>`, `ensure_route:<host>`, `ensure_dns:<host>`.
+- `--provider cloudflare` runs the fixed-argv `curl` adapter for Access apps/policies and proxied CNAME DNS records (`access_app_id` / `dns_record_id` then hold Cloudflare ids). It requires plan metadata sourced from the inventory (`zone.account`, `zone.zone_id`, `server.tunnel_id`); the API token lives in the 0600 `--cloudflare-config` curl config file (`header = "Authorization: Bearer <token>"`). Local route steps are no-ops because ports are bound to loopback and cloudflared ingress mappings are pre-provisioned. Conflicting unmanaged DNS records fail rather than being overwritten. See [Deployment and releases](deployment.md#cloudflare-edge-provider).
+- Failure returns `execution` (with `access_only` / `rolled_back` route rows recorded for compensation; see [Architecture](architecture.md)).
+- The daemon/RPC path uses the provider selected when the daemon starts (`vessel daemon --provider ...`).
+
+### `vessel routes list [--server ALIAS] [--project NAME]`
+
+Prints `{"routes":[RouteRow...]}` ordered by host. `RouteRow` fields: `id, host, path, exposure, project, environment, workload, server, zone, access_app_id, dns_record_id, state`. Filters are optional exact matches.
+
+### `vessel deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV] [--project NAME] [--idempotency-key KEY] [--request-id ID] [--state-dir DIR]`
+
+Runs the deploy pipeline (see [Architecture](architecture.md)). Requirements:
+
+- a placement must exist for `(server, project, environment, workload)` (create one with `plan` + `apply`);
+- `--env production` requires `IMAGE` to contain `@sha256:` (immutable digest); non-production may use tags;
+- `--project` may be omitted only when the placement lookup is unambiguous.
+
+Prints the job row:
+
+```json
+{"id":1,"principal":"operator","role":"administrator","kind":"deploy","target":"hel-1/shop/production/api",
+ "request_id":"req-1","idempotency_key":"k-1","payload_hash":"9465778353439303422",
+ "state":"done","stage":"done","result":"{\"release\":1,\"image\":\"...\",\"error\":\"\"}",
+ "output":"pull: ok ...\nup: ok ...\nreadiness: ok after 0 retries\n",
+ "created_at":0,"updated_at":0}
+```
+
+- Exit code `0` when `state` is `done`; `1` when `state` is `failed` (the job JSON still prints; `stage` is the failed step, `result` holds the error).
+- The same `--idempotency-key` with the same request returns the stored job (no new release); a different request under the same key fails with `conflict`.
+- Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line.
+
+### `vessel rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME] [--dry-run] [--idempotency-key KEY] [--request-id ID]`
+
+Validates the target release and either returns a dry-run plan (`dry_run: true`, `job_id: 0`, `state: "planned"`) or executes the rollback and returns:
+
+```json
+{"dry_run":false,"job_id":3,"state":"done","stage":"done","from_release":2,"to_release":1,
+ "steps":[{"step":"compose-up","detail":"activate release 1: state/releases/1/compose.yaml"},
+          {"step":"readiness","detail":"probe /"}]}
+```
+
+- Rejects a target that belongs to another placement, is `failed`, or is already active (`conflict`).
+- A failed rollback prints `state: "failed"`, `stage: "readiness"`/`"compose-up"` and exits `1`; the active release stays unchanged (compensation runs the current active Compose file).
+- `--dry-run` does not write the DB or run Docker.
+
+### `vessel job get JOB_ID`
+
+Prints the `JobRow` JSON or fails with `not_found`.
+
+### `vessel logs WORKLOAD --server ALIAS [--env ENV] [--project NAME]`
+
+Resolves the placement's project and prints:
+
+```json
+{"workload":"api","jobs":[JobRow...]}
+```
+
+Newest 20 jobs for target `<server>/<project>/<env>/<workload>`, newest first, including outputs.
+
+### `vessel history WORKLOAD --server ALIAS [--env ENV] [--project NAME]`
+
+Prints `{"workload":"api","releases":[ReleaseRow...]}` newest first. `ReleaseRow` fields: `id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release`.
+
+### `vessel principal add NAME --role ROLE --uid UID`
+
+Registers/updates a daemon principal (used by RPC identity resolution) and prints `{"name":"...","role":"...","uid":0}`. Roles: `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator`. `--uid` may be omitted (stored as `-1`, matches no local user). See [Daemon and RPC](daemon-rpc.md).
+
+### `vessel secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]`
+
+Decrypts each unique secret declared in the manifest into `/etc/vessel/secrets/<project>/<environment>/<NAME>` (or `--base DIR`) using fixed argv `sops --decrypt --output <dest> <source>`. Expected encrypted sources: `<source>/<project>/<environment>/<NAME>.sops.yaml`. Missing source files are reported as failures; `--dry-run` checks sources and lists planned names without running `sops` or creating directories. SOPS/age keys stay in the host's standard sops/age configuration.
+
+Output:
+
+```json
+{"project":"shop","environment":"production","base":"/etc/vessel/secrets","dry_run":false,"planned":[],"synced":["DATABASE_URL"],"failed":[{"name":"API_KEY","error":"sops exit 1: failed to get the data key"}]}
+```
+
+Exit code `1` when `failed` is non-empty (the JSON is still printed); otherwise `0`. `--source` or `--file` missing is `bad_request` (exit `2`).
+
+### `vessel audit list [--json]`
+
+Exports all audit events (`plan.create`, `apply`, `deploy`, `rollback`) newest-last as `{"events":[EventRow...]}`. `EventRow` fields: `id, at, principal, role, action, target, outcome, detail`. Local CLI runs as administrator; over RPC the op is `audit.list` and is restricted to `administrator` (`observer` gets `forbidden`). Use it to copy the audit trail off-host for retention.
+
+### `vessel rpc [--socket PATH]`
+
+Reads one JSON request line (bounded to 64 KiB) from stdin, connects to the daemon socket, prints the daemon's response line to stdout. It opens no database and needs only stdio + the socket. A bridge-level failure (cannot connect, oversized/empty frame) prints the standard error envelope and exits `2`; a daemon response (even `ok:false`) is printed as-is with exit `0`. Protocol details: [Daemon and RPC](daemon-rpc.md).
+
+### `vessel daemon [--socket PATH] [--state-dir DIR] [--provider memory|cloudflare] [--cloudflare-config PATH]`
+
+Serves the Unix-socket RPC endpoint (Linux/macOS only; Windows fails with `unsupported`) using the `--db` control database. It removes a stale socket path before listening, dispatches requests as peer-uid identities (with a 10 s bounded read per connection and a 64 KiB frame cap) and runs until killed. The provider selected at startup is used for `apply` requests. Under systemd, set a umask/group so the socket is reachable by the principal users (the socket is peer-uid authenticated, so access can be granted to the principal uids' group; see [Daemon and RPC](daemon-rpc.md) and [Deployment and releases](deployment.md)).
+
+### `vessel help` / `--help` / `-h`
+
+Prints usage text (no database touched).
+
+## Flag summary
+
+| Flag | Applies to | Meaning |
+|---|---|---|
+| `--db PATH` | all DB commands, `daemon` | SQLite control DB path (default `.vessel/vessel.db`) |
+| `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
+| `--state-dir DIR` | `deploy`, `rollback`, `daemon` | release Compose file root (default `.vessel/data`) |
+| `--server ALIAS` | `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list` | server alias / destination |
+| `--project NAME` | `deploy`, `rollback`, `logs`, `history`, `routes list` | project disambiguation / filter |
+| `--env ENV` | `deploy`, `rollback`, `logs`, `history` | environment (default `production`) |
+| `--image IMAGE` | `deploy` | image reference (`name@sha256:...` required for production) |
+| `--ssh HOST` | `server add` | SSH destination hostname |
+| `--arch amd64\|arm64` | `server add` | server architecture (default `amd64`) |
+| `--labels a,b` | `server add` | comma-separated labels |
+| `--account ID` | `zone add` | Cloudflare account identifier (syndicated into plan metadata) |
+| `--file PATH` | `plan`, `secrets sync` | manifest JSON path (required) |
+| `--source DIR` | `secrets sync` | directory containing `<project>/<environment>/<NAME>.sops.yaml` (required) |
+| `--base DIR` | `secrets sync` | decrypted secret output root (default `/etc/vessel/secrets`) |
+| `--provider memory\|cloudflare` | `apply`, `daemon` | edge provider (default `memory`) |
+| `--cloudflare-config PATH` | `apply`, `daemon` | curl config holding the Cloudflare API token (default `/etc/vessel/cloudflare-curl.conf`) |
+| `--plan ID` | `apply` | plan id (required) |
+| `--to RELEASE_ID` | `rollback` | target release id (required) |
+| `--dry-run` | `rollback`, `secrets sync` | plan only / check sources without side effects |
+| `--idempotency-key KEY` | `deploy`, `rollback` | replay-safe key bound to payload hash |
+| `--request-id ID` | `deploy`, `rollback` | stored with the job for correlation |
+| `--role ROLE` / `--uid UID` | `principal add` | principal role and local uid |
+| `--socket PATH` | `rpc`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
+| `--json` | all | accepted no-op (output is always JSON) |
+
+Related: [Manifests and Compose](manifest.md) for input schemas, [Daemon and RPC](daemon-rpc.md) for the remote protocol, [Troubleshooting](troubleshooting.md) for error fixes.

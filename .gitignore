@@ -1,0 +1,13 @@
+.blood/
+.vessel/
+dist/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/vessel
+/vessel.exe
+/.vessel-data/

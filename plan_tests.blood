@@ -1,0 +1,312 @@
+// Tests for vessel.plan create/apply, compensation, staleness and roles.
+namespace vessel.tests.plan;
+
+priv fn must<T: std.Clone>(o: Option<T>, what: str) -> T fails { vessel.err.VError } {
+    match o {
+        Option.Some(v) => v.clone(),
+        Option.None => fail vessel.err.VError.NotFound { what: what.clone() },
+    }
+}
+
+fn demo_inventory() -> vessel.model.Inventory {
+    vessel.model.Inventory {
+        servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", arch: "arm64", tunnel_id: "tun-1" }],
+        zones: [
+            vessel.model.ZoneSpec { name: "example.com", account: "acct-1", zone_id: "zone-1" },
+            vessel.model.ZoneSpec { name: "example.org" },
+        ],
+    }
+}
+
+fn demo_manifest() -> vessel.model.Manifest {
+    vessel.model.Manifest {
+        project: "shop",
+        environment: "production",
+        destination: "hel-1",
+        workloads: [
+            vessel.model.WorkloadSpec {
+                name: "api",
+                image: "ghcr.io/owner/api@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                port: 8080u64,
+                readiness: "/health",
+                routes: [vessel.model.RouteSpec { host: "api.example.com", exposure: "public" }],
+                arches: ["arm64"],
+            },
+            vessel.model.WorkloadSpec {
+                name: "admin",
+                image: "ghcr.io/owner/admin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                port: 9090u64,
+                routes: [vessel.model.RouteSpec { host: "admin.example.org", exposure: "access" }],
+            },
+            vessel.model.WorkloadSpec {
+                name: "pg",
+                image: "postgres:16",
+                volume: "pg-data",
+                mount_path: "/var/lib/postgresql/data",
+                exposure: "internal",
+            },
+        ],
+    }
+}
+
+fn fail_admin_dns(op: vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome {
+    if op.kind == vessel.edge.OP_ENSURE_DNS && op.host == "admin.example.org" {
+        vessel.edge.failure("simulated dns outage")
+    } else {
+        vessel.edge.memory_provider(op)
+    }
+}
+
+priv fn create_demo(principal: str, role: str) -> vessel.plan.CreatePlanResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.plan.create(
+        vessel.plan.CreatePlanRequest { manifest: demo_manifest(), inventory: demo_inventory() },
+        principal.clone(),
+        role.clone(),
+    )?
+}
+
+test "plan records host_port override as effective route host port" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let w = vessel.model.WorkloadSpec {
+            name: "web",
+            image: "ghcr.io/owner/web@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            port: 80u64,
+            host_port: 18080u64,
+            routes: [vessel.model.RouteSpec { host: "web.example.com", exposure: "public" }],
+        }
+        let m = vessel.model.Manifest { project: "shop", environment: "production", destination: "hel-1", workloads: [w] }
+        let res = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory: demo_inventory() }, "operator", "administrator")?
+        let row = must(vessel.store.get_plan(res.plan_id)?, "plan")?
+        let payload: vessel.model.PlanPayload = vessel.model.decode_json<vessel.model.PlanPayload>(row.payload.clone())?
+        let r = must(payload.routes.get_cloned(0u64), "route")?
+        assert r.port == 80u64
+        assert r.host_port == 18080u64
+    }
+}
+
+test "plan create and apply activate placements and routes, then skip unchanged routes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let res = create_demo("operator", "administrator")?
+        assert res.generation == 0i64
+        assert res.actions.len() == 6u64
+        assert res.hash.len() > 0u64
+        let plan_row = must(vessel.store.get_plan(res.plan_id)?, "plan")?
+        let payload: vessel.model.PlanPayload = vessel.model.decode_json<vessel.model.PlanPayload>(plan_row.payload.clone())?
+        let first_route = must(payload.routes.get_cloned(0u64), "planned route")?
+        assert first_route.host == "api.example.com"
+        assert first_route.host_port == 8080u64
+        assert first_route.account_id == "acct-1"
+        assert first_route.zone_id == "zone-1"
+        assert first_route.tunnel_id == "tun-1"
+        let applied = vessel.plan.apply(
+            vessel.plan.ApplyRequest { plan_id: res.plan_id },
+            "operator",
+            "administrator",
+            { op => vessel.edge.memory_provider(op) },
+        )?
+        assert applied.generation == 1i64
+        assert applied.routes.len() == 2u64
+
+        let api_route = must(vessel.store.get_route("api.example.com")?, "api route")?
+        assert api_route.state == "active"
+        assert api_route.dns_record_id == "ensure_dns:api.example.com"
+        assert api_route.access_app_id == ""
+        let admin_route = must(vessel.store.get_route("admin.example.org")?, "admin route")?
+        assert admin_route.state == "active"
+        assert admin_route.access_app_id == "ensure_access:admin.example.org"
+        assert admin_route.dns_record_id == "ensure_dns:admin.example.org"
+
+        let placement = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?
+        assert placement.desired_generation == 1i64
+        assert placement.status == "planned"
+        assert vessel.store.server_generation("hel-1")? == 1i64
+
+        let again_ok: bool = try {
+            let _ = vessel.plan.apply(
+                vessel.plan.ApplyRequest { plan_id: res.plan_id },
+                "operator",
+                "administrator",
+                { op => vessel.edge.memory_provider(op) },
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !again_ok
+
+        let res2 = vessel.plan.create(
+            vessel.plan.CreatePlanRequest { manifest: demo_manifest(), inventory: demo_inventory() },
+            "operator",
+            "administrator",
+        )?
+        assert res2.generation == 1i64
+        let route_actions: u64 = 0u64
+        let actions2: Vec<vessel.model.PlanAction> = res2.actions.clone()
+        for a in actions2 {
+            if a.kind == "route" || a.kind == "access" { route_actions = route_actions + 1u64 }
+        }
+        assert route_actions == 0u64
+    }
+}
+
+test "apply compensates applied routes on failure and keeps Access protection recorded" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let res = create_demo("operator", "administrator")?
+        let failed: bool = try {
+            let _ = vessel.plan.apply(
+                vessel.plan.ApplyRequest { plan_id: res.plan_id },
+                "operator",
+                "administrator",
+                { op => fail_admin_dns(op) },
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert failed
+        let api_route = must(vessel.store.get_route("api.example.com")?, "api route")?
+        assert api_route.state == "rolled_back"
+        assert api_route.dns_record_id == ""
+        let admin_route = must(vessel.store.get_route("admin.example.org")?, "admin route")?
+        assert admin_route.state == "access_only"
+        assert admin_route.access_app_id == "ensure_access:admin.example.org"
+        assert admin_route.dns_record_id == ""
+        assert must(vessel.store.get_plan(res.plan_id)?, "plan")?.state == "failed"
+        assert vessel.store.server_generation("hel-1")? == 0i64
+        let pl = vessel.store.get_placement("hel-1", "shop", "production", "api")?
+        assert pl is .None
+    }
+}
+
+test "stale and expired plans are rejected" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let res = create_demo("operator", "administrator")?
+        vessel.store.set_server_generation("hel-1", 5i64)?
+        let stale: bool = try {
+            let _ = vessel.plan.apply(
+                vessel.plan.ApplyRequest { plan_id: res.plan_id },
+                "operator",
+                "administrator",
+                { op => vessel.edge.memory_provider(op) },
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert stale
+
+        let res2 = vessel.plan.create(
+            vessel.plan.CreatePlanRequest { manifest: demo_manifest(), inventory: demo_inventory(), ttl_s: -10i64 },
+            "operator",
+            "administrator",
+        )?
+        let expired: bool = try {
+            let _ = vessel.plan.apply(
+                vessel.plan.ApplyRequest { plan_id: res2.plan_id },
+                "operator",
+                "administrator",
+                { op => vessel.edge.memory_provider(op) },
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert expired
+        assert must(vessel.store.get_plan(res2.plan_id)?, "plan")?.state == "expired"
+    }
+}
+
+test "route ownership conflicts are rejected at plan time" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let res = create_demo("operator", "administrator")?
+        let _ = vessel.plan.apply(
+            vessel.plan.ApplyRequest { plan_id: res.plan_id },
+            "operator",
+            "administrator",
+            { op => vessel.edge.memory_provider(op) },
+        )?
+        let intruding = vessel.model.Manifest {
+            project: "other",
+            environment: "staging",
+            destination: "hel-1",
+            workloads: [vessel.model.WorkloadSpec {
+                name: "api",
+                image: "img",
+                port: 8081u64,
+                routes: [vessel.model.RouteSpec { host: "api.example.com", exposure: "public" }],
+            }],
+        }
+        let conflicted: bool = try {
+            let _ = vessel.plan.create(
+                vessel.plan.CreatePlanRequest { manifest: intruding, inventory: demo_inventory() },
+                "operator",
+                "administrator",
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !conflicted
+    }
+}
+
+test "role checks gate plan creation and apply" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let observer_denied: bool = try {
+            let _ = create_demo("obs", "observer")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert observer_denied
+
+        let staging = demo_manifest()
+        staging.environment = "staging"
+        let agent_staging = vessel.plan.create(
+            vessel.plan.CreatePlanRequest { manifest: staging.clone(), inventory: demo_inventory() },
+            "agent",
+            "deployment_agent",
+        )?
+        assert agent_staging.generation == 0i64
+
+        let agent_prod_denied: bool = try {
+            let _ = create_demo("agent", "deployment_agent")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert agent_prod_denied
+
+        let ci_apply_denied: bool = try {
+            let _ = vessel.plan.apply(
+                vessel.plan.ApplyRequest { plan_id: agent_staging.plan_id },
+                "ci",
+                "production_ci",
+                { op => vessel.edge.memory_provider(op) },
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert ci_apply_denied
+
+        let edge_res = vessel.plan.create(
+            vessel.plan.CreatePlanRequest { manifest: demo_manifest(), inventory: demo_inventory() },
+            "edge",
+            "edge_operator",
+        )?
+        let applied = vessel.plan.apply(
+            vessel.plan.ApplyRequest { plan_id: edge_res.plan_id },
+            "edge",
+            "edge_operator",
+            { op => vessel.edge.memory_provider(op) },
+        )?
+        assert applied.generation == 1i64
+    }
+}

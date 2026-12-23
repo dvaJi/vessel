@@ -1,0 +1,282 @@
+// vessel.daemon - Unix-socket daemon loop, peer-uid identity lookup, and the DB-free `vessel rpc` stdio bridge.
+namespace vessel.daemon;
+
+pub fn resolve_identity(fd: std.os.Fd) -> Result<vessel.rpc.Identity, vessel.err.VError> needs { sql.Db, std.sys.Unix } {
+    let peer_res: Result<std.os.UnixPeer, std.sys.IoError> = try {
+        Result.Ok(std.sys.Unix.peer(fd)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let peer = match peer_res {
+        Result.Ok(p) => p,
+        Result.Err(_) => return Result.Err(vessel.err.VError.Execution { message: "cannot read peer credentials" }),
+    }
+    let uid: i64 = peer.uid().to_i64()
+    let lookup: Result<Option<vessel.store.PrincipalRow>, vessel.err.VError> = try {
+        Result.Ok(vessel.store.get_principal_by_uid(uid)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match lookup {
+        Result.Ok(opt) => match opt {
+            Option.Some(p) => Result.Ok(vessel.rpc.Identity { name: p.name.clone(), role: p.role.clone() }),
+            Option.None => Result.Err(vessel.err.VError.Forbidden { message: "no principal for local uid ${uid}" }),
+        },
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
+pub const READ_TIMEOUT_NS: u64 = 10_000_000_000u64
+pub const READ_POLL_STEP_MS: i64 = 10i64
+
+/// Reads one newline-terminated frame (<= MAX_FRAME_BYTES) from a non-blocking socket,
+/// polling until `timeout_ns` elapses since `start`.
+priv fn read_loop(fd: std.os.Fd, timeout_ns: u64, start: u64) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    loop {
+        let recv_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv(fd, mut rx)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match recv_res {
+            Result.Ok(n) => {
+                if rx.len() > vessel.rpc.MAX_FRAME_BYTES {
+                    return Result.Err(vessel.err.VError.BadRequest { message: "frame too large" })
+                }
+                let text: str = rx.to_str() ?? ""
+                if text.contains("\n") || n == 0u64 {
+                    let parts: Vec<str> = text.split("\n")
+                    let first: str = parts.get_cloned(0u64) ?? ""
+                    if first.len() == 0u64 {
+                        return Result.Err(vessel.err.VError.BadRequest { message: "empty frame" })
+                    }
+                    return Result.Ok(first)
+                }
+            }
+            Result.Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) {
+                    return Result.Err(vessel.err.VError.Storage { message: "socket read failed" })
+                }
+                let now: u64 = std.sys.Clock.now()
+                let elapsed: u64 = if now >= start { now - start } else { 0u64 }
+                if elapsed >= timeout_ns {
+                    return Result.Err(vessel.err.VError.Execution { message: "connection read timed out" })
+                }
+                std.sys.Clock.sleep(std.time.millis(vessel.daemon.READ_POLL_STEP_MS))
+            }
+        }
+    }
+}
+
+/// Reads one frame from `fd` with a bounded total wait; the socket is left blocking again on exit.
+pub fn read_line_within(fd: std.os.Fd, timeout_ns: u64) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
+    let setup_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !setup_ok {
+        return Result.Err(vessel.err.VError.Storage { message: "socket setup failed" })
+    }
+    let start: u64 = std.sys.Clock.now()
+    let outcome: Result<str, vessel.err.VError> = vessel.daemon.read_loop(fd, timeout_ns, start)
+    let restore_ok: bool = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        true
+    } catch {
+        _ => false,
+    }
+    let _ = restore_ok
+    outcome
+}
+
+/// Reads one frame with the default READ_TIMEOUT_NS bound (10 seconds).
+pub fn read_line(fd: std.os.Fd) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
+    vessel.daemon.read_line_within(fd, vessel.daemon.READ_TIMEOUT_NS)
+}
+
+pub fn write_line(fd: std.os.Fd, text: str) -> Result<(), vessel.err.VError> needs { std.sys.Net } {
+    let line: str = "${text}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    let res: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.send(fd, bytes)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        Result.Ok(_) => Result.Ok(()),
+        Result.Err(_) => Result.Err(vessel.err.VError.Storage { message: "socket write failed" }),
+    }
+}
+
+pub fn write_error(fd: std.os.Fd, id: str, e: vessel.err.VError) -> Result<(), vessel.err.VError> needs { std.sys.Net } {
+    let info = vessel.err.detail(e.clone())
+    let resp = vessel.rpc.Response {
+        v: 1u64,
+        id: id.clone(),
+        ok: false,
+        result: "",
+        error_code: info.code.clone(),
+        error_message: info.message.clone(),
+    }
+    vessel.daemon.write_line(fd, vessel.rpc.encode_response(resp))
+}
+
+pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_config: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let line_res: Result<str, vessel.err.VError> = vessel.daemon.read_line(fd)
+    match line_res {
+        Result.Err(e) => {
+            let _ = vessel.daemon.write_error(fd, "", e)
+        }
+        Result.Ok(line) => {
+            let parsed: Result<vessel.rpc.Request, vessel.err.VError> = vessel.rpc.parse_request(line.clone())
+            match parsed {
+                Result.Err(e) => {
+                    let _ = vessel.daemon.write_error(fd, "", e)
+                }
+                Result.Ok(req) => {
+                    let req_id: str = req.id.clone()
+                    let id_res: Result<vessel.rpc.Identity, vessel.err.VError> = vessel.daemon.resolve_identity(fd)
+                    match id_res {
+                        Result.Err(e) => {
+                            let _ = vessel.daemon.write_error(fd, req_id, e)
+                        }
+                        Result.Ok(ident) => {
+                            let resp: vessel.rpc.Response = if provider == "cloudflare" {
+                                vessel.rpc.handle(
+                                    ident,
+                                    req,
+                                    state_dir.clone(),
+                                    { spec => vessel.exec.live_run(spec) },
+                                    { op => vessel.edge.cloudflare_op(op, cloudflare_config.clone(), { spec => vessel.exec.live_run(spec) }) },
+                                )
+                            } else if provider.len() == 0u64 || provider == "memory" {
+                                vessel.rpc.handle(
+                                    ident,
+                                    req,
+                                    state_dir.clone(),
+                                    { spec => vessel.exec.live_run(spec) },
+                                    { op => vessel.edge.memory_provider(op) },
+                                )
+                            } else {
+                                let _ = vessel.daemon.write_error(fd, req_id.clone(), vessel.err.VError.BadRequest { message: "unknown provider '${provider}' (use memory or cloudflare)" })
+                                return
+                            }
+                            let text: str = vessel.rpc.encode_response(resp)
+                            let _ = vessel.daemon.write_line(fd, text)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ()
+}
+
+pub fn serve(socket_path: str, state_dir: str, provider: str, cloudflare_config: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } fails { vessel.err.VError } {
+    if !(std.os.target() is .Linux | .MacOs) {
+        fail vessel.err.VError.Unsupported { message: "daemon socket mode requires Linux or macOS" }
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(socket_path.clone())?
+    } catch {
+        _ => false,
+    }
+    if exists {
+        let _ = try {
+            std.sys.Fs.remove(socket_path.clone())?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Unix.listen(socket_path.clone(), 16)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let listener: std.os.Fd = match listen_res {
+        Result.Ok(fd) => fd,
+        Result.Err(_) => fail vessel.err.VError.Storage { message: "cannot listen on '${socket_path}'" },
+    }
+    let stop: bool = false
+    while !stop {
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Unix.accept(listener)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match accepted {
+            Result.Ok(fd) => {
+                vessel.daemon.handle_conn(fd, state_dir.clone(), provider.clone(), cloudflare_config.clone())
+                std.sys.Net.close_quiet(move fd)
+            }
+            Result.Err(_) => (),
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    0u8
+}
+
+pub fn rpc_bridge(socket_path: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    if !(std.os.target() is .Linux | .MacOs) {
+        fail vessel.err.VError.Unsupported { message: "rpc bridge requires Linux or macOS" }
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let done: bool = false
+    while !done {
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Stdio.read_in(mut rx)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let n: u64 = match read_res {
+            Result.Ok(v) => v,
+            Result.Err(_) => fail vessel.err.VError.Execution { message: "stdin read failed" },
+        }
+        if rx.len() > vessel.rpc.MAX_FRAME_BYTES {
+            fail vessel.err.VError.BadRequest { message: "frame too large" }
+        }
+        if n == 0u64 {
+            done = true
+        } else {
+            let text: str = rx.to_str() ?? ""
+            if text.contains("\n") { done = true }
+        }
+    }
+    let text: str = rx.to_str() ?? ""
+    let parts: Vec<str> = text.split("\n")
+    let line: str = parts.get_cloned(0u64) ?? ""
+    if line.trim().len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "empty request on stdin" }
+    }
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Unix.connect(socket_path.clone())?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let fd: std.os.Fd = match conn_res {
+        Result.Ok(f) => f,
+        Result.Err(_) => fail vessel.err.VError.Storage { message: "cannot connect to daemon socket '${socket_path}'" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    match vessel.daemon.write_line(fd, line.clone()) {
+        Result.Ok(_) => (),
+        Result.Err(e) => fail e,
+    }
+    let resp_res: Result<str, vessel.err.VError> = vessel.daemon.read_line(fd)
+    let resp_text: str = match resp_res {
+        Result.Ok(t) => t,
+        Result.Err(e) => fail e,
+    }
+    let ok_write: bool = try {
+        std.sys.Stdio.write_out("${resp_text}\n")?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok_write { return 2u8 }
+    0u8
+}

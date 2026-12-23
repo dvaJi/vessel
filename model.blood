@@ -1,0 +1,384 @@
+// vessel.model - manifest/inventory/plan types, validation rules, host/name/arch checks and FNV-1a hashing.
+namespace vessel.model;
+
+pub const EXPOSURE_INTERNAL: str = "internal"
+pub const EXPOSURE_ACCESS: str = "access"
+pub const EXPOSURE_PUBLIC: str = "public"
+
+pub const ARCH_AMD64: str = "amd64"
+pub const ARCH_ARM64: str = "arm64"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RouteSpec {
+    pub host: str,
+    pub path: str = "/",
+    pub exposure: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkloadSpec {
+    pub name: str,
+    pub image: str,
+    pub port: u64 = 0,
+    pub host_port: u64 = 0,
+    pub readiness: str = "",
+    pub memory: str = "",
+    pub replicas: u64 = 1,
+    pub volume: str = "",
+    pub mount_path: str = "",
+    pub secrets: Vec<str> = [],
+    pub routes: Vec<RouteSpec> = [],
+    pub exposure: str = "",
+    pub arches: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Manifest {
+    pub version: u64 = 1,
+    pub project: str,
+    pub environment: str = "production",
+    pub destination: str,
+    pub workloads: Vec<WorkloadSpec> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ServerSpec {
+    pub alias: str,
+    pub ssh: str,
+    pub arch: str = "amd64",
+    pub labels: Vec<str> = [],
+    /// Optional Cloudflare Tunnel id for this server (used by the Cloudflare edge provider).
+    pub tunnel_id: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ZoneSpec {
+    pub name: str,
+    pub account: str = "",
+    /// Optional Cloudflare zone id for the zone (used by the Cloudflare edge provider).
+    pub zone_id: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Inventory {
+    pub version: u64 = 1,
+    pub servers: Vec<ServerSpec> = [],
+    pub zones: Vec<ZoneSpec> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlanRoute {
+    pub host: str,
+    pub path: str = "/",
+    pub exposure: str,
+    pub workload: str,
+    pub zone: str = "",
+    pub port: u64 = 0,
+    /// Effective loopback host port (host_port if set, else port) for cloudflared/route wiring.
+    pub host_port: u64 = 0,
+    pub account_id: str = "",
+    pub zone_id: str = "",
+    pub tunnel_id: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlanAction {
+    pub kind: str,
+    pub target: str,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlanPayload {
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub generation: i64,
+    pub manifest_hash: str,
+    pub workloads: Vec<WorkloadSpec>,
+    pub routes: Vec<PlanRoute>,
+    pub actions: Vec<PlanAction>,
+}
+
+pub fn valid_exposure(s: str) -> bool {
+    s == EXPOSURE_INTERNAL || s == EXPOSURE_ACCESS || s == EXPOSURE_PUBLIC
+}
+
+pub fn valid_arch(s: str) -> bool {
+    s == ARCH_AMD64 || s == ARCH_ARM64
+}
+
+pub fn valid_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 63u64 { return false }
+    if s.byte(0u64) == '-' { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            ()
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_ssh_host(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 253u64 { return false }
+    if s.byte(0u64) == '-' { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == ':' || c == '@' {
+            ()
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_secret_name(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+            ()
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_volume_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 63u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            ()
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_hostname(h: str) -> bool {
+    let n: u64 = h.len()
+    if n == 0u64 || n > 253u64 { return false }
+    if h.byte(0u64) == '.' || h.byte(n - 1u64) == '.' { return false }
+    let prev_dot: bool = true
+    let label_len: u64 = 0u64
+    let dots: u64 = 0u64
+    for i in 0..n {
+        let c: u8 = h.byte(i)
+        if c == '.' {
+            if prev_dot { return false }
+            if label_len == 0u64 || label_len > 63u64 { return false }
+            if h.byte(i - 1u64) == '-' { return false }
+            prev_dot = true
+            label_len = 0u64
+            dots = dots + 1u64
+        } else if c == '-' {
+            if prev_dot { return false }
+            prev_dot = false
+            label_len = label_len + 1u64
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            prev_dot = false
+            label_len = label_len + 1u64
+        } else {
+            return false
+        }
+        if label_len > 63u64 { return false }
+    }
+    if label_len == 0u64 || dots == 0u64 { return false }
+    true
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@overflow(wrap)
+pub fn fnv1a(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+pub fn find_server(inv: Inventory, alias: str) -> Option<ServerSpec> {
+    let servers: Vec<ServerSpec> = inv.servers.clone()
+    for s in servers {
+        if s.alias == alias { return Option.Some(s.clone()) }
+    }
+    Option.None
+}
+
+pub fn zone_for_host(inv: Inventory, host: str) -> Option<ZoneSpec> {
+    let best: Option<ZoneSpec> = Option.None
+    let best_len: u64 = 0u64
+    let zones: Vec<ZoneSpec> = inv.zones.clone()
+    for z in zones {
+        let name: str = z.name.clone()
+        let matches: bool = host == name || host.ends_with(".${name}")
+        if matches && name.len() > best_len {
+            best = Option.Some(z.clone())
+            best_len = name.len()
+        }
+    }
+    best
+}
+
+pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
+    let issues: Vec<str> = []
+    if m.version != 1u64 { issues.push("manifest version must be 1") }
+    if m.project.len() == 0u64 { issues.push("project is required") }
+    else if !valid_name(m.project.clone()) { issues.push("project name '${m.project}' is invalid") }
+    if m.environment.len() == 0u64 { issues.push("environment is required") }
+    else if !valid_name(m.environment.clone()) { issues.push("environment name '${m.environment}' is invalid") }
+
+    let server_arch: str = ""
+    if m.destination.len() == 0u64 {
+        issues.push("destination is required")
+    } else {
+        match find_server(inv.clone(), m.destination.clone()) {
+            Option.Some(s) => {
+                server_arch = s.arch.clone()
+                if !valid_arch(s.arch) {
+                    issues.push("destination '${m.destination}' has invalid arch '${s.arch}'")
+                }
+            }
+            Option.None => issues.push("destination '${m.destination}' is not in the inventory"),
+        }
+    }
+
+    let names: Vec<str> = []
+    let ports: Vec<u64> = []
+    let volumes: Vec<str> = []
+    let hosts: Vec<str> = []
+
+    if m.workloads.len() == 0u64 { issues.push("at least one workload is required") }
+
+    let workloads: Vec<WorkloadSpec> = m.workloads.clone()
+    for w in workloads {
+        let wname: str = w.name.clone()
+        let wimage: str = w.image.clone()
+        let wport: u64 = w.port
+        let whost_port: u64 = w.host_port
+        let wreadiness: str = w.readiness.clone()
+        let wreplicas: u64 = w.replicas
+        let wvolume: str = w.volume.clone()
+        let wmount: str = w.mount_path.clone()
+        let wsecrets: Vec<str> = w.secrets.clone()
+        let warches: Vec<str> = w.arches.clone()
+        let wexposure: str = w.exposure.clone()
+        let wroutes: Vec<RouteSpec> = w.routes.clone()
+
+        if wname.len() == 0u64 {
+            issues.push("workload name is required")
+        } else if !valid_name(wname.clone()) {
+            issues.push("workload name '${wname}' is invalid")
+        } else if names.contains(wname.clone()) {
+            issues.push("duplicate workload name '${wname}'")
+        } else {
+            names.push(wname.clone())
+        }
+        if wimage.len() == 0u64 { issues.push("workload '${wname}' needs an image") }
+        if wreplicas == 0u64 { issues.push("workload '${wname}' must have at least one replica") }
+        if wmount.len() > 0u64 && !wmount.starts_with("/") {
+            issues.push("workload '${wname}' mount_path must start with /")
+        }
+        if warches.len() > 0u64 && server_arch.len() > 0u64 && !warches.contains(server_arch.clone()) {
+            issues.push("workload '${wname}' does not support destination arch '${server_arch}'")
+        }
+        for sec in move wsecrets {
+            if !valid_secret_name(sec.clone()) {
+                issues.push("workload '${wname}' secret name '${sec}' is invalid")
+            }
+        }
+        if wvolume.len() > 0u64 {
+            if !valid_volume_name(wvolume.clone()) {
+                issues.push("workload '${wname}' volume name '${wvolume}' is invalid")
+            } else if volumes.contains(wvolume.clone()) {
+                issues.push("volume '${wvolume}' is reused by two workloads")
+            } else {
+                volumes.push(wvolume.clone())
+            }
+        }
+
+        if wroutes.len() == 0u64 {
+            if wexposure != "" && wexposure != EXPOSURE_INTERNAL {
+                issues.push("workload '${wname}' has exposure '${wexposure}' but no routes")
+            }
+        } else {
+            if wexposure != "" {
+                issues.push("workload '${wname}' sets exposure; put exposure on each route")
+            }
+            if wport == 0u64 || wport > 65535u64 {
+                issues.push("routed workload '${wname}' needs port 1..65535")
+            }
+            let effective_port: u64 = if whost_port != 0u64 { whost_port } else { wport }
+            if effective_port == 0u64 || effective_port > 65535u64 {
+                issues.push("routed workload '${wname}' needs a valid host port")
+            } else if ports.contains(effective_port) {
+                issues.push("host port ${effective_port} is used by two routed workloads")
+            } else {
+                ports.push(effective_port)
+            }
+            if wreadiness.len() > 0u64 && !wreadiness.starts_with("/") {
+                issues.push("workload '${wname}' readiness must start with /")
+            }
+            let has_public: bool = false
+            let has_access: bool = false
+            for r in move wroutes {
+                let host: str = r.host.clone()
+                if host != ascii_lower(host.clone()) {
+                    issues.push("route host '${host}' must be lowercase")
+                }
+                if !valid_hostname(host.clone()) {
+                    issues.push("route host '${host}' is not a valid hostname")
+                }
+                if r.exposure != EXPOSURE_PUBLIC && r.exposure != EXPOSURE_ACCESS {
+                    issues.push("route '${host}' exposure must be access or public")
+                }
+                if r.path.len() == 0u64 || !r.path.starts_with("/") {
+                    issues.push("route '${host}' path must start with /")
+                }
+                if hosts.contains(host.clone()) {
+                    issues.push("duplicate route host '${host}'")
+                } else {
+                    hosts.push(host.clone())
+                }
+                match zone_for_host(inv.clone(), host.clone()) {
+                    Option.Some(_) => (),
+                    Option.None => issues.push("route host '${host}' is not owned by any zone in the inventory"),
+                }
+                if r.exposure == EXPOSURE_PUBLIC { has_public = true }
+                if r.exposure == EXPOSURE_ACCESS { has_access = true }
+            }
+            if has_public && has_access {
+                issues.push("workload '${wname}' mixes public and access routes; a protected service cannot have a public alias")
+            }
+        }
+    }
+    issues
+}
+
+pub fn decode_json<T: std.Json>(s: str) -> Result<T, vessel.err.VError> {
+    try {
+        let v: T = std.json.decode<T>(s)?
+        Result.Ok(v)
+    } catch {
+        std.json.Bad { .. } => Result.Err(vessel.err.VError.BadRequest { message: "invalid JSON input" }),
+    }
+}

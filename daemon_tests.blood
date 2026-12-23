@@ -1,0 +1,96 @@
+// Tests for vessel.daemon framing, timeouts and peer-uid identity over Unix socketpairs (Linux/macOS).
+namespace vessel.tests.daemon;
+
+test "daemon read_line_within reads a frame and times out a stalled peer" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+
+        let req: str = r#"{"v":1,"id":"x","op":"status"}"#
+        let line: str = "${req}\n"
+        let bytes: Vec<u8> = std.bytes.of_str(line)
+        std.sys.Net.send(a, bytes)?
+        let got = vessel.daemon.read_line_within(b, 1_000_000_000u64)
+        match got {
+            Result.Ok(text) => assert text == req,
+            Result.Err(_) => assert false,
+        }
+
+        let started: u64 = std.sys.Clock.now()
+        let timed = vessel.daemon.read_line_within(a, 40_000_000u64)
+        let elapsed: u64 = std.sys.Clock.now() - started
+        match timed {
+            Result.Ok(_) => assert false,
+            Result.Err(e) => {
+                let info = vessel.err.detail(e.clone())
+                assert info.code == "execution"
+                assert info.message == "connection read timed out"
+            }
+        }
+        assert elapsed >= 30_000_000u64
+    }
+}
+
+test "daemon handle_conn resolves peer uid and answers status over a socketpair" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Process.Test } {
+        vessel.store.init_schema()?
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+
+        let peer = std.sys.Unix.peer(a)?
+        let uid: i64 = peer.uid().to_i64()
+        vessel.store.upsert_principal("self", "administrator", uid)?
+
+        let req: str = r#"{"v":1,"id":"r1","op":"status"}"#
+        let line: str = "${req}\n"
+        let bytes: Vec<u8> = std.bytes.of_str(line)
+        std.sys.Net.send(a, bytes)?
+        vessel.daemon.handle_conn(b, "/state", "memory", "")
+        let resp = vessel.daemon.read_line_within(a, 1_000_000_000u64)
+        match resp {
+            Result.Ok(text) => {
+                match vessel.model.decode_json<vessel.rpc.Response>(text) {
+                    Result.Ok(r) => {
+                        assert r.ok
+                        assert r.id == "r1"
+                        assert r.result.contains(r#""schema_version":1"#)
+                    }
+                    Result.Err(_) => assert false,
+                }
+            }
+            Result.Err(_) => assert false,
+        }
+        let _ = peer
+    }
+}
+
+test "daemon handle_conn returns bad_request for malformed frames" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Process.Test } {
+        vessel.store.init_schema()?
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let bad: str = "not-json\n"
+        let bytes: Vec<u8> = std.bytes.of_str(bad)
+        std.sys.Net.send(a, bytes)?
+        vessel.daemon.handle_conn(b, "/state", "memory", "")
+        let resp = vessel.daemon.read_line_within(a, 1_000_000_000u64)
+        match resp {
+            Result.Ok(text) => {
+                match vessel.model.decode_json<vessel.rpc.Response>(text) {
+                    Result.Ok(r) => {
+                        assert !r.ok
+                        assert r.error_code == "bad_request"
+                    }
+                    Result.Err(_) => assert false,
+                }
+            }
+            Result.Err(_) => assert false,
+        }
+    }
+}

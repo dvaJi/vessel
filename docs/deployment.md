@@ -1,0 +1,226 @@
+# Deployment and releases
+
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+
+This page covers host prerequisites, building/releasing the binary and container image, the GitHub Actions workflows, the server-side wiring recipe, the Cloudflare edge provider, secrets/backup operations and the ingress/proxy decision. It also states the current automation boundaries so you know what is tested today versus what remains a recipe.
+
+## Host prerequisites
+
+| Target | Requirements |
+|---|---|
+| Linux x86-64 server | CPU x86-64-v3 (Haswell / AMD Zen or newer; AVX2), glibc ≥ 2.27, Docker Engine + Compose v2 plugin, `curl`, OpenSSH, cloudflared, systemd; optional `sops` (secrets sync) and `restic` (backups) |
+| Linux arm64 server | CPU Armv8.2 with dot product (Graviton2 / Raspberry Pi 5 class; `BLOOD_CPU=generic` builds for older CPUs), glibc ≥ 2.27, Clang 16+ only if building on the host, plus the x86-64 runtime requirements |
+| Windows dev machine | Blood 0.0.19 (Windows support in Blood is experimental; v0.0.19 has no Windows release archive — install from the upstream Windows guide/bootstrap), Clang 16+/LLVM with `lld-link`, MSVC Build Tools + Windows SDK, Docker Desktop for live deployments, `curl.exe` (bundled) |
+| macOS dev machine | Blood 0.0.19 release archive, Xcode Command Line Tools (Clang 16+), Docker Desktop; untested for this project |
+| Linux dev machine | Blood 0.0.19 release archive (`install.sh --version 0.0.19`), Clang 16+, Docker (optional for live deploy), `curl` |
+
+Install Blood:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version   # blood 0.0.19
+```
+
+The compiler version is pinned to 0.0.19 because that is the syntax snapshot this project was built and tested against (see [Development guide](development.md)).
+
+## Building locally
+
+```sh
+# Linux / macOS
+blood pkg lock && blood pkg fetch      # per-platform lock; see package.lock caveat
+blood check
+blood test
+blood lint
+blood build vessel.main -o dist/vessel
+dist/vessel help
+```
+
+Windows PowerShell equivalent (using the repository's Windows-generated `package.lock`):
+
+```powershell
+blood pkg fetch
+blood check
+blood test
+blood lint
+blood build vessel.main -o dist\vessel.exe
+dist\vessel.exe help
+```
+
+Outputs: a single native executable (`vessel` / `vessel.exe`) with CLI, `rpc` and `daemon` modes. `vessel rpc` and local CLI commands need no extra runtime besides `curl` and `docker compose` when they actually deploy.
+
+## GitHub Actions workflows
+
+Two workflows live in `.github/workflows/`:
+
+### `ci.yml` — pull requests and pushes
+
+- **`linux-x64`** (`ubuntu-24.04`): installs Clang/lld/curl/git, installs Blood 0.0.19 via `install.sh --version 0.0.19`, relocks and fetches packages for Linux, runs `blood check`, `blood lint`, `blood test`, builds `vessel.main`, and smoke-runs `vessel help`. It then runs `scripts/e2e-linux.sh dist/vessel` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), installs `openssh-server`, and runs `sudo bash scripts/e2e-sshd.sh dist/vessel` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user).
+- **`docker`** (needs `linux-x64`): builds the Dockerfile with Buildx (`load: true`, no push, GHA cache) and smoke-runs `vessel help` inside the image.
+
+### `release.yml` — tags `v*` only
+
+Triggered by pushing a tag like `v0.1.0` (`git tag v0.1.0 && git push origin v0.1.0`).
+
+- **`build-linux`** matrix on `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` (arm64): installs Blood 0.0.19, relocks/fetches, runs check, lint and the full test suite, builds `dist/vessel-linux-<arch>`, runs `scripts/e2e-linux.sh` on the built binary, packages `vessel-linux-<arch>.tar.gz`, and uploads it as an artifact. If your account does not have arm64-hosted runners, remove the `ubuntu-24.04-arm` entry from the matrix and build arm64 elsewhere.
+- **`docker`**: logs into GHCR with `GITHUB_TOKEN`, computes `ghcr.io/<lowercase-owner>/vessel`, builds a multi-architecture image (`linux/amd64,linux/arm64`) with `BLOOD_VERSION=0.0.19` and pushes `:<tag>` and `:latest`.
+- **`release`**: downloads both archives, writes `SHA256SUMS.txt`, and creates/updates a GitHub release with the archives and checksums using `gh release create`.
+
+Notes and validation status:
+
+- The workflows mirror the commands verified locally (Linux container: lock, fetch, check, lint, 45/45 tests, build; `scripts/e2e-linux.sh` and `scripts/e2e-sshd.sh` both passed in an Ubuntu 24.04 container with `openssh-server`; Docker image build/smoke tested earlier). They were **not executed on GitHub** from this environment (no push/tag was made).
+- `actions/checkout@v4`, `actions/upload-artifact@v4`, `actions/download-artifact@v4`, `docker/setup-buildx-action@v3`, `docker/setup-qemu-action@v3`, `docker/login-action@v3`, and `docker/build-push-action@v6` are used; pin them to commit SHAs if your organization requires immutable action references.
+- Windows binaries are not built in CI because Blood 0.0.19 has no Windows release archive; Windows builds are local only (see [Development guide](development.md) and the upstream Windows bootstrap notes).
+
+### Cutting a release manually (no GitHub Actions)
+
+```sh
+blood pkg lock && blood pkg fetch
+blood check && blood lint && blood test
+blood build vessel.main -o dist/vessel
+tar -czf dist/vessel-linux-x64.tar.gz -C dist vessel
+sha256sum dist/*.tar.gz > dist/SHA256SUMS.txt
+docker build --build-arg BLOOD_VERSION=0.0.19 --build-arg VERSION=v0.1.0 -t ghcr.io/<owner>/vessel:v0.1.0 .
+docker push ghcr.io/<owner>/vessel:v0.1.0
+gh release create v0.1.0 dist/*.tar.gz dist/SHA256SUMS.txt --title "Vessel v0.1.0"
+```
+
+## Docker image
+
+`Dockerfile` is a multi-stage build:
+
+- **build:** `ubuntu:24.04` + `ca-certificates clang curl git lld`; downloads the pinned Blood archive for `TARGETARCH` (`amd64` → `x86_64`, `arm64` → `arm64`) and verifies its SHA-256 before extracting; copies the source; runs `blood pkg lock && blood pkg fetch && blood check && blood build vessel.main -o /out/vessel` (the relock step handles the platform-specific `bsqlite` hash).
+- **runtime:** `ubuntu:24.04` + `ca-certificates curl` (needed for readiness probes), a non-root `vessel` system user (`/var/lib/vessel` home), the binary at `/usr/local/bin/vessel`, OCI labels (`title`, `description`, `version`), `USER vessel`, `WORKDIR /var/lib/vessel`, `ENTRYPOINT ["vessel"]`.
+
+```sh
+docker build -t vessel:local .
+docker run --rm vessel:local help
+docker run --rm -v vessel-data:/var/lib/vessel vessel:local status
+```
+
+Caveats:
+
+- The runtime image is enough for the CLI and the daemon control plane. Deploying **from inside the container** requires a Docker CLI with the Compose plugin and access to the Docker socket mounted into the container; running `vessel daemon` directly on the host (systemd recipe below) is recommended for daemons that execute Docker workloads.
+- The image is `linux/amd64` or `linux/arm64` depending on the build platform/`--platform`; the release workflow builds both.
+- `.dockerignore` excludes `.git`, `.blood`, `.vessel`, `dist` and build outputs so the build context stays small.
+- **Verified earlier:** the image built successfully (140 MB runtime image), ran `vessel help` / `vessel status` as the non-root `vessel` user, and the build-stage image passed `blood check`, `blood lint` and `blood test` (31/31 — before the hardening/edge/secrets additions). The current 45-test suite and e2e scripts are run by the container CI job; the GitHub-hosted workflow run itself was not triggered from this environment.
+
+## Host deployment recipe (design intent, verified components marked)
+
+The full system spans trust boundaries outside this repository (Cloudflare account, cloudflared connectors, OpenSSH, Docker). This is the intended wiring; the parts this MVP implements are marked.
+
+1. **Install the binary and directories** (tested: build/CLI on Linux): copy `vessel` to `/usr/local/bin/vessel`; create user/group `vessel`; create `/var/lib/vessel` (state/db) and `/etc/vessel/secrets` (0600, not managed by Vessel).
+2. **systemd unit** ([Daemon & RPC](daemon-rpc.md#host-wiring) has the full unit): `vessel --db /var/lib/vessel/vessel.db daemon --socket /run/vessel/daemon.sock --state-dir /var/lib/vessel/state` as `vessel:vessel`, `UMask=0007`, `RuntimeDirectory=vessel` (0750). Add `--provider cloudflare --cloudflare-config /etc/vessel/cloudflare-curl.conf` if RPC `apply` should use the Cloudflare adapter (default `memory`). Verified in a Linux container: daemon socket, peer-uid identity resolution, DB-free RPC bridge, read timeout, and an sshd forced-command path with two distinct OS users (`scripts/e2e-sshd.sh`); systemd itself is not available in the container, so the unit remains a recipe.
+3. **Principals** (tested): `vessel --db /var/lib/vessel/vessel.db principal add admin --role administrator --uid <uid>` etc.; one OS user per principal in group `vessel`. Verify with `id -u <user>`.
+4. **SSH ingress** (forced-command path exercised in a container with local sshd, not via Cloudflare Access): sshd binds loopback; a per-host management tunnel (`cloudflared`) with Cloudflare Access terminates at sshd; each principal's key has `command="/usr/local/bin/vessel rpc --socket /run/vessel/daemon.sock",no-port-forwarding,no-X11-forwarding,no-pty`; clients use `ssh -o ProxyCommand="cloudflared access ssh --hostname %h"` with `BatchMode=yes` and `StrictHostKeyChecking=yes`. Cloudflare Access service tokens for unattended CI, SSO for humans. `scripts/e2e-sshd.sh` proved the sshd forced command → `vessel rpc` → daemon peer-uid mapping with administrator (status ok) and observer (audit/deploy `forbidden`) OS users. See [Vessel-Architecture.md](../Vessel-Architecture.md) and Cloudflare's references.
+5. **Application ingress** (route records tested with memory provider; Cloudflare adapter fake-runner tested): each exposed hostname maps through Cloudflare DNS/Access and a cloudflared application tunnel to a loopback port (`127.0.0.1:<host_port>`): the Compose file generated by Vessel publishes only loopback ports. Unknown hosts should be rejected at the proxy layer; public aliases to protected (`access`) services are rejected by manifest validation. Tunnel ingress mappings are pre-provisioned; see [Cloudflare edge provider](#cloudflare-edge-provider) and [Ingress and proxy choice](#ingress-and-proxy-choice).
+6. **Secrets** (Compose references tested; `vessel secrets sync` e2e-tested with a stand-in `sops` binary): decrypt with SOPS+age into `/etc/vessel/secrets/<project>/<environment>/<NAME>` (0600, group-readable by the container user or bind via the daemon) using `vessel secrets sync` or your own tooling; Compose mounts them under `/run/secrets/<NAME>`. Vessel never stores values; job output is scrubbed of declared secret values before persistence. See [Secrets, backups and restore](#secrets-backups-and-restore).
+7. **Fleet inventory** (tested file editing/fake transport; ssh path only against an unreachable host): commit `vessel-inventory.json` in private Git (no secrets); agents run `vessel fleet status` or the daemon `status` op for per-host data. Offline hosts are `unknown` with `partial: true`.
+8. **CI deployment flow** (tested pipeline pieces; GitHub workflow provided): build images in GitHub Actions, push multi-arch images to GHCR, submit an approved digest to the target daemon as `production_ci` via the restricted `vessel rpc` forced command (`deploy` op; `environment: production` requires `@sha256:`). Deployment agents may target non-production environments only.
+9. **Monitoring and backups** (monitoring external; backup recipe drilled in a container): keep Grafana/VictoriaMetrics/VictoriaLogs independent; back up the SQLite control DB, release files and data volumes with Restic per [Secrets, backups and restore](#secrets-backups-and-restore) and [Manual escape path](escape.md). The control DB now runs with `PRAGMA synchronous = FULL` (set by `init_schema`) and `meta.schema_version = 1`.
+10. **Removal / escape:** see [Manual escape path](escape.md); Vessel is deletable while workloads keep running.
+
+### Upgrade
+
+- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`1`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (1)`), so never downgrade against a newer DB. Back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
+- Code changes should follow the pinned Blood snapshot; re-run the full gate ([Development guide](development.md)) and the container checks.
+
+## Cloudflare edge provider
+
+The Cloudflare adapter is selected per invocation: `vessel apply --plan ID --provider cloudflare [--cloudflare-config PATH]`, or for RPC `vessel daemon --provider cloudflare --cloudflare-config PATH`. Defaults remain the deterministic `memory` provider and `/etc/vessel/cloudflare-curl.conf`.
+
+Prerequisites:
+
+1. Inventory carries Cloudflare ids: `zones[].account`, `zones[].zone_id`, and `servers[].tunnel_id` (see [Manifests and Compose](manifest.md#inventory)). Missing/invalid ids fail the corresponding provider step with a clear error (`account id`, `zone_id`, `tunnel_id`).
+2. Create a scoped API token (least privilege: DNS edit for the zones, Access apps/policies edit for the account) and store it only in a 0600 curl config file readable by the operator/daemon user:
+
+   ```text
+   # /etc/vessel/cloudflare-curl.conf  (chmod 0600)
+   header = "Authorization: Bearer <scoped-api-token>"
+   ```
+
+   Vessel passes the path via `--config` and forces `--proto =https`; the token is never put in argv, payloads, plans or logs.
+3. Pre-provision the cloudflared tunnel ingress mapping for each route host (`hostname` → `http://127.0.0.1:<host_port>`, catch-all `http_status:404`). The adapter does not rewrite tunnel configuration, so unmanaged ingress rules cannot be clobbered.
+
+What the adapter does (`vessel.edge.cloudflare_op`, fixed-argv `curl` through the normal runner):
+
+- `ensure_access` (routes with exposure `access`): looks up the Access app for the domain; creates a `self_hosted` app (`session_duration: 24h`) when absent; then ensures at least one policy exists, creating `vessel-allow-authenticated` (`decision: allow`, `include: [{"everyone":{}}]`, precedence `1`) only when the app has no policies. That policy still requires Cloudflare Access authentication; tighten it in Cloudflare to specific emails/groups/service tokens as desired.
+- `ensure_route`: local no-op returning id `local:<host>` (Compose already binds the loopback port; tunnel ingress is pre-provisioned).
+- `ensure_dns`: lists CNAME records for the host in the zone. Missing → creates proxied CNAME `<host>` → `<tunnel_id>.cfargotunnel.com`. Existing matching proxied record → reuses its id. Existing record with different content/target or unproxied → fails (`not managed by Vessel`) instead of overwriting.
+- `remove_dns` (compensation): deletes only a record whose content matches this server's tunnel target; non-matching records are refused (`refusing to delete ... not managed by Vessel`); a missing record is a no-op.
+- `remove_route`: local no-op.
+
+Verification: 5 unit tests in `edge_tests.blood` use a fake runner to assert the curl argv (token config only, `--proto =https`, JSON bodies) and response handling for Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged delete and transport/config/inventory errors. **No live Cloudflare API calls have been made.** For a first rollout, use a disposable zone or test host, run `apply --provider cloudflare`, inspect `vessel routes list` (`access_app_id`/`dns_record_id` populated with Cloudflare ids), verify DNS/Access in the Cloudflare dashboard, then exercise a failing route to observe compensation and audit events.
+
+## Secrets, backups and restore
+
+### SOPS + age decrypt hook
+
+`vessel secrets sync --file vessel.json --source DIR [--base DIR] [--dry-run]` maps every unique manifest secret name to:
+
+- encrypted source: `<source>/<project>/<environment>/<NAME>.sops.yaml`
+- decrypted destination: `<base>/<project>/<environment>/<NAME>` (default base `/etc/vessel/secrets`)
+
+and runs the fixed argv `sops --decrypt --output <dest> <source>` (no shell) once per unique name, creating destination directories. Per-secret failures (missing source, directory creation, non-zero `sops` exit/timeout) are collected in `failed`; exit code is `1` if anything failed, `0` otherwise; `--dry-run` checks source existence and lists `planned` names without invoking `sops` or writing files.
+
+- Keys stay external: configure age keys / KMS / SOPS config in the host's standard sops+age setup for the user running the command (e.g. `SOPS_AGE_KEY_FILE=/etc/vessel/age.key`, mode 0600). Vessel never reads key material.
+- Encrypt on the operator side, e.g. `sops --encrypt --age <age-recipient> secrets-src/llmcrawl/production/DATABASE_URL.yaml > secrets-src/llmcrawl/production/DATABASE_URL.sops.yaml` (one small YAML/JSON value per secret).
+- Verified in `scripts/e2e-linux.sh`: a stand-in `sops` binary asserts `--decrypt --output <dest> <source>` argv and copies the file; `vessel secrets sync` produced `synced: ["DATABASE_URL"]` and the destination file content matched. Real SOPS/age decryption was not exercised in this environment (external binary).
+- Run `vessel secrets sync` on the host **before** `deploy`; containers mount each secret file as `/run/secrets/<NAME>` through Compose secret file references. Keep secret files mode 0600 and readable by the container user (or bind via the daemon group). Job output scrubbing replaces declared secret values (≥4 chars) with `***` before job rows are persisted.
+
+### Restic backups and restore drill
+
+Back up on the host (in production use an off-host repository; a local repository is shown for the drill):
+
+```sh
+export RESTIC_PASSWORD_FILE=/etc/vessel/restic-pass          # 0600; or RESTIC_PASSWORD/RESTIC_REPOSITORY
+restic -r /var/backups/vessel-restic init
+# control state (SQLite DB + release Compose files) and application data volumes:
+restic -r /var/backups/vessel-restic backup \
+  /var/lib/vessel \
+  /var/lib/docker/volumes/vessel-* \
+  --tag vessel
+restic -r /var/backups/vessel-restic check
+# restore drill into a scratch directory (never overwrite live state first):
+restic -r /var/backups/vessel-restic restore latest --target /tmp/vessel-restore
+sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'PRAGMA integrity_check;'       # expect: ok
+sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHERE key = "schema_version";' # 1
+```
+
+- The control DB is WAL with `synchronous = FULL`; restic captures `vessel.db` plus `-wal`/`-shm` files. For a hot consistent copy either stop the daemon for the backup window, use `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` / `VACUUM INTO`, or verify the restore with `integrity_check` before swapping in (restore procedure in [Manual escape path](escape.md)).
+- Restore into place: stop `vessel daemon`, restore the snapshot/DB + `<state-dir>` Compose files (needed for rollback), start the daemon, verify `vessel status` (`schema_version: 1`), `vessel routes list`, `vessel audit list`.
+- **Drill result (container, Ubuntu 24.04, restic from apt):** backed up a 4 KiB random data file plus a SQLite control DB (`meta` row), `restic check` reported no errors, deleted the originals, restored to a scratch target, SHA-256 matched for both files, and `PRAGMA integrity_check` returned `ok` with `schema_version = 1`.
+- **Audit trail off-host:** schedule `vessel --db /var/lib/vessel/vessel.db audit list > /var/backups/vessel-audit-$(date +%F).json` (or RPC `audit.list` as an administrator) and include it in backups. `observer` cannot read audit events.
+
+## Ingress and proxy choice
+
+**Primary recommendation: no local proxy.** Compose publishes routed workloads on loopback (`127.0.0.1:<host_port>`) and `cloudflared` maps hostnames (with optional paths) directly to those loopback ports; Cloudflare Access sits in front of `access` routes. This is the smallest attack surface, adds no extra process/API/labels to reconcile, and matches the current provider and compensation model (`ensure_route` is a local no-op).
+
+If a local reverse proxy is later required (path-based routing across several ports, local TLS termination, active health checks, zero-downtime upstream switching), **Caddy fits this design better than Traefik**:
+
+| Concern | Caddy | Traefik |
+|---|---|---|
+| Config model | Single JSON config (plus optional Caddyfile) accepted by a loopback-only admin API (`POST /load`), atomically reloaded without restart | Dynamic config via file/Docker/KV providers and labels; more concepts (entrypoints, routers, services, middlewares, providers) |
+| Integration with Vessel | Vessel renders one deterministic JSON document per apply (same hashing/plan/compensate model as Compose) and posts it to `127.0.0.1:2019/load` with a probe/rollback | Either write dynamic config files and restart, or mount/use Docker provider labels (Vessel deliberately never mounts the Docker socket) |
+| Upstreams | `reverse_proxy` to `127.0.0.1:<host_port>` per route; upstreams can be load-balanced with active/passive health checks and retries | Equivalent, plus a richer middleware ecosystem |
+| Footprint / ops | One static Go binary (official container or distro package), one config, predictable memory use | Larger feature set and config surface; dashboards/metrics add value only if you already run them |
+| Blue-green | Health-checked multi-upstream groups + atomic config reload can switch/add upstreams cleanly | Traefik can also do weighted/failover services, but dynamic-provider integration is the bigger cost |
+| Why not others | Nginx/HAProxy use static files + reload signals (awkward to make atomic and agent-safe); Pangolin overlaps Cloudflare Access/tunnel management; Zoraxy/Nginx Proxy Manager are GUI-first | — |
+
+If/when a proxy is added: keep it strictly behind `cloudflared`, bind its admin API to loopback, render its config deterministically from active route rows (extend `ensure_route` to emit the config and reload atomically, treating reload failure like a route failure with compensation), and never expose `/admin` or the dashboard via public ingress. Blue-green app switching is not required for the current single-replica Compose recreate model; the simpler next step for fleet-wide safety is staged rollouts initiated through CI/agent RPC (`production_ci` deploy to canaries first).
+
+## Current automation boundaries
+
+| Area | Status in this MVP |
+|---|---|
+| Cloudflare DNS/Access/Tunnel reconciliation | `memory_provider` remains the default; `--provider cloudflare` fixed-argv `curl` adapter reconciles Access apps/policies + proxied DNS CNAMEs (fake-runner unit tests only; tunnel ingress mappings are pre-provisioned; no live Cloudflare API calls) |
+| SSH fleet status | Fixed argv implemented and unit-tested; live run only against a non-existent host |
+| Traefik / blue-green / zero-downtime | Not included; direct cloudflared→loopback is the intended ingress. If a local proxy is needed, Caddy is recommended over Traefik ([Ingress and proxy choice](#ingress-and-proxy-choice)); deploy/rollback use Compose recreate with documented downtime and compensation |
+| SOPS/age decryption, Restic backups | `vessel secrets sync` wrapper implemented and e2e-tested with a stand-in `sops`; Restic recipe drilled in a container; SOPS/age/restic binaries and keys remain operator-managed |
+| Hardening | Schema version (`meta.schema_version=1`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; connection handling is still serial |
+| Windows daemon/rpc | Unsupported (Unix sockets unavailable in Blood on Windows); local CLI works |
+| macOS | Untested (release archive exists upstream) |
+| Release pipeline | Workflows authored and Dockerfile built/tested locally; GitHub Actions run itself was not triggered from here |
+
+Continue with [Development guide](development.md) or [Troubleshooting](troubleshooting.md).

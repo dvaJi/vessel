@@ -1,0 +1,643 @@
+// vessel.store - SQLite schema and typed CRUD over sql/sql.sqlite (bsqlite WAL): servers, workloads, placements, releases, routes, plans, jobs, events, principals.
+namespace vessel.store;
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ServerRow {
+    pub alias: str,
+    pub ssh: str,
+    pub arch: str,
+    pub generation: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct WorkloadRow {
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub name: str,
+    pub spec: str,
+    pub generation: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct PlacementRow {
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub desired_generation: i64,
+    pub active_release: i64,
+    pub status: str,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ReleaseRow {
+    pub id: i64,
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub image: str,
+    pub config_hash: str,
+    pub compose_path: str,
+    pub state: str,
+    pub created_at: i64,
+    pub prev_release: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct PlanRow {
+    pub id: i64,
+    pub server: str,
+    pub generation: i64,
+    pub manifest_hash: str,
+    pub payload: str,
+    pub state: str,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct JobRow {
+    pub id: i64,
+    pub principal: str,
+    pub role: str,
+    pub kind: str,
+    pub target: str,
+    pub request_id: str,
+    pub idempotency_key: Option<str>,
+    pub payload_hash: str,
+    pub state: str,
+    pub stage: str,
+    pub result: str,
+    pub output: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct RouteRow {
+    pub id: i64,
+    pub host: str,
+    pub path: str,
+    pub exposure: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub server: str,
+    pub zone: str,
+    pub access_app_id: str,
+    pub dns_record_id: str,
+    pub state: str,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct PrincipalRow {
+    pub name: str,
+    pub role: str,
+    pub uid: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct EventRow {
+    pub id: i64,
+    pub at: i64,
+    pub principal: str,
+    pub role: str,
+    pub action: str,
+    pub target: str,
+    pub outcome: str,
+    pub detail: str,
+}
+
+pub const SCHEMA_VERSION: i64 = 1i64
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct StatusInfo {
+    pub schema_version: i64,
+    pub servers: i64,
+    pub placements: i64,
+    pub releases: i64,
+    pub routes: i64,
+    pub jobs: i64,
+    pub plans: i64,
+}
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
+}
+
+priv fn storage_error(e: sql.Error) -> vessel.err.VError {
+    vessel.err.VError.Storage { message: std.text.show(e) }
+}
+
+pub fn init_schema() needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.exec_script(r#"
+CREATE TABLE IF NOT EXISTS servers(
+    alias TEXT PRIMARY KEY,
+    ssh TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS workloads(
+    server TEXT NOT NULL,
+    project TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    name TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    PRIMARY KEY(server, project, environment, name)
+);
+CREATE TABLE IF NOT EXISTS placements(
+    server TEXT NOT NULL,
+    project TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    workload TEXT NOT NULL,
+    desired_generation INTEGER NOT NULL DEFAULT 0,
+    active_release INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'planned',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(server, project, environment, workload)
+);
+CREATE TABLE IF NOT EXISTS releases(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    project TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    workload TEXT NOT NULL,
+    image TEXT NOT NULL,
+    config_hash TEXT NOT NULL DEFAULT '',
+    compose_path TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    prev_release INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS routes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL DEFAULT '/',
+    exposure TEXT NOT NULL,
+    project TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    workload TEXT NOT NULL,
+    server TEXT NOT NULL,
+    zone TEXT NOT NULL DEFAULT '',
+    access_app_id TEXT NOT NULL DEFAULT '',
+    dns_record_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'planned',
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS plans(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    manifest_hash TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS jobs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal TEXT NOT NULL,
+    role TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    request_id TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT,
+    payload_hash TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',
+    output TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency ON jobs(idempotency_key);
+CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL DEFAULT 0,
+    principal TEXT NOT NULL,
+    role TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS principals(
+    name TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    uid INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS meta(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+PRAGMA synchronous = FULL;
+"#)?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+    let current: i64 = vessel.store.schema_version()?
+    if current > vessel.store.SCHEMA_VERSION {
+        fail vessel.err.VError.Unsupported { message: "control database schema version ${current} is newer than this binary supports (${vessel.store.SCHEMA_VERSION})" }
+    }
+    if current < vessel.store.SCHEMA_VERSION {
+        // Baseline migration (version 1). Future steps add ALTER/backfill here, keyed by version.
+        try {
+            let _ = sql.exec(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [sql.text("${vessel.store.SCHEMA_VERSION}")],
+            )?
+        } catch {
+            e => fail vessel.store.storage_error(e),
+        }
+    }
+}
+
+pub fn schema_version() -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.scalar<i64>("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema_version'), 0)", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn synchronous_mode() -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.scalar<i64>("PRAGMA synchronous", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn upsert_server(alias: str, ssh: str, arch: str, generation: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO servers(alias, ssh, arch, generation) VALUES(?, ?, ?, ?) ON CONFLICT(alias) DO UPDATE SET ssh = excluded.ssh, arch = excluded.arch, generation = excluded.generation",
+            [sql.text(alias), sql.text(ssh), sql.text(arch), sql.int(generation)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn register_server(alias: str, ssh: str, arch: str) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO servers(alias, ssh, arch, generation) VALUES(?, ?, ?, 0) ON CONFLICT(alias) DO UPDATE SET ssh = excluded.ssh, arch = excluded.arch",
+            [sql.text(alias), sql.text(ssh), sql.text(arch)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_server(alias: str) -> Option<ServerRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<ServerRow>("SELECT alias, ssh, arch, generation FROM servers WHERE alias = ?", [sql.text(alias)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn server_generation(alias: str) -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.scalar<i64>("SELECT COALESCE((SELECT generation FROM servers WHERE alias = ?), 0)", [sql.text(alias)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn set_server_generation(alias: str, generation: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec("UPDATE servers SET generation = ? WHERE alias = ?", [sql.int(generation), sql.text(alias)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn list_servers() -> Vec<ServerRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<ServerRow>("SELECT alias, ssh, arch, generation FROM servers ORDER BY alias", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn upsert_workload(server: str, project: str, environment: str, name: str, spec: str, generation: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO workloads(server, project, environment, name, spec, generation) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(server, project, environment, name) DO UPDATE SET spec = excluded.spec, generation = excluded.generation",
+            [sql.text(server), sql.text(project), sql.text(environment), sql.text(name), sql.text(spec), sql.int(generation)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_workload(server: str, project: str, environment: str, name: str) -> Option<WorkloadRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<WorkloadRow>(
+            "SELECT server, project, environment, name, spec, generation FROM workloads WHERE server = ? AND project = ? AND environment = ? AND name = ?",
+            [sql.text(server), sql.text(project), sql.text(environment), sql.text(name)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn upsert_placement(server: str, project: str, environment: str, workload: str, generation: i64, updated_at: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO placements(server, project, environment, workload, desired_generation, active_release, status, updated_at) VALUES(?, ?, ?, ?, ?, 0, 'planned', ?) ON CONFLICT(server, project, environment, workload) DO UPDATE SET desired_generation = excluded.desired_generation, updated_at = excluded.updated_at",
+            [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload), sql.int(generation), sql.int(updated_at)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_placement(server: str, project: str, environment: str, workload: str) -> Option<PlacementRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<PlacementRow>(
+            "SELECT server, project, environment, workload, desired_generation, active_release, status FROM placements WHERE server = ? AND project = ? AND environment = ? AND workload = ?",
+            [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn list_placements(server: str) -> Vec<PlacementRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        if server.len() == 0u64 {
+            sql.query_as<PlacementRow>("SELECT server, project, environment, workload, desired_generation, active_release, status FROM placements ORDER BY server, project, environment, workload", [])?
+        } else {
+            sql.query_as<PlacementRow>(
+                "SELECT server, project, environment, workload, desired_generation, active_release, status FROM placements WHERE server = ? ORDER BY project, environment, workload",
+                [sql.text(server)],
+            )?
+        }
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn set_placement_active(server: str, project: str, environment: str, workload: str, release_id: i64, status: str, updated_at: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "UPDATE placements SET active_release = ?, status = ?, updated_at = ? WHERE server = ? AND project = ? AND environment = ? AND workload = ?",
+            [sql.int(release_id), sql.text(status), sql.int(updated_at), sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn insert_release(server: str, project: str, environment: str, workload: str, image: str, prev_release: i64, created_at: i64) -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO releases(server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release) VALUES(?, ?, ?, ?, ?, '', '', 'pending', ?, ?)",
+            [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload), sql.text(image), sql.int(created_at), sql.int(prev_release)],
+        )?
+        sql.scalar<i64>("SELECT last_insert_rowid()", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn set_release_config(id: i64, compose_path: str, config_hash: str) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "UPDATE releases SET compose_path = ?, config_hash = ? WHERE id = ?",
+            [sql.text(compose_path), sql.text(config_hash), sql.int(id)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn set_release_state(id: i64, state: str) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec("UPDATE releases SET state = ? WHERE id = ?", [sql.text(state), sql.int(id)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_release(id: i64) -> Option<ReleaseRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<ReleaseRow>(
+            "SELECT id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release FROM releases WHERE id = ?",
+            [sql.int(id)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn list_releases(server: str, project: str, environment: str, workload: str) -> Vec<ReleaseRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<ReleaseRow>(
+            "SELECT id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release FROM releases WHERE server = ? AND project = ? AND environment = ? AND workload = ? ORDER BY id DESC",
+            [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn insert_plan(server: str, generation: i64, manifest_hash: str, payload: str, created_at: i64, expires_at: i64) -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO plans(server, generation, manifest_hash, payload, state, created_at, expires_at) VALUES(?, ?, ?, ?, 'pending', ?, ?)",
+            [sql.text(server), sql.int(generation), sql.text(manifest_hash), sql.text(payload), sql.int(created_at), sql.int(expires_at)],
+        )?
+        sql.scalar<i64>("SELECT last_insert_rowid()", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_plan(id: i64) -> Option<PlanRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<PlanRow>(
+            "SELECT id, server, generation, manifest_hash, payload, state, created_at, expires_at FROM plans WHERE id = ?",
+            [sql.int(id)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn set_plan_state(id: i64, state: str) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec("UPDATE plans SET state = ? WHERE id = ?", [sql.text(state), sql.int(id)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn insert_job(principal: str, role: str, kind: str, target: str, request_id: str, idempotency_key: str, payload_hash: str, created_at: i64) -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    let key_val: sql.Val = if idempotency_key.len() == 0u64 { sql.Val.Null } else { sql.text(idempotency_key.clone()) }
+    try {
+        let _ = sql.exec(
+            "INSERT INTO jobs(principal, role, kind, target, request_id, idempotency_key, payload_hash, state, stage, result, output, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, 'queued', '', '', '', ?, ?)",
+            [sql.text(principal), sql.text(role), sql.text(kind), sql.text(target), sql.text(request_id), key_val, sql.text(payload_hash), sql.int(created_at), sql.int(created_at)],
+        )?
+        sql.scalar<i64>("SELECT last_insert_rowid()", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_job(id: i64) -> Option<JobRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<JobRow>(
+            "SELECT id, principal, role, kind, target, request_id, idempotency_key, payload_hash, state, stage, result, output, created_at, updated_at FROM jobs WHERE id = ?",
+            [sql.int(id)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn find_job_by_idempotency(key: str) -> Option<JobRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<JobRow>(
+            "SELECT id, principal, role, kind, target, request_id, idempotency_key, payload_hash, state, stage, result, output, created_at, updated_at FROM jobs WHERE idempotency_key = ?",
+            [sql.text(key)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn list_jobs_for_target(target: str) -> Vec<JobRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<JobRow>(
+            "SELECT id, principal, role, kind, target, request_id, idempotency_key, payload_hash, state, stage, result, output, created_at, updated_at FROM jobs WHERE target = ? ORDER BY id DESC LIMIT 20",
+            [sql.text(target)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn set_job_progress(id: i64, state: str, stage: str, result: str, output: str, updated_at: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "UPDATE jobs SET state = ?, stage = ?, result = ?, output = ?, updated_at = ? WHERE id = ?",
+            [sql.text(state), sql.text(stage), sql.text(result), sql.text(output), sql.int(updated_at), sql.int(id)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn insert_event(at: i64, principal: str, role: str, action: str, target: str, outcome: str, detail: str) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO events(at, principal, role, action, target, outcome, detail) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [sql.int(at), sql.text(principal), sql.text(role), sql.text(action), sql.text(target), sql.text(outcome), sql.text(detail)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn list_events() -> Vec<EventRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<EventRow>("SELECT id, at, principal, role, action, target, outcome, detail FROM events ORDER BY id", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn upsert_route(host: str, path: str, exposure: str, project: str, environment: str, workload: str, server: str, zone: str, access_app_id: str, dns_record_id: str, state: str, updated_at: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO routes(host, path, exposure, project, environment, workload, server, zone, access_app_id, dns_record_id, state, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host) DO UPDATE SET path = excluded.path, exposure = excluded.exposure, project = excluded.project, environment = excluded.environment, workload = excluded.workload, server = excluded.server, zone = excluded.zone, access_app_id = excluded.access_app_id, dns_record_id = excluded.dns_record_id, state = excluded.state, updated_at = excluded.updated_at",
+            [sql.text(host), sql.text(path), sql.text(exposure), sql.text(project), sql.text(environment), sql.text(workload), sql.text(server), sql.text(zone), sql.text(access_app_id), sql.text(dns_record_id), sql.text(state), sql.int(updated_at)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_route(host: str) -> Option<RouteRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<RouteRow>(
+            "SELECT id, host, path, exposure, project, environment, workload, server, zone, access_app_id, dns_record_id, state FROM routes WHERE host = ?",
+            [sql.text(host)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn list_routes() -> Vec<RouteRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<RouteRow>(
+            "SELECT id, host, path, exposure, project, environment, workload, server, zone, access_app_id, dns_record_id, state FROM routes ORDER BY host",
+            [],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn clear_route_dns(host: str, updated_at: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "UPDATE routes SET dns_record_id = '', state = 'rolled_back', updated_at = ? WHERE host = ?",
+            [sql.int(updated_at), sql.text(host)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn upsert_principal(name: str, role: str, uid: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO principals(name, role, uid) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET role = excluded.role, uid = excluded.uid",
+            [sql.text(name), sql.text(role), sql.int(uid)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_principal_by_uid(uid: i64) -> Option<PrincipalRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<PrincipalRow>("SELECT name, role, uid FROM principals WHERE uid = ?", [sql.int(uid)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn get_principal(name: str) -> Option<PrincipalRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<PrincipalRow>("SELECT name, role, uid FROM principals WHERE name = ?", [sql.text(name)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn stats() -> StatusInfo needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let schema_version: i64 = sql.scalar<i64>("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema_version'), 0)", [])?
+        let servers: i64 = sql.scalar<i64>("SELECT count(*) FROM servers", [])?
+        let placements: i64 = sql.scalar<i64>("SELECT count(*) FROM placements", [])?
+        let releases: i64 = sql.scalar<i64>("SELECT count(*) FROM releases", [])?
+        let routes: i64 = sql.scalar<i64>("SELECT count(*) FROM routes", [])?
+        let jobs: i64 = sql.scalar<i64>("SELECT count(*) FROM jobs", [])?
+        let plans: i64 = sql.scalar<i64>("SELECT count(*) FROM plans", [])?
+        StatusInfo { schema_version, servers, placements, releases, routes, jobs, plans }
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}

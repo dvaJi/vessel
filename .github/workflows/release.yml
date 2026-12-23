@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  build-linux:
+    name: Build and test (Linux ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood toolchain and Clang
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld curl ca-certificates git
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
+          sh install.sh --version "${BLOOD_VERSION}"
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          clang --version | head -1
+
+      - name: Lock, fetch, check, lint, test
+        run: |
+          blood pkg lock
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+
+      - name: Build release binary
+        run: |
+          mkdir -p dist
+          blood build vessel.main -o "dist/vessel-linux-${{ matrix.arch }}"
+          chmod +x "dist/vessel-linux-${{ matrix.arch }}"
+          "dist/vessel-linux-${{ matrix.arch }}" help | head -2
+          tar -czf "dist/vessel-linux-${{ matrix.arch }}.tar.gz" -C dist "vessel-linux-${{ matrix.arch }}"
+
+      - name: Integration test: daemon socket, RPC, audit, secrets sync
+        run: bash scripts/e2e-linux.sh "dist/vessel-linux-${{ matrix.arch }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vessel-linux-${{ matrix.arch }}
+          path: dist/vessel-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  docker:
+    name: Build and push container image
+    runs-on: ubuntu-24.04
+    needs: [build-linux]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image name
+        id: image
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "name=ghcr.io/${owner}/vessel" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push multi-architecture image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
+            VERSION=${{ github.ref_name }}
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ github.ref_name }}
+            ${{ steps.image.outputs.name }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Publish GitHub release
+    runs-on: ubuntu-24.04
+    needs: [build-linux, docker]
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Write checksums and create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          (cd artifacts && sha256sum *.tar.gz > SHA256SUMS.txt)
+          ls -la artifacts
+          gh release create "${TAG}" artifacts/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Vessel ${TAG}" \
+            --notes "Vessel MVP ${TAG}. Linux x86-64 and ARM64 binaries plus the GHCR container image. See README.md and docs/index.md."

@@ -1,0 +1,465 @@
+// Tests for vessel.deploy deploy/rollback, idempotency, readiness and compensation.
+namespace vessel.tests.deploy;
+
+const IMG_A: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+const IMG_B: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000002"
+const IMG_C: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000003"
+
+priv fn must<T: std.Clone>(o: Option<T>, what: str) -> T fails { vessel.err.VError } {
+    match o {
+        Option.Some(v) => v.clone(),
+        Option.None => fail vessel.err.VError.NotFound { what: what.clone() },
+    }
+}
+
+fn demo_inventory() -> vessel.model.Inventory {
+    vessel.model.Inventory {
+        servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", arch: "arm64" }],
+        zones: [
+            vessel.model.ZoneSpec { name: "example.com" },
+            vessel.model.ZoneSpec { name: "example.org" },
+        ],
+    }
+}
+
+fn demo_manifest(env: str) -> vessel.model.Manifest {
+    let api_host: str = if env == "production" { "api.example.com" } else { "api-${env}.example.com" }
+    let admin_host: str = if env == "production" { "admin.example.org" } else { "admin-${env}.example.org" }
+    vessel.model.Manifest {
+        project: "shop",
+        environment: env.clone(),
+        destination: "hel-1",
+        workloads: [
+            vessel.model.WorkloadSpec {
+                name: "api",
+                image: IMG_A,
+                port: 8080u64,
+                readiness: "/health",
+                routes: [vessel.model.RouteSpec { host: api_host.clone(), exposure: "public" }],
+            },
+            vessel.model.WorkloadSpec {
+                name: "admin",
+                image: "ghcr.io/owner/admin@sha256:0000000000000000000000000000000000000000000000000000000000000009",
+                port: 9090u64,
+                routes: [vessel.model.RouteSpec { host: admin_host.clone(), exposure: "access" }],
+            },
+        ],
+    }
+}
+
+priv fn setup(env: str) -> () needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    let res = vessel.plan.create(
+        vessel.plan.CreatePlanRequest { manifest: demo_manifest(env.clone()), inventory: demo_inventory() },
+        "op",
+        "administrator",
+    )?
+    let _ = vessel.plan.apply(
+        vessel.plan.ApplyRequest { plan_id: res.plan_id },
+        "op",
+        "administrator",
+        { op => vessel.edge.memory_provider(op) },
+    )?
+}
+
+fn runner_ok(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    if spec.argv.len() > 0u64 && spec.argv[0] == "curl" {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "healthy\n" }
+    } else {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "ok\n" }
+    }
+}
+
+fn runner_fail_up(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    if spec.argv.contains("up") {
+        vessel.exec.RunResult { ok: false, exit_code: 1i64, stderr: "up failed" }
+    } else {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64 }
+    }
+}
+
+fn runner_fail_pull(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    if spec.argv.contains("pull") {
+        vessel.exec.RunResult { ok: false, exit_code: 1i64, stderr: "pull failed" }
+    } else {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64 }
+    }
+}
+
+fn runner_fail_readiness(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    if spec.argv.len() > 0u64 && spec.argv[0] == "curl" {
+        vessel.exec.RunResult { ok: false, exit_code: 22i64, stderr: "not ready" }
+    } else {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64 }
+    }
+}
+
+priv fn deploy_req(workload: str, image: str, key: str) -> vessel.deploy.DeployRequest {
+    vessel.deploy.DeployRequest {
+        server: "hel-1",
+        project: "shop",
+        environment: "production",
+        workload: workload.clone(),
+        image: image.clone(),
+        idempotency_key: key.clone(),
+    }
+}
+
+test "deploy runs steps, writes compose, activates release and is idempotent" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup("production")?
+        let job = vessel.deploy.deploy(
+            deploy_req("api", IMG_A, "k-1"),
+            "op",
+            "administrator",
+            "/state",
+            { spec => runner_ok(spec) },
+        )?
+        assert job.state == "done"
+        assert job.stage == "done"
+        assert job.kind == "deploy"
+        assert job.output.contains("pull: ok")
+        assert job.output.contains("up: ok")
+        assert job.output.contains("readiness: ok")
+        assert job.output.contains("http") == false
+
+        let placement = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?
+        assert placement.active_release > 0i64
+        assert placement.status == "deployed"
+        let rel = must(vessel.store.get_release(placement.active_release)?, "release")?
+        assert rel.image == IMG_A
+        assert rel.state == "active"
+        assert rel.config_hash.len() > 0u64
+        assert rel.compose_path == "/state/releases/${rel.id}/compose.yaml"
+        let compose: str = std.sys.Fs.read_text(rel.compose_path.clone())?
+        assert compose.contains("${IMG_A}")
+        assert compose.contains("127.0.0.1:8080:8080")
+        assert compose.contains("vessel.release: \"${rel.id}\"")
+
+        let again = vessel.deploy.deploy(
+            deploy_req("api", IMG_A, "k-1"),
+            "op",
+            "administrator",
+            "/state",
+            { spec => runner_ok(spec) },
+        )?
+        assert again.id == job.id
+        assert again.state == "done"
+        assert vessel.store.list_releases("hel-1", "shop", "production", "api")?.len() == 1u64
+
+        let conflict_ok: bool = try {
+            let _ = vessel.deploy.deploy(
+                deploy_req("api", IMG_B, "k-1"),
+                "op",
+                "administrator",
+                "/state",
+                { spec => runner_ok(spec) },
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !conflict_ok
+
+        let no_digest: bool = try {
+            let _ = vessel.deploy.deploy(
+                deploy_req("api", "nginx:latest", "k-2"),
+                "op",
+                "administrator",
+                "/state",
+                { spec => runner_ok(spec) },
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !no_digest
+    }
+}
+
+test "deploy pull failure leaves placement unchanged and records failed job" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup("production")?
+        let job = vessel.deploy.deploy(
+            deploy_req("api", IMG_A, ""),
+            "op",
+            "administrator",
+            "/state",
+            { spec => runner_fail_pull(spec) },
+        )?
+        assert job.state == "failed"
+        assert job.stage == "pull"
+        assert job.output.contains("pull: failed")
+        let placement = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?
+        assert placement.active_release == 0i64
+        assert placement.status == "planned"
+        let rels = vessel.store.list_releases("hel-1", "shop", "production", "api")?
+        assert rels.len() == 1u64
+        assert rels[0].state == "failed"
+    }
+}
+
+test "deploy readiness failure keeps previous active release and compensates" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup("production")?
+        let first = vessel.deploy.deploy(
+            deploy_req("api", IMG_A, "first"),
+            "op",
+            "administrator",
+            "/state",
+            { spec => runner_ok(spec) },
+        )?
+        assert first.state == "done"
+        let active_after_first = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?.active_release
+        assert active_after_first > 0i64
+
+        let second = vessel.deploy.deploy(
+            deploy_req("api", IMG_B, "second"),
+            "op",
+            "administrator",
+            "/state",
+            { spec => runner_fail_readiness(spec) },
+        )?
+        assert second.state == "failed"
+        assert second.stage == "readiness"
+        assert second.output.contains("compensate:")
+        let placement = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?
+        assert placement.active_release == active_after_first
+        let old_rel = must(vessel.store.get_release(active_after_first)?, "old release")?
+        assert old_rel.state == "active"
+        let rels = vessel.store.list_releases("hel-1", "shop", "production", "api")?
+        assert rels.len() == 2u64
+        assert rels[0].state == "failed"
+
+        let third = vessel.deploy.deploy(
+            deploy_req("api", IMG_C, "third"),
+            "op",
+            "administrator",
+            "/state",
+            { spec => runner_fail_up(spec) },
+        )?
+        assert third.state == "failed"
+        assert third.stage == "up"
+        assert must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?.active_release == active_after_first
+    }
+}
+
+test "deploy role checks: agents non-production only, observer denied" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup("staging")?
+        let obs_denied: bool = try {
+            let _ = vessel.deploy.deploy(
+                vessel.deploy.DeployRequest { server: "hel-1", project: "shop", environment: "staging", workload: "api", image: "img:v1" },
+                "obs",
+                "observer",
+                "/state",
+                { spec => runner_ok(spec) },
+            )?
+            false
+        } catch {
+            _ => true,
+        }
+        assert obs_denied
+        let agent_ok = vessel.deploy.deploy(
+            vessel.deploy.DeployRequest { server: "hel-1", project: "shop", environment: "staging", workload: "api", image: "img:v1" },
+            "agent",
+            "deployment_agent",
+            "/state",
+            { spec => runner_ok(spec) },
+        )?
+        assert agent_ok.state == "done"
+
+        setup("production")?  // same DB already initialized; setup calls init_schema (idempotent)
+        let agent_prod_denied: bool = try {
+            let _ = vessel.deploy.deploy(
+                deploy_req("api", IMG_A, ""),
+                "agent",
+                "deployment_agent",
+                "/state",
+                { spec => runner_ok(spec) },
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !agent_prod_denied
+    }
+}
+
+test "production CI can deploy digests to existing placements only" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let missing_ok: bool = try {
+            let _ = vessel.deploy.deploy(
+                deploy_req("api", IMG_A, ""),
+                "ci",
+                "production_ci",
+                "/state",
+                { spec => runner_ok(spec) },
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !missing_ok
+
+        setup("production")?
+        let job = vessel.deploy.deploy(
+            deploy_req("api", IMG_A, "ci-1"),
+            "ci",
+            "production_ci",
+            "/state",
+            { spec => runner_ok(spec) },
+        )?
+        assert job.state == "done"
+        assert job.principal == "ci"
+    }
+}
+
+test "rollback dry-run, success, and failure compensation" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup("production")?
+        let d1 = vessel.deploy.deploy(deploy_req("api", IMG_A, "r-1"), "op", "administrator", "/state", { spec => runner_ok(spec) })?
+        assert d1.state == "done"
+        let rel1 = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?.active_release
+        let d2 = vessel.deploy.deploy(deploy_req("api", IMG_B, "r-2"), "op", "administrator", "/state", { spec => runner_ok(spec) })?
+        assert d2.state == "done"
+        let rel2 = must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?.active_release
+        assert rel2 > rel1
+
+        let dry = vessel.deploy.rollback(
+            vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", environment: "production", workload: "api", to_release: rel1, dry_run: true },
+            "op",
+            "administrator",
+            { spec => runner_ok(spec) },
+        )?
+        assert dry.dry_run
+        assert dry.job_id == 0i64
+        assert dry.state == "planned"
+        assert dry.from_release == rel2
+        assert dry.steps.len() == 2u64
+        assert must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?.active_release == rel2
+
+        let rb = vessel.deploy.rollback(
+            vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", environment: "production", workload: "api", to_release: rel1 },
+            "op",
+            "administrator",
+            { spec => runner_ok(spec) },
+        )?
+        assert rb.state == "done"
+        assert rb.from_release == rel2
+        assert rb.to_release == rel1
+        assert must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?.active_release == rel1
+        assert must(vessel.store.get_release(rel1)?, "rel1")?.state == "active"
+        assert must(vessel.store.get_release(rel2)?, "rel2")?.state == "superseded"
+
+        let active_conflict: bool = try {
+            let _ = vessel.deploy.rollback(
+                vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", environment: "production", workload: "api", to_release: rel1 },
+                "op",
+                "administrator",
+                { spec => runner_ok(spec) },
+            )?
+            true
+        } catch {
+            _ => false,
+        }
+        assert !active_conflict
+
+        let failed_rb = vessel.deploy.rollback(
+            vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", environment: "production", workload: "api", to_release: rel2 },
+            "op",
+            "administrator",
+            { spec => runner_fail_readiness(spec) },
+        )?
+        assert failed_rb.state == "failed"
+        assert failed_rb.stage == "readiness"
+        assert must(vessel.store.get_placement("hel-1", "shop", "production", "api")?, "placement")?.active_release == rel1
+
+        let jobs = vessel.store.list_jobs_for_target("hel-1/shop/production/api")?
+        assert jobs.len() >= 4u64
+        assert jobs[0].kind == "rollback"
+    }
+}
+
+fn runner_echo_secret(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    if spec.argv.len() > 0u64 && spec.argv[0] == "curl" {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64 }
+    } else {
+        vessel.exec.RunResult {
+            ok: true,
+            exit_code: 0i64,
+            stdout: "token=topsecret-db-value-12345\n",
+            stderr: "also topsecret-db-value-12345\n",
+        }
+    }
+}
+
+test "deploy redacts secret file values from job output" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let base = demo_manifest("staging")
+        let w0 = base.workloads.get_cloned(0u64) ?? fail vessel.err.VError.NotFound { what: "workload" }
+        let api: vessel.model.WorkloadSpec = vessel.model.WorkloadSpec {
+            name: w0.name.clone(),
+            image: w0.image.clone(),
+            port: w0.port,
+            host_port: w0.host_port,
+            readiness: w0.readiness.clone(),
+            memory: w0.memory.clone(),
+            replicas: w0.replicas,
+            volume: w0.volume.clone(),
+            mount_path: w0.mount_path.clone(),
+            secrets: ["DATABASE_URL"],
+            routes: w0.routes.clone(),
+            exposure: w0.exposure.clone(),
+            arches: w0.arches.clone(),
+        }
+        let workloads: Vec<vessel.model.WorkloadSpec> = [api]
+        let m = vessel.model.Manifest {
+            project: base.project.clone(),
+            environment: base.environment.clone(),
+            destination: base.destination.clone(),
+            workloads,
+        }
+        let res = vessel.plan.create(
+            vessel.plan.CreatePlanRequest { manifest: m, inventory: demo_inventory() },
+            "op",
+            "administrator",
+        )?
+        let _ = vessel.plan.apply(
+            vessel.plan.ApplyRequest { plan_id: res.plan_id },
+            "op",
+            "administrator",
+            { op => vessel.edge.memory_provider(op) },
+        )?
+        std.sys.Fs.make_dir_all("/etc/vessel/secrets/shop/staging")?
+        std.sys.write_text("/etc/vessel/secrets/shop/staging/DATABASE_URL", "topsecret-db-value-12345\n")?
+
+        let job = vessel.deploy.deploy(
+            vessel.deploy.DeployRequest {
+                server: "hel-1",
+                project: "shop",
+                environment: "staging",
+                workload: "api",
+                image: IMG_A,
+                idempotency_key: "sec-1",
+            },
+            "op",
+            "administrator",
+            "/state",
+            { spec => runner_echo_secret(spec) },
+        )?
+        assert job.state == "done"
+        assert !job.output.contains("topsecret-db-value-12345")
+        assert job.output.contains("***")
+        assert job.output.len() <= 32768u64
+        let stored = must(vessel.store.get_job(job.id)?, "job")?
+        assert !stored.output.contains("topsecret-db-value-12345")
+        assert stored.output.contains("token=***")
+        // short values are left alone to avoid corrupting ordinary output
+        assert vessel.deploy.redact_text("abc", "ab") == "abc"
+        assert vessel.deploy.redact_text("value abc", "abc") == "value abc"
+        assert vessel.deploy.redact_text("value secret123", "secret123") == "value ***"
+    }
+}

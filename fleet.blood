@@ -1,0 +1,148 @@
+// vessel.fleet - inventory file IO/editing and fleet status fan-out via a transport callback.
+namespace vessel.fleet;
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FleetServerResult {
+    pub alias: str,
+    pub status: str,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FleetStatus {
+    pub servers: Vec<FleetServerResult>,
+    pub partial: bool,
+}
+
+pub fn default_inventory_path() -> str {
+    ".vessel/inventory.json"
+}
+
+pub fn read_inventory(path: str) -> vessel.model.Inventory needs { std.sys.Fs } fails { vessel.err.VError } {
+    let exists: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        _ => fail vessel.err.VError.Storage { message: "cannot access inventory file" },
+    }
+    if !exists {
+        return vessel.model.Inventory {}
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => fail vessel.err.VError.Storage { message: "cannot read inventory file" },
+        std.Malformed { .. } => fail vessel.err.VError.BadRequest { message: "inventory file is not valid UTF-8" },
+    }
+    match vessel.model.decode_json<vessel.model.Inventory>(text) {
+        Result.Ok(inv) => inv,
+        Result.Err(e) => fail e,
+    }
+}
+
+pub fn write_inventory(path: str, inv: vessel.model.Inventory) needs { std.sys.Fs } fails { vessel.err.VError } {
+    let parent: str = std.path.parent(path.clone()) ?? ""
+    if parent.len() > 0u64 {
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            _ => fail vessel.err.VError.Storage { message: "cannot create inventory directory" },
+        }
+    }
+    let enc: str = std.json.encode(inv)
+    let text: str = "${enc}\n"
+    try {
+        std.sys.write_text(path.clone(), text)?
+    } catch {
+        _ => fail vessel.err.VError.Storage { message: "cannot write inventory file" },
+    }
+}
+
+pub fn add_server(inv: vessel.model.Inventory, alias: str, ssh: str, arch: str, labels: Vec<str>) -> vessel.model.Inventory fails { vessel.err.VError } {
+    if !vessel.model.valid_name(alias.clone()) {
+        fail vessel.err.VError.BadRequest { message: "invalid server alias '${alias}'" }
+    }
+    if !vessel.model.valid_ssh_host(ssh.clone()) {
+        fail vessel.err.VError.BadRequest { message: "invalid ssh host for server '${alias}'" }
+    }
+    if !vessel.model.valid_arch(arch.clone()) {
+        fail vessel.err.VError.BadRequest { message: "arch must be amd64 or arm64" }
+    }
+    let existing: Vec<vessel.model.ServerSpec> = inv.servers.clone()
+    let next: Vec<vessel.model.ServerSpec> = []
+    let found: bool = false
+    let replacement: vessel.model.ServerSpec = vessel.model.ServerSpec {
+        alias: alias.clone(),
+        ssh: ssh.clone(),
+        arch: arch.clone(),
+        labels: labels.clone(),
+    }
+    for s in existing {
+        if s.alias == alias {
+            next.push(replacement.clone())
+            found = true
+        } else {
+            next.push(s.clone())
+        }
+    }
+    if !found {
+        next.push(replacement)
+    }
+    let out: vessel.model.Inventory = inv.clone()
+    out.servers = next
+    out
+}
+
+pub fn add_zone(inv: vessel.model.Inventory, name: str, account: str) -> vessel.model.Inventory fails { vessel.err.VError } {
+    if !vessel.model.valid_hostname(name.clone()) {
+        fail vessel.err.VError.BadRequest { message: "invalid zone name '${name}'" }
+    }
+    let existing: Vec<vessel.model.ZoneSpec> = inv.zones.clone()
+    let next: Vec<vessel.model.ZoneSpec> = []
+    let found: bool = false
+    let replacement: vessel.model.ZoneSpec = vessel.model.ZoneSpec { name: name.clone(), account: account.clone() }
+    for z in existing {
+        if z.name == name {
+            next.push(replacement.clone())
+            found = true
+        } else {
+            next.push(z.clone())
+        }
+    }
+    if !found {
+        next.push(replacement)
+    }
+    let out: vessel.model.Inventory = inv.clone()
+    out.zones = next
+    out
+}
+
+pub fn status(inv: vessel.model.Inventory, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.fleet.FleetStatus {
+    let results: Vec<vessel.fleet.FleetServerResult> = []
+    let partial: bool = false
+    let servers: Vec<vessel.model.ServerSpec> = inv.servers.clone()
+    for s in servers {
+        let res: vessel.exec.RunResult = run(vessel.exec.ssh_status(s.ssh.clone()))
+        if res.ok {
+            results.push(vessel.fleet.FleetServerResult {
+                alias: s.alias.clone(),
+                status: "online",
+                detail: res.stdout.clone(),
+            })
+        } else {
+            partial = true
+            let why: str = if res.timed_out {
+                "timeout"
+            } else if res.error.len() > 0u64 {
+                res.error.clone()
+            } else {
+                "unreachable"
+            }
+            results.push(vessel.fleet.FleetServerResult {
+                alias: s.alias.clone(),
+                status: "unknown",
+                detail: why,
+            })
+        }
+    }
+    vessel.fleet.FleetStatus { servers: results, partial }
+}

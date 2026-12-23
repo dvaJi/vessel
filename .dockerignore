@@ -1,0 +1,14 @@
+.git
+.gitignore
+.gitattributes
+.blood
+.vessel
+.vessel-data
+dist
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

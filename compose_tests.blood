@@ -1,0 +1,90 @@
+// Tests for vessel.compose rendering and hashing.
+namespace vessel.tests.compose;
+
+fn base_params() -> vessel.compose.ComposeParams {
+    vessel.compose.ComposeParams {
+        server: "hel-1",
+        project: "shop",
+        environment: "production",
+        workload: vessel.model.WorkloadSpec { name: "api", image: "img", port: 8080u64 },
+        image: "ghcr.io/owner/api@sha256:abc",
+        release_id: 7i64,
+    }
+}
+
+test "internal workload renders no published ports and no container escape hatches" {
+    let text = vessel.compose.render(base_params())
+    assert !text.contains("ports:")
+    assert !text.contains("privileged")
+    assert !text.contains("/var/run/docker.sock")
+    assert !text.contains("network_mode")
+    assert text.contains("name: \"vessel-shop-production\"")
+    assert text.contains("container_name: \"vessel-shop-production-api\"")
+    assert text.contains("vessel.release: \"7\"")
+    assert text.contains("restart: unless-stopped")
+}
+
+test "exposed workload binds loopback only and internal services stay private" {
+    let p = base_params()
+    p.workload = vessel.model.WorkloadSpec {
+        name: "api",
+        image: "img",
+        port: 8080u64,
+        routes: [vessel.model.RouteSpec { host: "api.example.com", exposure: "public" }],
+    }
+    let text = vessel.compose.render(p.clone())
+    assert text.contains("- \"127.0.0.1:8080:8080\"")
+    assert !text.contains("0.0.0.0")
+    let hp = vessel.compose.host_port(p.workload.clone())
+    assert hp == 8080u64
+
+    let internal = base_params()
+    internal.workload = vessel.model.WorkloadSpec { name: "pg", image: "postgres:16", exposure: "internal" }
+    let itext = vessel.compose.render(internal)
+    assert !itext.contains("ports:")
+}
+
+test "volumes, secrets and memory render as references not values" {
+    let p = base_params()
+    p.workload = vessel.model.WorkloadSpec {
+        name: "pg",
+        image: "postgres:16",
+        memory: "1GiB",
+        volume: "pg-data",
+        mount_path: "/var/lib/postgresql/data",
+        secrets: ["DATABASE_URL", "REDIS_URL"],
+    }
+    let text = vessel.compose.render(p)
+    assert text.contains("mem_limit: \"1GiB\"")
+    assert text.contains("- \"pg-data:/var/lib/postgresql/data\"")
+    assert text.contains("name: \"vessel-shop-production-pg-data\"")
+    assert text.contains("file: \"/etc/vessel/secrets/shop/production/DATABASE_URL\"")
+    assert text.contains("file: \"/etc/vessel/secrets/shop/production/REDIS_URL\"")
+    assert text.contains("      - DATABASE_URL")
+}
+
+test "replicas drop the fixed container name and emit deploy replicas" {
+    let p = base_params()
+    p.workload.replicas = 2u64
+    let text = vessel.compose.render(p)
+    assert !text.contains("container_name")
+    assert text.contains("replicas: 2")
+}
+
+test "config hash is deterministic and image-sensitive" {
+    let a = base_params()
+    let b = base_params()
+    let c = base_params()
+    c.image = "ghcr.io/owner/api@sha256:def"
+    let ha = vessel.compose.config_hash(a.clone())
+    let hb = vessel.compose.config_hash(b.clone())
+    let hc = vessel.compose.config_hash(c)
+    assert ha == hb
+    assert ha != hc
+    assert ha.len() > 0u64
+}
+
+test "yaml_quote escapes quotes and backslashes" {
+    assert vessel.compose.yaml_quote("plain") == "\"plain\""
+    assert vessel.compose.yaml_quote(r#"a"b\c"#) == r#""a\"b\\c""#
+}

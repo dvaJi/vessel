@@ -1,0 +1,31 @@
+// vessel.err - structured VError taxonomy and JSON error detail mapping.
+namespace vessel.err;
+
+@derive(Eq, Show)
+pub enum VError {
+    BadRequest { message: str },
+    NotFound { what: str },
+    Conflict { message: str },
+    Forbidden { message: str },
+    Storage { message: str },
+    Execution { message: str },
+    Unsupported { message: str },
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorInfo {
+    pub code: str,
+    pub message: str,
+}
+
+pub fn detail(e: VError) -> ErrorInfo {
+    match e {
+        VError.BadRequest { message } => ErrorInfo { code: "bad_request", message: message.clone() },
+        VError.NotFound { what } => ErrorInfo { code: "not_found", message: what.clone() },
+        VError.Conflict { message } => ErrorInfo { code: "conflict", message: message.clone() },
+        VError.Forbidden { message } => ErrorInfo { code: "forbidden", message: message.clone() },
+        VError.Storage { message } => ErrorInfo { code: "storage", message: message.clone() },
+        VError.Execution { message } => ErrorInfo { code: "execution", message: message.clone() },
+        VError.Unsupported { message } => ErrorInfo { code: "unsupported", message: message.clone() },
+    }
+}
