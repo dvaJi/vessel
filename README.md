@@ -114,6 +114,10 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 
 See [Development guide](docs/development.md#repository-layout) for file-by-file responsibilities and extension instructions.
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 ---
 
 **Vessel docs:** [Index](docs/index.md) · [Architecture](docs/architecture.md) · [CLI](docs/cli.md) · [Manifests](docs/manifest.md) · [Daemon & RPC](docs/daemon-rpc.md) · [Deployment](docs/deployment.md) · [Development](docs/development.md) · [Troubleshooting](docs/troubleshooting.md) · [Escape path](docs/escape.md)

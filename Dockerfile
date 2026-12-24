@@ -64,7 +64,8 @@ COPY --from=build /out/vessel /usr/local/bin/vessel
 
 LABEL org.opencontainers.image.title="Vessel" \
       org.opencontainers.image.description="Agent-native self-hosted deployment platform (Blood MVP)" \
-      org.opencontainers.image.version="${VERSION}"
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="MIT"
 
 USER vessel
 WORKDIR /var/lib/vessel
