@@ -75,19 +75,20 @@ See [CLI reference](docs/cli.md) for every command, [Manifests and Compose](docs
 - **Dockerfile:** multi-stage, pinned Blood 0.0.22 archive with SHA-256 verification, Clang build stage, minimal Ubuntu 24.04 runtime (`vessel` entrypoint, non-root `vessel` user, `curl` for readiness probes). See [Deployment and releases](docs/deployment.md#docker-image).
 - **Makefile:** `make lock check lint test build verify docker` for Linux/macOS convenience.
 
-The workflows were authored and mirrored after the locally verified Linux steps; they have not been executed on GitHub from this environment. See [Deployment and releases](docs/deployment.md#github-actions-workflows) for details and manual release steps.
+The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passed on `ubuntu-24.04` (Blood 0.0.22, 45/45 tests, both e2e scripts, Docker build/smoke); the release matrix built and tested Linux x86-64 and ARM64 binaries and pushed the multi-arch GHCR image. The v0.0.1 publish job hit a `download-artifact` filter bug (fixed in `45810a2` by selecting `vessel-linux-*`), so the v0.0.1 release assets were published manually from that run's artifacts; future tags run the fixed workflow end-to-end. See [Deployment and releases](docs/deployment.md#github-actions-workflows) for details and manual steps.
 
 ## Verification status
 
 - `blood check` → `ok: check`; `blood lint` → `ok: 0 lint findings`; `blood test` → **45/45 tests pass** on:
   - Windows x64 (Blood 0.0.22, native `vessel.exe`, 45/45 tests; earlier CLI/plan/apply/deploy/rollback workflow + live Docker Desktop deployment verified with 0.0.19; Linux-only socket/sshd tests compile and return early on Windows);
-  - Linux x86-64 (Ubuntu 24.04, Clang 18.1.3 in Docker): check, lint, 45/45 tests (including socketpair daemon tests), built 5.9 MB ELF; `scripts/e2e-linux.sh` passed (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, SOPS hook with a stand-in `sops` binary); `scripts/e2e-sshd.sh` passed (sshd forced command → RPC bridge → daemon peer-uid identity for two OS users: administrator status ok, observer audit/deploy `forbidden`);
-  - Linux arm64: the earlier 31-test suite, check/lint and build were verified under QEMU; the 45-test suite and new e2e scripts were not re-run on arm64 after these additions (the release workflow runs them).
+  - Linux x86-64 (Ubuntu 24.04, GitHub Actions CI + local Docker container, Blood 0.0.22): check, lint, 45/45 tests (including socketpair daemon tests), built ~5.9 MB ELF; `scripts/e2e-linux.sh` passed (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, SOPS hook with a stand-in `sops` binary); `scripts/e2e-sshd.sh` passed (sshd forced command → RPC bridge → daemon peer-uid identity for administrator and observer OS users);
+  - Linux arm64 (GitHub Actions `ubuntu-24.04-arm`, Blood 0.0.22): check/lint, 45/45 tests, `scripts/e2e-linux.sh`, and release binary build passed;
 - Restic drill (container): backup of a sample volume + SQLite control DB, `restic check`, restore after deleting the originals, SHA-256 comparison, SQLite `PRAGMA integrity_check=ok`, restored `schema_version=1`.
-- Cloudflare adapter: fake-runner unit tests cover curl argv, Access app/policy create-or-reuse, DNS create/reuse/conflict/delete; **no live Cloudflare API calls** were made.
+- Cloudflare adapter: fake-runner unit tests cover curl argv, Access app/policy create-or-reuse, DNS create/reuse/conflict/delete; **no live Cloudflare API calls** were made yet.
 - Live deploy verification (Docker Desktop on Windows): plan → apply → deploy `nginx:alpine` (pull/up/readiness ok, container on `127.0.0.1:18080`, labels `vessel.release=1`); second deploy swapped to release 2; `rollback --to 1` recreated the container with release 1; HTTP 200 before/after; `docker compose down -v` cleanup.
-- Docker image: built locally from the `Dockerfile` and smoke-tested with `vessel help` / `vessel status` (see [Deployment and releases](docs/deployment.md#docker-image)).
-- Not exercised: live Cloudflare API (adapter unit-tested only), real SSH fleet targets, macOS, real ARM64 hardware with the new suite, 24 h soak, GitHub-hosted workflow runs.
+- Real host verification (Hetzner Cloud `cpx12`, Ubuntu 24.04, released v0.0.1 `vessel-linux-x64.tar.gz` verified against `SHA256SUMS.txt`): systemd daemon as `vessel:vessel` with `UMask=0007` and socket `0770`; principals via sshd forced commands (`administrator`, `deployment_agent`, `observer`); RPC `plan.create` → `apply` → `deploy nginx:alpine` → `deploy nginx:1.27-alpine` → `rollback` to release 1; container on loopback `127.0.0.1:18080` answered HTTP 200 with `vessel.*` labels; route/audit RPC exports worked; local `vessel fleet status` reported the server `online` with live counters.
+- Docker image: CI Docker job built and smoke-tested the image; the release workflow built and pushed multi-arch `ghcr.io/dvaji/vessel:v0.0.1` + `:latest` (anonymous manifest fetch verified `linux/amd64` + `linux/arm64`). Earlier local image build/smoke notes remain in [Deployment and releases](docs/deployment.md#docker-image).
+- Not exercised: live Cloudflare API (adapter unit-tested only; awaiting scoped token/test zone details), macOS, 24 h soak, multi-host fleet automation.
 
 ## Current boundaries
 

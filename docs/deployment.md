@@ -69,7 +69,7 @@ Triggered by pushing a tag like `v0.1.0` (`git tag v0.1.0 && git push origin v0.
 
 Notes and validation status:
 
-- The workflows mirror the commands verified locally (Linux container: lock, fetch, check, lint, 45/45 tests, build; `scripts/e2e-linux.sh` and `scripts/e2e-sshd.sh` both passed in an Ubuntu 24.04 container with `openssh-server`; Docker image build/smoke tested earlier). They were **not executed on GitHub** from this environment (no push/tag was made).
+- The workflows ran on GitHub Actions for `master` and `v0.0.1` (Blood 0.0.22): CI `linux-x64` passed check/lint/45 tests/build, both e2e scripts, and the Docker image build/smoke; the release matrix passed on `ubuntu-24.04` and `ubuntu-24.04-arm` (tests, `e2e-linux.sh`, binary packaging) and pushed multi-arch `ghcr.io/dvaji/vessel:v0.0.1` + `:latest`. The first release run's publish job failed because `download-artifact` tried to fetch Buildx's internal `dockerbuild` artifact; the fix (`pattern: vessel-linux-*`) is in `45810a2`, and the v0.0.1 assets (`vessel-linux-x64.tar.gz`, `vessel-linux-arm64.tar.gz`, `SHA256SUMS.txt`) were published from that run's artifacts. Future tags run the fixed publish job end-to-end.
 - `actions/checkout@v4`, `actions/upload-artifact@v4`, `actions/download-artifact@v4`, `docker/setup-buildx-action@v3`, `docker/setup-qemu-action@v3`, `docker/login-action@v3`, and `docker/build-push-action@v6` are used; pin them to commit SHAs if your organization requires immutable action references.
 - Windows binaries are not built in CI (the workflows cover Linux x64/arm64); Blood 0.0.22 publishes an experimental Windows zip and local Windows builds are verified (see [Development guide](development.md)).
 
