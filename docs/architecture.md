@@ -189,7 +189,7 @@ flowchart TD
 | Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; no proxy in MVP | Direct cloudflared→loopback is the smallest design. If local routing is needed, Caddy fits better than Traefik (JSON admin API + atomic reload, no Docker socket/labels, built-in health checks/load balancing); Traefik/blue-green remain deferred (Compose recreate has documented downtime) |
 | Transport | Fixed-argv `std.sys.Process` + `curl` + `ssh`; `vessel rpc` over Unix socket; no Docker socket in apps | Keeps privileged operations in a narrow executor; no shell interpolation |
 | Identity | Unix peer uid → principal/role from local DB | Cannot be spoofed by request payloads; matches the SSH forced-command model in [Daemon & RPC](daemon-rpc.md) |
-| Toolchain | Blood 0.0.19 pinned syntax; `package.lock` is generated per platform | `bsqlite` package hashes differ between Windows and Linux in 0.0.19; see [Development](development.md) and [Troubleshooting](troubleshooting.md) |
+| Toolchain | Blood 0.0.22 pinned syntax; `package.lock` is generated per platform | Package locks are platform/version-sensitive in Blood pre-alpha; see [Development](development.md) and [Troubleshooting](troubleshooting.md) |
 
 ## Boundaries of the MVP
 

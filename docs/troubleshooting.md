@@ -23,11 +23,11 @@ Exit codes: `0` success; `1` a deploy/rollback job executed and failed (job JSON
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `pkg: package hash mismatch before parse: bsqlite`, or `package.lock: bsqlite (blake3:...): missing or invalid package provenance receipt for bsqlite; run blood pkg fetch` | `package.lock` was generated on the other OS. Blood 0.0.19 hashes the `bsqlite` package differently on Windows vs Linux (`sql`/`sql.sqlite` match). | Run `blood pkg lock && blood pkg fetch` on the platform you are building/testing on. See [Development guide](development.md#cross-platform-packagelock-caveat). Do not copy locks between platforms. |
+| `pkg: package hash mismatch before parse: bsqlite`, or `package.lock: bsqlite (blake3:...): missing or invalid package provenance receipt for bsqlite; run blood pkg fetch` | `package.lock` was generated on another OS or Blood release (0.0.22 pre-alpha lock keys are platform/version-sensitive). | Run `blood pkg lock && blood pkg fetch` on the platform/toolchain you are building/testing on. See [Development guide](development.md#cross-platform-packagelock-caveat). Do not copy locks between platforms. |
 | `package mount .blood/pkgs/<hash> differs from its locked tree; remove it (chmod -R u+w first) to remount; run blood pkg fetch` | Files inside the mounted dependency were modified — most commonly `blood lint --fix` wrote into dependency sources. | Remove that `.blood/pkgs/<hash>` directory (make files writable first, e.g. `chmod -R u+w` / PowerShell attribute reset) and run `blood pkg fetch`. Avoid `blood lint --fix` over dependency mounts; lint your own files explicitly. |
 | `blood test` refuses with `no matching tests` and exits 2 | A test filter/target matched nothing (`-k`, a test name, or path). `blood test` exits `2` on zero matches by design. | Check `blood test --list` / the exact name; run `blood test` without a filter. |
 | `blood check`/`blood build` complains `clang` not found or `cc` failed | Blood needs Clang 16+ (and `lld-link` on Windows). | Install Clang/LLVM (`apt-get install clang lld`; Windows: LLVM with `lld-link`), or set `$BLOOD_CC` to the compiler path. `blood doctor`/the Windows installer's toolchain check lists what is missing (LLVM-C.dll, clang, lld-link, Windows SDK, MSVC tools). |
-| Windows: there is no v0.0.19 Windows release archive | Upstream marks Windows experimental and publishes Linux/macOS assets for 0.0.19. | Use the upstream Windows bootstrap (`docs/windows-bootstrap.md` in anomalyco/blood) or a Windows cold-bootstrap CI artifact, then run the Windows commands in [Development guide](development.md#commands). |
+| Windows: missing Blood toolchain / experimental support | Windows is experimental in Blood 0.x, but 0.0.22 publishes `blood-0.0.22-windows-x86_64.zip`. | Download the official zip + `SHA256SUMS.txt` and run the upstream `install.ps1 -Version 0.0.22 -ArchivePath ... -ChecksumsPath ... -SkipDoctor` (or use the upstream Windows guide), then run the Windows commands in [Development guide](development.md#commands). |
 | `blood pkg fetch` fails to download packages | Network/proxy issue or missing `git`/`curl`. | Ensure network access to GitHub and `git` installed; retry `blood pkg fetch`; inspect the printed package URL/commit. |
 
 ## CLI and JSON errors
@@ -133,7 +133,7 @@ Manual recovery commands for any failed deploy live in [Manual escape path](esca
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Docker build fails fetching `blood-0.0.19-linux-*.tar.gz` | Network proxy/rate limit, or wrong `TARGETARCH`. | Retry with network access; ensure buildx sets `TARGETARCH` (`amd64`/`arm64`); override `BLOOD_VERSION` only deliberately. |
+| Docker build fails fetching `blood-0.0.22-linux-*.tar.gz` | Network proxy/rate limit, or wrong `TARGETARCH`. | Retry with network access; ensure buildx sets `TARGETARCH` (`amd64`/`arm64`); override `BLOOD_VERSION` only deliberately. |
 | `sha256sum -c` fails in Docker build | Archive checksum mismatch (wrong version/arch or tampered download). | Do not continue; verify the upstream `SHA256SUMS.txt` for the pinned version and rebuild. Do not disable verification. |
 | `blood pkg lock` fails in Docker build/CI | Network unavailable or GitHub access blocked. | Allow outbound HTTPS to GitHub (release + package fetch). |
 | CI `arm64` job never schedules | Your GitHub plan/org may not have `ubuntu-24.04-arm` hosted runners. | Remove the arm64 matrix entry in `.github/workflows/release.yml` or use your own arm runner. |

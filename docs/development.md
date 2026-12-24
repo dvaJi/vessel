@@ -6,7 +6,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 
 ## Toolchain
 
-- **Blood 0.0.19** (pin; the syntax snapshot this code targets). Linux/macOS: `sh install.sh --version 0.0.19` from the upstream repository; Windows: Blood support is experimental and v0.0.19 has no Windows release archive — use the upstream Windows guide/bootstrap or the Windows cold-bootstrap CI artifact. The syntax/idioms are documented by `blood guide` / `blood guide std` / `blood show --docs <symbol>`.
+- **Blood 0.0.22** (pin; the syntax snapshot this code targets). Linux/macOS: `sh install.sh --version 0.0.22` from the upstream repository; Windows: `blood-0.0.22-windows-x86_64.zip` is published on the release page (Windows support remains experimental) and installs via the upstream `install.ps1 -Version 0.0.22`. The syntax/idioms are documented by `blood guide` / `blood guide std` / `blood show --docs <symbol>`.
 - **Clang 16+** (`$BLOOD_CC` overrides which compiler Blood uses) and `lld-link` on Windows; on Linux `clang` + `lld` packages are sufficient. Blood's Windows doctor also expects MSVC Build Tools + Windows SDK (linker libraries).
 - **Docker + Compose v2** and **curl** for live deploy/rollback checks.
 - The project is a single Blood package (`package.blood`, entry `vessel.main`) with dependencies on the Blood packages `sql` and `sql.sqlite` (which pulls in pure-Blood `bsqlite`).
@@ -65,11 +65,11 @@ blood build vessel.main -o dist\vessel.exe
 
 ### Cross-platform `package.lock` caveat
 
-Blood 0.0.19 hashes the `bsqlite` dependency differently on Windows and Linux (`package hash mismatch before parse: bsqlite` / "missing or invalid package provenance receipt"). A lock generated on one OS is refused on the other. Therefore:
+Blood's pre-alpha package locks are sensitive to platform and compiler release (`package hash mismatch before parse: bsqlite` / "missing or invalid package provenance receipt"). A lock generated on one OS or Blood version can be refused on another. Therefore:
 
-- The repository's `package.lock` was generated on Windows (so `blood test` works there directly).
+- The repository's `package.lock` is generated on Windows with Blood 0.0.22 (so `blood test` works there directly).
 - On Linux (including the Dockerfile build and CI workflows), run `blood pkg lock && blood pkg fetch` first. The Dockerfile and workflows do exactly this.
-- Do not copy a lock between platforms. The `sql` and `sql.sqlite` hashes match across platforms; only `bsqlite` differs.
+- Do not copy a lock between platforms; equivalent dependencies must be re-locked per platform/toolchain. Check `git diff package.lock` after relocking if hashes differ.
 - If `blood lint --fix` edits files under `.blood/pkgs/<hash>/`, the dependency mount no longer matches its receipt; remove that `.blood/pkgs/<hash>` directory (make files writable first) and run `blood pkg fetch` again.
 
 Details in [Troubleshooting](troubleshooting.md#toolchain-and-packages).
@@ -129,7 +129,7 @@ docker run --rm vessel-linux-test blood test
 docker run --rm vessel-linux-test blood lint
 ```
 
-The build stage relocks for Linux, fetches dependencies and has Clang + Blood 0.0.19.
+The build stage relocks for Linux, fetches dependencies and has Clang + Blood 0.0.22.
 
 ## How to extend
 

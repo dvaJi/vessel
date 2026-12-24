@@ -127,7 +127,7 @@ The design intent (see also [Deployment and releases](deployment.md)):
    [Install]
    WantedBy=multi-user.target
    ```
-   `UMask=0007` gives the socket mode 0770 under group `vessel` (v0.0.19 has no `listen_with_mode`; permissions come from umask), so principal OS users added to group `vessel` can connect while identity remains the peer uid. For a single-user setup, `UMask=0077` restricts the socket to the daemon owner. Add `--provider cloudflare --cloudflare-config /etc/vessel/cloudflare-curl.conf` to `ExecStart` when the Cloudflare edge provider should serve RPC `apply` calls.
+   `UMask=0007` gives the socket mode 0770 under group `vessel` (this code uses `Unix.listen` and derives permissions from umask rather than `listen_with_mode`), so principal OS users added to group `vessel` can connect while identity remains the peer uid. For a single-user setup, `UMask=0077` restricts the socket to the daemon owner. Add `--provider cloudflare --cloudflare-config /etc/vessel/cloudflare-curl.conf` to `ExecStart` when the Cloudflare edge provider should serve RPC `apply` calls.
 3. **SSH forced command:** sshd listens on loopback only behind the per-host cloudflared management tunnel (Cloudflare Access in front). Each principal's key has a forced command and no shell/PTY/forwarding:
    ```text
    command="/usr/local/bin/vessel rpc --socket /run/vessel/daemon.sock",no-port-forwarding,no-X11-forwarding,no-pty,no-user-rc ssh-ed25519 AAAA...

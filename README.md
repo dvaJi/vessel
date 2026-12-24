@@ -35,12 +35,12 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 
 ## Quick start
 
-Prerequisites: **Blood 0.0.19** (pinned), Clang 16+ (`lld` on Linux, `lld-link`/MSVC tools on Windows), `curl`, Docker + Compose plugin for live deployments.
+Prerequisites: **Blood 0.0.22** (pinned), Clang 16+ (`lld` on Linux, `lld-link`/MSVC tools on Windows), `curl`, Docker + Compose plugin for live deployments.
 
 ```sh
 # 1. Install the pinned Blood toolchain (Linux/macOS)
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.19
+sh install.sh --version 0.0.22
 export PATH="$HOME/.blood/bin:$PATH"
 
 # 2. Build and verify (Linux/macOS; Windows: see docs/development.md)
@@ -70,9 +70,9 @@ See [CLI reference](docs/cli.md) for every command, [Manifests and Compose](docs
 
 ## Build, release and container
 
-- **CI** (`.github/workflows/ci.yml`): installs Blood 0.0.19 on `ubuntu-24.04`, relocks/fetches, runs `blood check`, `blood lint`, `blood test`, builds `vessel`, runs both Linux e2e scripts (daemon socket/RPC/audit/secrets sync and sshd forced-command identity path), and builds/smoke-tests the Docker image.
+- **CI** (`.github/workflows/ci.yml`): installs Blood 0.0.22 on `ubuntu-24.04`, relocks/fetches, runs `blood check`, `blood lint`, `blood test`, builds `vessel`, runs both Linux e2e scripts (daemon socket/RPC/audit/secrets sync and sshd forced-command identity path), and builds/smoke-tests the Docker image.
 - **Release** (`.github/workflows/release.yml`, triggered by tags `v*`): builds and tests Linux x86-64 and ARM64 binaries, packages `vessel-linux-x64.tar.gz` / `vessel-linux-arm64.tar.gz` with `SHA256SUMS.txt`, creates a GitHub release, and pushes the multi-arch (`linux/amd64,linux/arm64`) image to `ghcr.io/<lowercase-owner>/vessel:<tag>` + `:latest`.
-- **Dockerfile:** multi-stage, pinned Blood 0.0.19 archive with SHA-256 verification, Clang build stage, minimal Ubuntu 24.04 runtime (`vessel` entrypoint, non-root `vessel` user, `curl` for readiness probes). See [Deployment and releases](docs/deployment.md#docker-image).
+- **Dockerfile:** multi-stage, pinned Blood 0.0.22 archive with SHA-256 verification, Clang build stage, minimal Ubuntu 24.04 runtime (`vessel` entrypoint, non-root `vessel` user, `curl` for readiness probes). See [Deployment and releases](docs/deployment.md#docker-image).
 - **Makefile:** `make lock check lint test build verify docker` for Linux/macOS convenience.
 
 The workflows were authored and mirrored after the locally verified Linux steps; they have not been executed on GitHub from this environment. See [Deployment and releases](docs/deployment.md#github-actions-workflows) for details and manual release steps.
@@ -80,7 +80,7 @@ The workflows were authored and mirrored after the locally verified Linux steps;
 ## Verification status
 
 - `blood check` → `ok: check`; `blood lint` → `ok: 0 lint findings`; `blood test` → **45/45 tests pass** on:
-  - Windows x64 (Blood 0.0.19, native `vessel.exe`, CLI/plan/apply/deploy/rollback workflow + live Docker Desktop deployment; Linux-only socket/sshd tests compile and return early on Windows);
+  - Windows x64 (Blood 0.0.22, native `vessel.exe`, 45/45 tests; earlier CLI/plan/apply/deploy/rollback workflow + live Docker Desktop deployment verified with 0.0.19; Linux-only socket/sshd tests compile and return early on Windows);
   - Linux x86-64 (Ubuntu 24.04, Clang 18.1.3 in Docker): check, lint, 45/45 tests (including socketpair daemon tests), built 5.9 MB ELF; `scripts/e2e-linux.sh` passed (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, SOPS hook with a stand-in `sops` binary); `scripts/e2e-sshd.sh` passed (sshd forced command → RPC bridge → daemon peer-uid identity for two OS users: administrator status ok, observer audit/deploy `forbidden`);
   - Linux arm64: the earlier 31-test suite, check/lint and build were verified under QEMU; the 45-test suite and new e2e scripts were not re-run on arm64 after these additions (the release workflow runs them).
 - Restic drill (container): backup of a sample volume + SQLite control DB, `restic check`, restore after deleting the originals, SHA-256 comparison, SQLite `PRAGMA integrity_check=ok`, restored `schema_version=1`.
@@ -96,7 +96,7 @@ The workflows were authored and mirrored after the locally verified Linux steps;
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (age/SOPS keys and decryption remain on the host); Vessel only references the resulting files under `/etc/vessel/secrets/<project>/<environment>/<NAME>`. Restic backups remain external, with a verified runbook in [Deployment and releases](docs/deployment.md#secrets-backups-and-restore).
 - **Fleet SSH** transport is implemented as fixed `ssh … vessel status` argv; unreachable hosts report `status: "unknown"`, `partial: true` (verified against an unreachable host only).
 - **Platforms:** Windows local CLI works (daemon/rpc socket modes need Linux/macOS); macOS untested.
-- **Pre-alpha caveat:** Blood 0.0.19 hashes `bsqlite` differently on Windows vs Linux, so `package.lock` is platform-specific. The repository carries the Windows-generated lock; on Linux run `blood pkg lock && blood pkg fetch` first (CI/Dockerfile do this). Details in [Troubleshooting](docs/troubleshooting.md#toolchain-and-packages).
+- **Pre-alpha caveat:** Blood 0.0.22 is pre-alpha; package locks are sensitive to platform and compiler version, so `package.lock` is platform-specific. The repository carries the Windows-generated lock; on Linux run `blood pkg lock && blood pkg fetch` first (CI/Dockerfile do this). Details in [Troubleshooting](docs/troubleshooting.md#toolchain-and-packages).
 
 ## Repository map
 

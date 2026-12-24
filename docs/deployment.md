@@ -10,20 +10,20 @@ This page covers host prerequisites, building/releasing the binary and container
 |---|---|
 | Linux x86-64 server | CPU x86-64-v3 (Haswell / AMD Zen or newer; AVX2), glibc ≥ 2.27, Docker Engine + Compose v2 plugin, `curl`, OpenSSH, cloudflared, systemd; optional `sops` (secrets sync) and `restic` (backups) |
 | Linux arm64 server | CPU Armv8.2 with dot product (Graviton2 / Raspberry Pi 5 class; `BLOOD_CPU=generic` builds for older CPUs), glibc ≥ 2.27, Clang 16+ only if building on the host, plus the x86-64 runtime requirements |
-| Windows dev machine | Blood 0.0.19 (Windows support in Blood is experimental; v0.0.19 has no Windows release archive — install from the upstream Windows guide/bootstrap), Clang 16+/LLVM with `lld-link`, MSVC Build Tools + Windows SDK, Docker Desktop for live deployments, `curl.exe` (bundled) |
-| macOS dev machine | Blood 0.0.19 release archive, Xcode Command Line Tools (Clang 16+), Docker Desktop; untested for this project |
-| Linux dev machine | Blood 0.0.19 release archive (`install.sh --version 0.0.19`), Clang 16+, Docker (optional for live deploy), `curl` |
+| Windows dev machine | Blood 0.0.22 (Windows support is experimental; official `blood-0.0.22-windows-x86_64.zip` is published and can be installed via the upstream `install.ps1 -Version 0.0.22`), Clang 16+/LLVM with `lld-link`, MSVC Build Tools + Windows SDK, Docker Desktop for live deployments, `curl.exe` (bundled) |
+| macOS dev machine | Blood 0.0.22 release archive, Xcode Command Line Tools (Clang 16+), Docker Desktop; untested for this project |
+| Linux dev machine | Blood 0.0.22 release archive (`install.sh --version 0.0.22`), Clang 16+, Docker (optional for live deploy), `curl` |
 
 Install Blood:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.19
+sh install.sh --version 0.0.22
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version   # blood 0.0.19
+blood --version   # blood 0.0.22
 ```
 
-The compiler version is pinned to 0.0.19 because that is the syntax snapshot this project was built and tested against (see [Development guide](development.md)).
+The compiler version is pinned to 0.0.22 because that is the syntax snapshot this project is built and tested against (see [Development guide](development.md)).
 
 ## Building locally
 
@@ -56,22 +56,22 @@ Two workflows live in `.github/workflows/`:
 
 ### `ci.yml` — pull requests and pushes
 
-- **`linux-x64`** (`ubuntu-24.04`): installs Clang/lld/curl/git, installs Blood 0.0.19 via `install.sh --version 0.0.19`, relocks and fetches packages for Linux, runs `blood check`, `blood lint`, `blood test`, builds `vessel.main`, and smoke-runs `vessel help`. It then runs `scripts/e2e-linux.sh dist/vessel` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), installs `openssh-server`, and runs `sudo bash scripts/e2e-sshd.sh dist/vessel` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user).
+- **`linux-x64`** (`ubuntu-24.04`): installs Clang/lld/curl/git, installs Blood 0.0.22 via `install.sh --version 0.0.22`, relocks and fetches packages for Linux, runs `blood check`, `blood lint`, `blood test`, builds `vessel.main`, and smoke-runs `vessel help`. It then runs `scripts/e2e-linux.sh dist/vessel` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), installs `openssh-server`, and runs `sudo bash scripts/e2e-sshd.sh dist/vessel` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user).
 - **`docker`** (needs `linux-x64`): builds the Dockerfile with Buildx (`load: true`, no push, GHA cache) and smoke-runs `vessel help` inside the image.
 
 ### `release.yml` — tags `v*` only
 
 Triggered by pushing a tag like `v0.1.0` (`git tag v0.1.0 && git push origin v0.1.0`).
 
-- **`build-linux`** matrix on `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` (arm64): installs Blood 0.0.19, relocks/fetches, runs check, lint and the full test suite, builds `dist/vessel-linux-<arch>`, runs `scripts/e2e-linux.sh` on the built binary, packages `vessel-linux-<arch>.tar.gz`, and uploads it as an artifact. If your account does not have arm64-hosted runners, remove the `ubuntu-24.04-arm` entry from the matrix and build arm64 elsewhere.
-- **`docker`**: logs into GHCR with `GITHUB_TOKEN`, computes `ghcr.io/<lowercase-owner>/vessel`, builds a multi-architecture image (`linux/amd64,linux/arm64`) with `BLOOD_VERSION=0.0.19` and pushes `:<tag>` and `:latest`.
+- **`build-linux`** matrix on `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` (arm64): installs Blood 0.0.22, relocks/fetches, runs check, lint and the full test suite, builds `dist/vessel-linux-<arch>`, runs `scripts/e2e-linux.sh` on the built binary, packages `vessel-linux-<arch>.tar.gz`, and uploads it as an artifact. If your account does not have arm64-hosted runners, remove the `ubuntu-24.04-arm` entry from the matrix and build arm64 elsewhere.
+- **`docker`**: logs into GHCR with `GITHUB_TOKEN`, computes `ghcr.io/<lowercase-owner>/vessel`, builds a multi-architecture image (`linux/amd64,linux/arm64`) with `BLOOD_VERSION=0.0.22` and pushes `:<tag>` and `:latest`.
 - **`release`**: downloads both archives, writes `SHA256SUMS.txt`, and creates/updates a GitHub release with the archives and checksums using `gh release create`.
 
 Notes and validation status:
 
 - The workflows mirror the commands verified locally (Linux container: lock, fetch, check, lint, 45/45 tests, build; `scripts/e2e-linux.sh` and `scripts/e2e-sshd.sh` both passed in an Ubuntu 24.04 container with `openssh-server`; Docker image build/smoke tested earlier). They were **not executed on GitHub** from this environment (no push/tag was made).
 - `actions/checkout@v4`, `actions/upload-artifact@v4`, `actions/download-artifact@v4`, `docker/setup-buildx-action@v3`, `docker/setup-qemu-action@v3`, `docker/login-action@v3`, and `docker/build-push-action@v6` are used; pin them to commit SHAs if your organization requires immutable action references.
-- Windows binaries are not built in CI because Blood 0.0.19 has no Windows release archive; Windows builds are local only (see [Development guide](development.md) and the upstream Windows bootstrap notes).
+- Windows binaries are not built in CI (the workflows cover Linux x64/arm64); Blood 0.0.22 publishes an experimental Windows zip and local Windows builds are verified (see [Development guide](development.md)).
 
 ### Cutting a release manually (no GitHub Actions)
 
@@ -81,7 +81,7 @@ blood check && blood lint && blood test
 blood build vessel.main -o dist/vessel
 tar -czf dist/vessel-linux-x64.tar.gz -C dist vessel
 sha256sum dist/*.tar.gz > dist/SHA256SUMS.txt
-docker build --build-arg BLOOD_VERSION=0.0.19 --build-arg VERSION=v0.1.0 -t ghcr.io/<owner>/vessel:v0.1.0 .
+docker build --build-arg BLOOD_VERSION=0.0.22 --build-arg VERSION=v0.1.0 -t ghcr.io/<owner>/vessel:v0.1.0 .
 docker push ghcr.io/<owner>/vessel:v0.1.0
 gh release create v0.1.0 dist/*.tar.gz dist/SHA256SUMS.txt --title "Vessel v0.1.0"
 ```
@@ -104,7 +104,7 @@ Caveats:
 - The runtime image is enough for the CLI and the daemon control plane. Deploying **from inside the container** requires a Docker CLI with the Compose plugin and access to the Docker socket mounted into the container; running `vessel daemon` directly on the host (systemd recipe below) is recommended for daemons that execute Docker workloads.
 - The image is `linux/amd64` or `linux/arm64` depending on the build platform/`--platform`; the release workflow builds both.
 - `.dockerignore` excludes `.git`, `.blood`, `.vessel`, `dist` and build outputs so the build context stays small.
-- **Verified earlier:** the image built successfully (140 MB runtime image), ran `vessel help` / `vessel status` as the non-root `vessel` user, and the build-stage image passed `blood check`, `blood lint` and `blood test` (31/31 — before the hardening/edge/secrets additions). The current 45-test suite and e2e scripts are run by the container CI job; the GitHub-hosted workflow run itself was not triggered from this environment.
+- **Verified earlier:** the image built successfully (140 MB runtime image), ran `vessel help` / `vessel status` as the non-root `vessel` user, and the build-stage image passed `blood check`, `blood lint` and `blood test` (31/31 — before the hardening/edge/secrets additions and the Blood 0.0.22 toolchain bump). The current 45-test suite and e2e scripts are run by the container CI job; the GitHub-hosted workflow run itself was not triggered from this environment.
 
 ## Host deployment recipe (design intent, verified components marked)
 

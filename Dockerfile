@@ -1,5 +1,5 @@
 # Vessel binary image. Multi-stage:
-#   build   - pinned Blood 0.0.19 toolchain (SHA-256 verified) + Clang, compiles the native binary
+#   build   - pinned Blood 0.0.22 toolchain (SHA-256 verified) + Clang, compiles the native binary
 #   runtime - minimal Ubuntu 24.04 with the vessel binary, curl (readiness probes) and CA roots
 #
 # Build: docker build -t vessel:local .
@@ -13,7 +13,7 @@
 # ---------- build stage ----------
 FROM ubuntu:24.04 AS build
 
-ARG BLOOD_VERSION=0.0.19
+ARG BLOOD_VERSION=0.0.22
 ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -25,8 +25,8 @@ RUN apt-get update \
 # Install the pinned Blood toolchain, verifying SHA-256 before extracting.
 RUN set -eux; \
     case "${TARGETARCH}" in \
-      amd64) arch="x86_64"; sha="1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8" ;; \
-      arm64) arch="arm64"; sha="248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90" ;; \
+      amd64) arch="x86_64"; sha="f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b" ;; \
+      arm64) arch="arm64"; sha="2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468" ;; \
       *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${arch}.tar.gz"; \
@@ -41,7 +41,7 @@ RUN set -eux; \
 WORKDIR /src
 COPY . .
 
-# package.lock hashes differ between Windows and Linux in Blood 0.0.19, so relock for the
+# package.lock is platform-specific (relock per platform in practice), so relock for the
 # build platform, fetch dependencies, then type-check and build the native binary.
 RUN blood pkg lock \
     && blood pkg fetch \

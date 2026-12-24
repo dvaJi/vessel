@@ -10,7 +10,7 @@ permissions:
   packages: write
 
 env:
-  BLOOD_VERSION: "0.0.19"
+  BLOOD_VERSION: "0.0.22"
 
 jobs:
   build-linux:
