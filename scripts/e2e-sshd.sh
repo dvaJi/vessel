@@ -28,6 +28,11 @@ fi
 PORT="${VESSEL_E2E_SSHD_PORT:-2222}"
 TMP="$(mktemp -d /tmp/vessel-sshd-e2e.XXXXXX)"
 chmod 0755 "$TMP"
+# sshd users may not be able to traverse the checkout directory (e.g. /home/runner on CI),
+# so run/forced-command from a world-executable copy inside the temp dir.
+RUNBIN="$TMP/vessel-bin"
+cp "$BIN" "$RUNBIN"
+chmod 0755 "$RUNBIN"
 DB="$TMP/vessel.db"
 STATE="$TMP/state"
 SOCK="$TMP/daemon.sock"
@@ -74,11 +79,11 @@ for u in "${USERS[@]}"; do
   usermod -p '*' "$u"
 done
 
-"$BIN" --db "$DB" status >/dev/null
+"$RUNBIN" --db "$DB" status >/dev/null
 U1="$(id -u vesseladmin)"
 U2="$(id -u vesselobserver)"
-"$BIN" --db "$DB" principal add vesseladmin --role administrator --uid "$U1" >/dev/null
-"$BIN" --db "$DB" principal add vesselobserver --role observer --uid "$U2" >/dev/null
+"$RUNBIN" --db "$DB" principal add vesseladmin --role administrator --uid "$U1" >/dev/null
+"$RUNBIN" --db "$DB" principal add vesselobserver --role observer --uid "$U2" >/dev/null
 
 ssh-keygen -q -t ed25519 -N '' -f "$TMP/host_key"
 ssh-keygen -q -t ed25519 -N '' -f "$TMP/client_key"
@@ -87,14 +92,14 @@ for u in "${USERS[@]}"; do
   home="$TMP/home-$u"
   mkdir -p "$home/.ssh"
   chmod 700 "$home/.ssh"
-  printf 'command="%s rpc --socket %s",no-port-forwarding,no-X11-forwarding,no-pty,no-user-rc %s\n' "$BIN" "$SOCK" "$PUB" > "$home/.ssh/authorized_keys"
+  printf 'command="%s rpc --socket %s",no-port-forwarding,no-X11-forwarding,no-pty,no-user-rc %s\n' "$RUNBIN" "$SOCK" "$PUB" > "$home/.ssh/authorized_keys"
   chmod 600 "$home/.ssh/authorized_keys"
   chown -R "$u":"$u" "$home/.ssh"
 done
 
 (
   umask 0077
-  exec "$BIN" --db "$DB" --state-dir "$STATE" --socket "$SOCK" daemon >"$TMP/daemon.log" 2>&1
+  exec "$RUNBIN" --db "$DB" --state-dir "$STATE" --socket "$SOCK" daemon >"$TMP/daemon.log" 2>&1
 ) &
 DAEMON_PID=$!
 for _ in $(seq 1 100); do
