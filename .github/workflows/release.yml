@@ -57,7 +57,7 @@ jobs:
           "dist/vessel-linux-${{ matrix.arch }}" help | head -2
           tar -czf "dist/vessel-linux-${{ matrix.arch }}.tar.gz" -C dist "vessel-linux-${{ matrix.arch }}"
 
-      - name: Integration test: daemon socket, RPC, audit, secrets sync
+      - name: "Integration test: daemon socket, RPC, audit, secrets sync"
         run: bash scripts/e2e-linux.sh "dist/vessel-linux-${{ matrix.arch }}"
 
       - name: Upload artifact

@@ -51,7 +51,7 @@ jobs:
           blood build vessel.main -o dist/vessel
           dist/vessel help | head -2
 
-      - name: Integration test: daemon socket, RPC, audit, secrets sync
+      - name: "Integration test: daemon socket, RPC, audit, secrets sync"
         run: bash scripts/e2e-linux.sh dist/vessel
 
       - name: Install OpenSSH server
@@ -59,7 +59,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq openssh-server
 
-      - name: Integration test: sshd forced-command identity path
+      - name: "Integration test: sshd forced-command identity path"
         run: sudo bash scripts/e2e-sshd.sh dist/vessel
 
   docker:
