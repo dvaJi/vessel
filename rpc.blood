@@ -140,7 +140,7 @@ priv fn respond(id: str, outcome: Result<str, vessel.err.VError>) -> vessel.rpc.
 
 /// Answers one request. Deploys and rollbacks are recorded here and handed to `submit`, which may run
 /// them right away or queue them; the reply carries the job as it is after `submit` returns.
-pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     let req_id: str = req.id.clone()
     if req.v != 1u64 {
         return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.BadRequest { message: "unsupported protocol version ${req.v}" }))
@@ -345,6 +345,24 @@ pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir:
                     Result.Ok(std.json.encode(vessel.deploy.refresh_outcome(prepared.outcome.clone())?))
                 }
                 Option.None => Result.Ok(std.json.encode(prepared.outcome.clone())),
+            }
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "settings.list" || req.op == "settings.set" || req.op == "settings.unset" {
+        let outcome: Result<str, vessel.err.VError> = try {
+            if req.op == "settings.list" {
+                let q = match vessel.model.decode_json<vessel.settings.ListRequest>(req.payload.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+                Result.Ok(std.json.encode(vessel.settings.list(q, identity.role.clone())?))
+            } else if req.op == "settings.set" {
+                let q = match vessel.model.decode_json<vessel.settings.SetRequest>(req.payload.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+                Result.Ok(std.json.encode(vessel.settings.set(q, identity.name.clone(), identity.role.clone(), state_dir.clone(), run)?))
+            } else {
+                let q = match vessel.model.decode_json<vessel.settings.UnsetRequest>(req.payload.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+                Result.Ok(std.json.encode(vessel.settings.unset(q, identity.name.clone(), identity.role.clone())?))
             }
         } catch {
             e => Result.Err(e),

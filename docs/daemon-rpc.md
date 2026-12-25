@@ -86,6 +86,9 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `apply` | `ApplyRequest {plan_id: i64}` | `ApplyResult {plan_id, server, generation, routes}` | role checked before payload decode; uses the edge provider selected when the daemon started |
 | `deploy` | `DeployRequest {server, project="", environment="production", workload, image, idempotency_key="", request_id=""}` | `JobRow` | policy + production digest check, then `state: "queued"`; poll `job.get` ([Jobs](#jobs)) |
 | `rollback` | `RollbackRequest {server, project="", environment="production", workload, to_release, dry_run=false, idempotency_key="", request_id=""}` | `RollbackOutcome` | role checked before payload decode; `state: "queued"` with `job_id`, or the plan for `dry_run` |
+| `settings.list` | `ListRequest {server, project, environment="production"}` | `ListResult {settings, redeploy_needed}` | observer+; the `value` of a secret is always empty |
+| `settings.set` | `SetRequest {server, project, environment="production", workload="", secret=false, values=[{name, value}], dotenv=""}` | `ChangeResult {changed, redeploy_needed, new_key}` | deployment_agent (non-production), administrator; `dotenv` takes the text of a `.env` file; the whole request has to fit in 64 KiB |
+| `settings.unset` | `UnsetRequest {server, project, environment="production", workload="", names}` | `ChangeResult` | same as `settings.set` |
 | `audit.list` | optional `PageRequest {limit=0, before_id=0}` | `{"events":[EventRow...]}` | administrator only. Without payload: everything, oldest first. With `limit` (up to 200) or `before_id`: newest first |
 | any other | — | — | `bad_request`: `unknown op '<op>'` |
 
@@ -93,7 +96,7 @@ Request/response examples:
 
 ```sh
 printf '{"v":1,"id":"r1","op":"status"}\n' | vessel rpc --socket /run/vessel/daemon.sock
-# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":2,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
+# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":3,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
 
 printf '{"v":1,"id":"r2","op":"routes.list","payload":"{\\"server\\":\\"hel-1\\"}"}\n' | vessel rpc --socket /run/vessel/daemon.sock
 

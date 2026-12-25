@@ -23,6 +23,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `deploy.blood` | Deploy/rollback pipeline, readiness helper, idempotency, compensation, secret-value output redaction |
 | `plan.blood` | Plan creation (provider metadata) and apply (ordered route provisioning, compensation) |
 | `edge.blood` | Edge provider ops/outcome, deterministic memory provider, Cloudflare fixed-argv `curl` provider |
+| `settings.blood` | Variables and secrets: `.env` parser, `age` encryption, what a release gets |
 | `secrets.blood` | SOPS/age decrypt hook (`vessel secrets sync`, fixed-argv `sops --decrypt --output`) |
 | `compose.blood` | Deterministic Compose renderer and config hash |
 | `exec.blood` | `RunSpec`/`RunResult` and fixed-argv builders (`compose_pull`, `compose_up`, `probe`, `ssh_status`) |
@@ -39,6 +40,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `Makefile` | Optional convenience targets for Linux/macOS |
 | `scripts/e2e-linux.sh`, `scripts/e2e-sshd.sh` | Linux integration checks: daemon socket/RPC/audit/secrets sync; sshd forced-command identity path (run as root) |
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
+| `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |
 | `README.md` | Landing page and quick start |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background proposal and evaluation |
@@ -51,7 +53,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 55 tests; inner loop: blood test -k 'name'
+blood test                          # 80 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -101,6 +103,7 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `fleet_tests.blood` (4) | inventory editing/validation, longest-suffix zone matching, fleet status partial/unknown/timeout, fixed ssh argv |
 | `rpc_tests.blood` (1) | full op workflow via `vessel.rpc.handle`: plan/create/apply, observer vs CI vs edge roles, deploy idempotency, job/logs/history/routes, audit.list role gate, forbidden/bad_request/version/parse errors |
 | `edge_tests.blood` (5) | Cloudflare curl argv (`--config`, `--proto =https`, no token in argv), Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged removal, config/inventory/transport errors, id validation |
+| `settings_tests.blood` (6) | `.env` parsing, levels, what reaches the Compose file and the start, no secret in lists/events/rows/output, rollback, missing key |
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
 | `daemon_tests.blood` (3, Linux/macOS only) | socketpair frame reads + read timeout (`connection read timed out`), `handle_conn` peer-uid admin status over a real socketpair, malformed-frame `bad_request` |
 
@@ -186,9 +189,10 @@ The Cloudflare adapter is implemented in `edge.blood` (`cloudflare_op`, `cf_curl
 
 - [ ] `blood check` clean
 - [ ] `blood lint` → `ok: 0 lint findings`
-- [ ] `blood test` 55+/55+ (add tests for new behavior)
+- [ ] `blood test` 80+/80+ (add tests for new behavior)
 - [ ] Daemon/edge/secrets changes: run `scripts/e2e-linux.sh dist/vessel` (and `sudo scripts/e2e-sshd.sh dist/vessel` when touching identity/sshd paths)
 - [ ] Proxy or deploy changes: run `python3 scripts/e2e-relay.py dist/vessel` and `scripts/e2e-gapless.sh dist/vessel`
+- [ ] Changes to variables, secrets or the Compose file: run `scripts/e2e-settings.sh dist/vessel`
 - [ ] Build succeeds (`blood build vessel.main -o dist/vessel`)
 - [ ] Docs updated and linked from [docs/index.md](index.md) (and this page's relevant section)
 - [ ] Cross-platform note considered if dependencies/lock changed

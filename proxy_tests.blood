@@ -303,7 +303,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
 INSERT INTO releases(server, project, environment, workload, image) VALUES('hel-1', 'shop', 'production', 'api', 'img');
 "#)?
         vessel.store.init_schema()?
-        assert vessel.store.schema_version()? == 2i64
+        assert vessel.store.schema_version()? == 3i64
         let rel = vessel.store.get_release(1i64)?
         assert rel.map({ move r => r.listen_port + r.upstream_port }) == Option.Some(0i64)
         vessel.store.init_schema()?

@@ -6,6 +6,10 @@ pub struct RunSpec {
     pub argv: Vec<str>,
     pub cwd: str = "",
     pub timeout_ns: u64 = 0,
+    /// NAME=VALUE entries added to Vessel's own environment. May hold secrets: never log them.
+    pub env: Vec<str> = [],
+    /// Text for the command's standard input. May hold a secret.
+    pub stdin: str = "",
 }
 
 @derive(std.Json, std.Eq)
@@ -18,7 +22,21 @@ pub struct RunResult {
     pub error: str = "",
 }
 
+/// Vessel's own environment as NAME=VALUE. Read once at the start: the daemon's worker is another thread,
+/// and reading it there is not safe.
+pub fn base_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.snapshot().entries_bytes() { out.push("${e.key.to_str() ?? ""}=${e.value.to_str() ?? ""}") }
+    out
+}
+
+/// For commands that get no `env`.
 pub fn live_run(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Process } {
+    vessel.exec.live_run_in([], spec)
+}
+
+/// `base` is what `spec.env` is added to.
+pub fn live_run_in(base: Vec<str>, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Process } {
     let argv: Vec<str> = spec.argv.clone()
     if argv.len() == 0u64 {
         return vessel.exec.RunResult { error: "empty argv" }
@@ -30,11 +48,26 @@ pub fn live_run(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.
     if spec.cwd.len() > 0u64 {
         std.sys.in_dir(mut cmd, spec.cwd.clone())
     }
+    if spec.env.len() > 0u64 {
+        // Without PATH and HOME the command would not even start.
+        if base.len() == 0u64 { return vessel.exec.RunResult { error: "no environment to add to" } }
+        let all: Vec<str> = base.clone()
+        for e in spec.env { all.push(e.clone()) }
+        cmd.env = Option.Some(all)
+    }
     if spec.timeout_ns > 0u64 {
         std.sys.timeout(mut cmd, spec.timeout_ns)
     }
     try {
-        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        let out: std.sys.Output = if spec.stdin.len() > 0u64 {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            // A command that ends early says why on stderr, which is worth more than the broken pipe.
+            let _ = try { child.write_all(spec.stdin)?; true } catch { _ => false }
+            child.close_stdin()
+            std.sys.IoChild.close(move child)?
+        } else {
+            std.sys.Process.run_status(cmd)?
+        }
         let code: i64 = match out.status {
             std.sys.Exit.Code { code } => code.to_i64(),
             _ => -1i64,
@@ -66,11 +99,12 @@ pub fn compose_pull(compose_path: str) -> vessel.exec.RunSpec {
     }
 }
 
-pub fn compose_up(compose_path: str) -> vessel.exec.RunSpec {
-    vessel.exec.RunSpec {
-        argv: ["docker", "compose", "-f", compose_path.clone(), "up", "-d"],
-        timeout_ns: 300_000_000_000u64,
-    }
+/// `env` holds the secrets. `keep` leaves a container that exists as it is: a secret that changed since
+/// it started would otherwise make Compose replace it.
+pub fn compose_up(compose_path: str, env: Vec<str>, keep: bool) -> vessel.exec.RunSpec {
+    let argv: Vec<str> = ["docker", "compose", "-f", compose_path.clone(), "up", "-d"]
+    if keep { argv.push("--no-recreate") }
+    vessel.exec.RunSpec { argv, env: env.clone(), timeout_ns: 300_000_000_000u64 }
 }
 
 /// Stops and removes one service of a release file. Never `down` or `--remove-orphans`: every workload

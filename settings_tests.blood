@@ -1,0 +1,189 @@
+// Tests for vessel.settings: .env files, levels, what a release gets, rollbacks, and that no secret leaks.
+// `age` is a stand-in here; scripts/e2e-settings.sh uses the real one with real containers.
+namespace vessel.tests.settings;
+
+const IMG: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+const HEAD: str = "-----BEGIN AGE TEST\n"
+
+priv fn setup() needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    let inv = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net" }], zones: [vessel.model.ZoneSpec { name: "example.com" }] }
+    for environment in ["production", "staging"] {
+        let m = vessel.model.Manifest {
+            project: "shop",
+            environment: environment.clone(),
+            destination: "hel-1",
+            workloads: [
+                vessel.model.WorkloadSpec { name: "api", image: IMG, port: 8080u64, secrets: ["CERT"], routes: [vessel.model.RouteSpec { host: "${environment}.example.com", exposure: "public" }] },
+                vessel.model.WorkloadSpec { name: "worker", image: IMG },
+            ],
+        }
+        let res = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory: inv.clone() }, "op", "administrator")?
+        let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: res.plan_id }, "op", "administrator", { op => vessel.edge.memory_provider(op) })?
+    }
+}
+
+/// Every letter moves one place, so a stored value never contains the plain one.
+priv fn shift(s: str, by: i32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte((s.byte(i).to_i32() + by).to_u8()) }
+    out.to_str() ?? ""
+}
+
+/// Records what ran, with its environment. A command that contains `broken` fails and repeats what it got.
+priv fn fake(mut calls: Vec<str>, broken: str, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    let line: str = ""
+    for a in spec.argv { line = "${line}${a} " }
+    let env: str = ""
+    for e in spec.env { env = "${env}${e};" }
+    calls.push("${line}| ${env}")
+    if broken.len() > 0u64 && line.contains(broken.clone()) { return vessel.exec.RunResult { exit_code: 1i64, stderr: "broken ${env}" } }
+    let out: str = "c1\n"
+    if line.starts_with("age-keygen -o") { let _ = try { std.sys.write_text(spec.argv[2].clone(), "key")?; true } catch { _ => false } }
+    if line.starts_with("age-keygen -y") { out = "age1test\n" }
+    if line.starts_with("age -r age1test") { out = "${HEAD}${shift(spec.stdin.clone(), 1i32)}" }
+    if line.starts_with("age -d") { out = shift(spec.stdin.replace(HEAD.clone(), ""), -1i32) }
+    if line.contains("inspect") { out = "running 0 t0\n" }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+priv fn put(name: str, value: str, secret: bool, workload: str, environment: str, role: str) -> vessel.settings.ChangeResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let calls: Vec<str> = []
+    std.sys.Clock.sleep(std.time.millis(1i64))
+    let req = vessel.settings.SetRequest { server: "hel-1", project: "shop", environment: environment.clone(), workload: workload.clone(), secret, values: [vessel.settings.NamedValue { name: name.clone(), value: value.clone() }] }
+    let res = vessel.settings.set(req, "ann", role.clone(), "/state", { spec => fake(mut calls, "", spec) })?
+    std.sys.Clock.sleep(std.time.millis(1i64))
+    res
+}
+
+priv fn deploy(workload: str, mut calls: Vec<str>, broken: str) -> vessel.store.JobRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.deploy.deploy(vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: workload.clone(), image: IMG }, "op", "administrator", "/state", { spec => fake(mut calls, broken.clone(), spec) })?
+}
+
+priv fn compose(id: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("/state/releases/${id}/compose.yaml")? }
+
+priv fn call_with(calls: Vec<str>, what: str) -> str {
+    for c in calls { if c.contains(what.clone()) { return c.clone() } }
+    ""
+}
+
+priv fn refused(outcome: Result<vessel.settings.ChangeResult, vessel.err.VError>) -> str {
+    match outcome { Result.Ok(_) => "", Result.Err(e) => vessel.err.detail(e.clone()).code }
+}
+
+test "a .env file: comments, export, quotes, several lines, and errors that never repeat the text" {
+    let text: str = "\u{feff}# first\r\nA=1\r\nexport B = two words # note\nC=a#b\nD='single $$X \\n'\nE=\"line1\nline2\\n\\\"q\\\" \\$$\"  # after\n\n  F=\nG=x=y\n#H=no\nI=#c"
+    let got = vessel.settings.parse_dotenv(text)?
+    let want: Vec<(str, str)> = [("A", "1"), ("B", "two words"), ("C", "a#b"), ("D", "single $$X \\n"), ("E", "line1\nline2\n\"q\" $$"), ("F", ""), ("G", "x=y"), ("I", "")]
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        let (name, value) = want[i].clone()
+        assert got[i].name == name && got[i].value == value
+    }
+    for (bad, says) in [("A=1\nhunter2", "line 2"), ("A=1\n2B=hunter2", "line 2"), ("A=\"hunter2\n\n", "line 1"), ("A=\"x\" hunter2", "line 1"), ("hunter2 x=1", "line 1")] {
+        let message: str = try { let _ = vessel.settings.parse_dotenv(bad)?; "" } catch { e => vessel.err.detail(e.clone()).message }
+        assert message.contains(says) && !message.contains("hunter2")
+    }
+}
+
+test "a workload's own value wins, variables go into the file, secrets only into the start" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup()?
+        let _ = put("LEVEL", "all", false, "", "production", "administrator")?
+        let _ = put("LEVEL", "own", false, "api", "production", "administrator")?
+        let _ = put("PRICE", "5$$ \"x\"\n: ${"$$"}{HOME}", false, "", "production", "administrator")?
+        assert put("DB_URL", "hunter2-db", true, "", "production", "administrator")?.new_key == "/state/keys/age.key"
+        assert put("CERT", "hunter2-cert", true, "", "production", "administrator")?.new_key == ""
+        let calls: Vec<str> = []
+        let job = deploy("api", mut calls, "")?
+        assert job.state == "done"
+        let text: str = compose(1i64)?
+        assert text.contains("      LEVEL: \"own\"\n")
+        assert text.contains("      PRICE: \"5$$$$ \\\"x\\\"\\n: $$$${HOME}\"\n")
+        assert text.contains("      DB_URL: \"$${VESSEL_SECRET_DB_URL}\"\n")
+        // The manifest lists CERT, so it is a file and not in the environment.
+        assert !text.contains("      CERT: ") && text.contains("  CERT:\n    environment: VESSEL_SECRET_CERT\n")
+        assert !text.contains("hunter2") && !job.output.contains("hunter2")
+        let up: str = call_with(calls.clone(), " up -d")
+        assert up.contains("VESSEL_SECRET_DB_URL=hunter2-db;") && up.contains("VESSEL_SECRET_CERT=hunter2-cert;")
+        for c in calls { assert c.contains(" up -d") || !c.contains("hunter2") }
+        assert deploy("worker", mut calls, "")?.state == "done"
+        assert compose(2i64)?.contains("      LEVEL: \"all\"\n")
+    }
+}
+
+test "lists, events and stored rows never hold a secret, and neither does a failed start" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup()?
+        let _ = put("DB_URL", "hunter2-db", true, "", "production", "administrator")?
+        let _ = put("OPEN", "seen", false, "", "production", "administrator")?
+        let all = vessel.settings.list(vessel.settings.ListRequest { server: "hel-1", project: "shop" }, "observer")?
+        assert all.settings.len() == 2u64 && all.settings[0].secret && all.settings[0].value == "" && all.settings[1].value == "seen"
+        for r in vessel.store.list_settings("hel-1", "shop", "production")? { assert !r.value.contains("hunter2") }
+        assert std.json.encode(vessel.store.list_events()?).contains("secrets: DB_URL")
+        let calls: Vec<str> = []
+        let job = deploy("api", mut calls, "compose.yaml up")?
+        assert job.stage == "up" && job.output.contains("VESSEL_SECRET_DB_URL=***")
+        assert !job.output.contains("hunter2") && !job.result.contains("hunter2")
+    }
+}
+
+test "a rollback brings back the old variables and keeps today's secrets" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        setup()?
+        let _ = put("MODE", "old", false, "", "production", "administrator")?
+        let _ = put("KEY", "first-key", true, "", "production", "administrator")?
+        let calls: Vec<str> = []
+        assert deploy("api", mut calls, "")?.state == "done"
+        assert put("MODE", "old", false, "", "production", "administrator")?.redeploy_needed.len() == 0u64
+        let _ = put("MODE", "new", false, "", "production", "administrator")?
+        let changed = put("KEY", "second-key", true, "", "production", "administrator")?
+        assert changed.redeploy_needed.len() == 1u64 && changed.redeploy_needed[0].workload == "api" && changed.redeploy_needed[0].names == ["KEY", "MODE"]
+        assert deploy("api", mut calls, "")?.state == "done"
+        assert vessel.settings.redeploy_needed("hel-1", "shop", "production")?.len() == 0u64
+        let back: Vec<str> = []
+        let req = vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "api", to_release: 1i64 }
+        assert vessel.deploy.rollback(req.clone(), "op", "administrator", { spec => fake(mut back, "", spec) })?.state == "done"
+        assert compose(1i64)?.contains("MODE: \"old\"")
+        assert call_with(back.clone(), "releases/1/compose.yaml up").contains("VESSEL_SECRET_KEY=second-key;")
+        let after = vessel.settings.redeploy_needed("hel-1", "shop", "production")?
+        assert after.len() == 1u64 && after[0].names == ["MODE"]
+
+        // A release that needs a removed secret does not start, and what serves is not touched.
+        let _ = vessel.settings.unset(vessel.settings.UnsetRequest { server: "hel-1", project: "shop", names: ["KEY"] }, "ann", "administrator")?
+        let blocked: Vec<str> = []
+        let failed = vessel.deploy.rollback(vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "api", to_release: 2i64 }, "op", "administrator", { spec => fake(mut blocked, "", spec) })?
+        assert failed.state == "failed" && failed.stage == "secrets"
+        assert call_with(blocked.clone(), "docker") == ""
+        let next: Vec<str> = []
+        assert deploy("api", mut next, "")?.state == "done"
+        assert !call_with(next.clone(), " up -d").contains("VESSEL_SECRET_")
+    }
+}
+
+test "a key that cannot be read stops a deploy before anything changes" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup()?
+        let _ = put("KEY", "first-key", true, "", "production", "administrator")?
+        let calls: Vec<str> = []
+        let job = deploy("api", mut calls, "age -d")?
+        assert job.stage == "secrets" && job.result.contains("KEY")
+        assert call_with(calls.clone(), " up ") == "" && call_with(calls.clone(), " rm ") == ""
+        std.sys.Fs.remove("/state/keys/age.key")?
+        assert refused(try { Result.Ok(put("KEY", "other", true, "", "production", "administrator")?) } catch { e => Result.Err(e) }) == "conflict"
+    }
+}
+
+test "agents set values outside production only, and a secret cannot become a variable by accident" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        setup()?
+        assert put("KEY", "value-1", true, "", "staging", "deployment_agent")?.changed == ["KEY"]
+        for (environment, role, want) in [("production", "deployment_agent", "forbidden"), ("staging", "production_ci", "forbidden"), ("staging", "observer", "forbidden"), ("staging", "edge_operator", "forbidden"), ("staging", "deployment_agent", "conflict")] {
+            assert refused(try { Result.Ok(put("KEY", "value-2", false, "", environment, role)?) } catch { e => Result.Err(e) }) == want
+        }
+        for (name, workload, want) in [("1A", "", "bad_request"), ("A-B", "", "bad_request"), ("A B", "", "bad_request"), ("", "", "bad_request"), ("A", "nope", "not_found")] {
+            assert refused(try { Result.Ok(put(name, "v", false, workload, "staging", "administrator")?) } catch { e => Result.Err(e) }) == want
+        }
+        assert vessel.settings.list(vessel.settings.ListRequest { server: "hel-1", project: "shop" }, "observer")?.settings.len() == 0u64
+    }
+}
