@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { idleMemory } from "./comparison";
 import { gatesExhibit, plate, tryLine } from "./gates";
 import { ARROW_SVG, BLOOD_VERSION, GHCR_IMAGE, RELEASE_TAG, RELEASE_URL, REPO_URL, SITE_URL, UP_RIGHT_SVG, asset, esc, lockup, pageShell, stamp } from "./shared";
 
@@ -28,7 +29,7 @@ function hero(): string {
   <div class="hero-plate" data-exhibit="hero">${plate("hero", "hero.webp", "")}</div>
   <div class="shell hero-copy">
     <h1 class="lockup">${lockup(52)}<span class="visually-hidden">: self-hosted deploy control for agents</span></h1>
-    <p class="hero-lead">Let agents deploy to servers you own. <br/>They submit ${stamp("checked plans", "#how")} with a ${stamp("verified identity", "#trust")}. <br/>Every release can be ${stamp("rolled back", "#deploy")}. It is ${stamp("one binary", "#install")}.</p>
+    <p class="hero-lead">Let agents deploy to servers you own. <br/>They submit ${stamp("checked plans", "#how")} with a ${stamp("verified identity", "#trust")}. <br/>Every release can be ${stamp("rolled back", "#deploy")}. It idles at ${stamp(`${idleMemory()[0].mb} MB`, "#footprint")}.</p>
     <p class="hero-note"><strong>Early release.</strong> ${RELEASE_TAG} has been proven on one live host. Blood itself is pre-alpha.</p>
     <div class="install-box">
       ${tabs("Start with an agent or a terminal", [
@@ -212,6 +213,32 @@ function trustBoundary(): string {
 </section>`;
 }
 
+/** A server's memory as four tanks, each filled by what one tool uses while idle. harbor.js pours it. */
+function footprint(): string {
+  const tools = idleMemory(), server = 1024;
+  const left = (mb: number) => Math.floor(server - mb).toLocaleString("en-US");
+  const tanks = tools.map(({ name, mb }, i) => `<div class="tank${i === 0 ? " tank-vessel" : ""}" data-mb="${mb}"><span class="tank-glass"><svg viewBox="0 0 100 ${server}" preserveAspectRatio="none" aria-hidden="true"><rect class="tank-fill" y="${server - mb}" width="100" height="${mb}"/></svg></span><p><strong>${mb} MB</strong>${esc(name)}<small>leaves <span data-left>${left(mb)}</span> MB</small></p></div>`).join("");
+  return `<section class="band" id="footprint">
+  <div class="rail-copy">
+    <h2>Your server is for your apps</h2>
+    <p>The Vessel daemon rests at ${tools[0].mb} MB. There is no panel, no database server and no container of its own to keep running.</p>
+    <a class="rail-link" href="/docs/comparison.html">Full comparison ${ARROW_SVG}</a>
+  </div>
+  <div class="stage">
+    ${tryLine("Each tank is a whole server's memory. The fill is what the tool uses with no apps running.", "Pick a server.")}
+    <fieldset class="tanks-bar" id="server-size" hidden><legend class="visually-hidden">Server memory</legend><div class="seg-control">${[1, 2, 4].map((gb) => `<label><input type="radio" name="server-gb" value="${gb}"${gb === 1 ? " checked" : ""} /><span>${gb} GB</span></label>`).join("")}</div></fieldset>
+    <div class="tanks" data-exhibit="tanks" role="group" aria-label="Idle memory of four tools, drawn to scale"><canvas aria-hidden="true"></canvas>${tanks}</div>
+    <p class="tanks-note">Not measured on the same machine: Vessel on our laptop, the others from <a href="/docs/comparison.html#idle-memory">Gocker's benchmark</a>. The others do more, such as serving your apps' traffic. Vessel leaves that to <code>cloudflared</code>, which is not counted here. Nor is the operating system.</p>
+    <dl class="facts">
+      <div><dt>the whole program on disk, Linux x86-64</dt><dd>5.9 MB</dd></div>
+      <div><dt>to download, compressed</dt><dd>3.0 MB</dd></div>
+      <div><dt>containers for itself</dt><dd>0</dd></div>
+      <div><dt>database servers. State is kept in SQLite</dt><dd>0</dd></div>
+    </dl>
+  </div>
+</section>`;
+}
+
 function proof(): string {
   return `<section class="band" id="proof">
   <div class="rail-copy">
@@ -294,6 +321,7 @@ export function renderHome(): string {
 ${hero()}
 <div class="shell">
 ${deploy()}
+${footprint()}
 ${howItMoves()}
 ${trustBoundary()}
 ${proof()}
@@ -310,6 +338,6 @@ ${installSection()}
     current: "home",
     bodyClass: "page-home",
     content,
-    scripts: `<script src="${asset("/assets/harbor.js")}" defer></script>`,
+    scripts: `<script src="${asset("/assets/harbor.js")}" defer></script><script src="${asset("/assets/artery.js")}" defer></script>`,
   });
 }

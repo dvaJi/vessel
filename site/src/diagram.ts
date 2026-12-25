@@ -474,7 +474,7 @@ export function layoutChart(chart: Chart): Layout {
 
 const n = (v: number) => String(Math.round(v * 10) / 10);
 
-/** Lines that lead to a refusal or a failure are printed in crimson, as everywhere on the site. */
+/** Lines that lead to a refusal or a failure are printed pale: no blood reaches what is refused. */
 function refused(chart: Chart, e: ChartEdge): boolean {
   return /\b(fail|failed|never ready|issues|conflict|bad_request|compensation|keep previous|restore previous)\b/i.test(`${e.label} ${chart.nodes.get(e.to)!.text}`);
 }
@@ -506,6 +506,12 @@ export function renderChart(source: string, name: string): string {
     if (lines.length > 1) throw new Error(`Diagram frame title is too long: ${f.title}`);
     return `<rect class="chart-gap" x="${n(f.x + 8)}" y="${n(f.y + 5)}" width="${n(f.title.length * ADVANCE + 10)}" height="18"/><text class="chart-title" x="${n(f.x + 13)}" y="${n(f.y + 18)}">${esc(f.title)}</text>`;
   }).join("");
+  // The vessel around each line. One group per kind, so shared stretches do not darken twice.
+  const vein = (pale: boolean) => {
+    const d = l.wires.filter(({ edge }) => refused(chart, edge) === pale).map(({ points }) => `M${points.map(([x, y]) => `${n(x)} ${n(y)}`).join("L")}`).join("");
+    return d ? `<path class="chart-vein${pale ? " is-refused" : ""}" d="${d}"/>` : "";
+  };
+  const veins = vein(false) + vein(true);
   const wires = l.wires.map(({ edge, points }) => {
     const [ax, ay] = points.at(-2)!, [bx, by] = points.at(-1)!;
     const d = Math.hypot(bx - ax, by - ay) || 1, ux = (bx - ax) / d, uy = (by - ay) / d;
@@ -517,7 +523,7 @@ export function renderChart(source: string, name: string): string {
   const boxes = l.boxes.map((b) => `<g class="chart-node" data-node="${order.get(b.id)}">${shape(b)}${text(b, "chart-text")}</g>`).join("");
   const list = chart.edges.map((e) => `<li>${esc(flat(e.from))} → ${esc(flat(e.to))}${e.label ? ` <em>(${esc(e.label.replace(/\s*\n\s*/g, ", "))})</em>` : ""}</li>`).join("");
   return `<figure class="chart" data-exhibit="traffic">
-<div class="chart-scroll" tabindex="0" role="group" aria-label="Diagram: ${esc(name)}"><div class="chart-sheet"><canvas aria-hidden="true"></canvas><svg width="${l.width}" height="${l.height}" viewBox="0 0 ${l.width} ${l.height}" role="img" aria-label="${esc(name)}. The connections are listed as text below.">${frames}${wires}${titles}${labels}${boxes}</svg></div></div>
+<div class="chart-scroll" tabindex="0" role="group" aria-label="Diagram: ${esc(name)}"><div class="chart-sheet"><canvas aria-hidden="true"></canvas><svg width="${l.width}" height="${l.height}" viewBox="0 0 ${l.width} ${l.height}" role="img" aria-label="${esc(name)}. The connections are listed as text below.">${frames}${veins}${wires}${titles}${labels}${boxes}</svg></div></div>
 <figcaption><details><summary>Read it as text</summary><ul>${list}</ul></details><span class="chart-hint" hidden>Press a box to send a request from it</span></figcaption>
 </figure>`;
 }

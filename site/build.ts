@@ -119,7 +119,9 @@ function build(): void {
   copy(join(SITE, "src", "styles.css"), "assets/site.css");
   copy(join(SITE, "src", "app.js"), "assets/app.js");
   copy(join(SITE, "src", "harbor.js"), "assets/harbor.js");
+  copy(join(SITE, "src", "artery.js"), "assets/artery.js");
   copy(join(SITE, "public", "wasm", "harbor.wasm"), "wasm/harbor.wasm");
+  copy(join(SITE, "public", "wasm", "artery.wasm"), "wasm/artery.wasm");
   copyDir(join(SITE, "public", "stills"), "stills");
   copyDir(join(SITE, "public", "licenses"), "licenses");
   if (existsSync(join(SITE, "public", "og.png"))) copy(join(SITE, "public", "og.png"), "og.png");
@@ -129,6 +131,7 @@ function build(): void {
   copy(join(SITE, "wasm", "sim.blood"), "blood/sim.blood.txt");
   copy(join(SITE, "wasm", "package.blood"), "blood/package.blood.txt");
   copy(join(SITE, "harbor", "harbor.blood"), "blood/harbor.blood.txt");
+  copy(join(SITE, "artery", "artery.blood"), "blood/artery.blood.txt");
   copy(join(ROOT, "policy.blood"), "blood/policy.blood.txt");
 
   const docs = loadDocs();

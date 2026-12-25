@@ -165,4 +165,20 @@ describe("Blood harbor wasm", () => {
     expect(refused).toBeGreaterThan(0);
     expect(through).toBeGreaterThan(0);
   });
+
+  test("tanks settle at their goal and the surface never leaves the scale", () => {
+    const { x } = boot(), per = 40, goals = [2, 12, 96, 178];
+    const tanks = x.blood_alloc(12 * 4, 16), columns = x.blood_alloc(8 * per * 4, 16);
+    const t = new Float32Array(x.memory.buffer, tanks, 12), c = new Float32Array(x.memory.buffer, columns, per * 8);
+    t.fill(0); c.fill(0);
+    goals.forEach((g, i) => { t[i * 3 + 2] = g; });
+    let moved = 0;
+    for (let f = 0; f < 900; f++) {
+      expect(x.harbor_pour(tanks, 4, columns, per * 4, (f * 7) % 160, f < 200 ? -200 : 0, 1 / 60)).toBe(0);
+      for (let i = 0; i < 4; i++) for (let k = 0; k < per; k++) { const h = Math.abs(c[(i * per + k) * 2]); if (!(h <= t[i * 3] * 0.35 + 0.001)) throw new Error(`wave of ${h} on ${t[i * 3]}`); moved = Math.max(moved, h); }
+    }
+    expect(moved).toBeGreaterThan(3);
+    goals.forEach((g, i) => expect(Math.abs(t[i * 3] - g)).toBeLessThan(0.5));
+    expect(x.harbor_pour(tanks, 4, columns, per * 4 - 1, 0, 0, 1 / 60)).toBe(1);
+  });
 });

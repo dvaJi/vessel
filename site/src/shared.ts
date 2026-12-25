@@ -36,7 +36,9 @@ const ASSETS = {
   "/assets/site.css": "styles.css",
   "/assets/app.js": "app.js",
   "/assets/harbor.js": "harbor.js",
+  "/assets/artery.js": "artery.js",
   "/wasm/harbor.wasm": "../public/wasm/harbor.wasm",
+  "/wasm/artery.wasm": "../public/wasm/artery.wasm",
 } as const;
 
 export function asset(path: keyof typeof ASSETS): string {
@@ -110,6 +112,7 @@ export function head(options: HeadOptions): string {
 
 const NAV_ITEMS: Array<{ href: string; label: string; key?: string }> = [
   { href: "/#deploy", label: "Deploy" },
+  { href: "/#footprint", label: "Footprint" },
   { href: "/#how", label: "Moves" },
   { href: "/#trust", label: "Trust" },
   { href: "/#proof", label: "Receipts" },
@@ -179,7 +182,7 @@ export function footer(): string {
 
 export function pageShell(opts: HeadOptions & { current?: "home" | "docs" | "agents"; bodyClass?: string; content: string; scripts?: string }): string {
   return `${head(opts)}
-<body class="${esc(opts.bodyClass ?? "page")}" data-page="${esc(opts.path)}" data-harbor="${asset("/wasm/harbor.wasm")}">
+<body class="${esc(opts.bodyClass ?? "page")}" data-page="${esc(opts.path)}" data-harbor="${asset("/wasm/harbor.wasm")}" data-artery="${asset("/wasm/artery.wasm")}">
 ${INK_DEFS}
 ${header(opts.current ?? "home")}
 ${opts.content}
