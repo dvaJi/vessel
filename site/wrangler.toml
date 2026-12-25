@@ -1,0 +1,19 @@
+# Cloudflare Worker with Static Assets for vesselops.dev.
+# Deployed by .github/workflows/deploy-site.yml.
+#
+# Uses Worker zone routes instead of Custom Domains so the existing apex/www
+# Cloudflare Tunnel CNAMEs stay intact as a fallback if the Worker is removed.
+# Required repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+
+name = "vesselops-site"
+compatibility_date = "2026-12-24"
+workers_dev = false
+
+routes = [
+  { pattern = "vesselops.dev/*", zone_name = "vesselops.dev" },
+  { pattern = "www.vesselops.dev/*", zone_name = "vesselops.dev" },
+]
+
+[assets]
+directory = "./dist"
+not_found_handling = "404-page"
