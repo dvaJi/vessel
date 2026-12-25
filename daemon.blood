@@ -35,6 +35,7 @@ pub const READ_POLL_STEP_MS: i64 = 10i64
 /// polling until `timeout_ns` elapses since `start`.
 priv fn read_loop(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64, start: u64) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let seen: u64 = 0u64
     loop {
         let recv_res: Result<u64, std.sys.IoError> = try {
             Result.Ok(std.sys.Net.recv(fd, mut rx)?)
@@ -46,8 +47,13 @@ priv fn read_loop(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64, start: u64) ->
                 if rx.len() > max_bytes {
                     return Result.Err(vessel.err.VError.BadRequest { message: "frame too large" })
                 }
-                // Only the last chunk can hold the newline; decoding everything each time would be quadratic.
-                if n == 0u64 || rx.byte(rx.len() - 1u64) == '\n' {
+                // Look for the newline in the new bytes only; scanning everything each time would be quadratic.
+                let ended: bool = n == 0u64
+                for i in seen..rx.len() {
+                    if rx.byte(i) == '\n' { ended = true }
+                }
+                seen = rx.len()
+                if ended {
                     let text: str = rx.to_str() ?? ""
                     let parts: Vec<str> = text.split("\n")
                     let first: str = parts.get_cloned(0u64) ?? ""

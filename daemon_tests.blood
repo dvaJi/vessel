@@ -94,3 +94,17 @@ test "daemon handle_conn returns bad_request for malformed frames" {
         }
     }
 }
+
+test "daemon answers the first line at once when more bytes follow it" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, std.bytes.of_str("first\nrest"))?
+        match vessel.daemon.read_line_within(b, 200_000_000u64) {
+            Result.Ok(text) => assert text == "first",
+            Result.Err(_) => assert false,
+        }
+    }
+}
