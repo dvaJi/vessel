@@ -89,10 +89,39 @@ Vessel is not made or endorsed by Anomaly. Fonts and adapted styling are credite
 
 ## Deploying
 
-The output is plain static files with no external runtime requests; the CSP in `_headers` allows only self-hosted scripts, styles, fonts, WASM and images.
+The output is plain static files with no external runtime requests; `_headers` sets a CSP that allows only self-hosted scripts, styles, fonts, WASM and images, plus `X-Vessel-Site: worker` for the Worker smoke test.
 
-- **Cloudflare Pages:** build with `cd site && bun run build.ts`, publish `site/dist`. `_headers` and `_redirects` are picked up automatically. Point `vesselops.dev` and `www.vesselops.dev` at the Pages project, attach the custom domain, and verify `/install.sh`, `/llms.txt`, `/llms-full.txt`, `/agents.md`, `/.well-known/vessel.json`, `/docs/cli.md` and `/wasm/vessel-sim.wasm` (content type `application/wasm`).
-- **Existing tunnel host:** the built `dist/` can also be served behind the Vessel Cloudflare tunnel on loopback; keep the static server bound to `127.0.0.1` and route `vesselops.dev` plus `www.vesselops.dev` in the cloudflared ingress.
+### Cloudflare Worker (`.github/workflows/deploy-site.yml`)
+
+The `Deploy site` workflow runs on pushes to `master` that touch `site/**`, `docs/**`, the root docs/README or the workflow, and on manual `workflow_dispatch`. It builds and tests the site with Bun, checks the expected artifacts, deploys with `wrangler deploy --config wrangler.toml`, then smoke-tests the live routes.
+
+`site/wrangler.toml` configures:
+
+- Assets-only Worker `vesselops-site` from `./dist`, `compatibility_date = "2026-12-24"`, `not_found_handling = "404-page"` (serves `404.html` with a 404 status), and `html_handling = "none"` so flat `.html` and directory index URLs are served directly without Cloudflare's pretty-URL 307 redirects. `_redirects` rewrites `/` to `/index.html` and `/docs/` to `/docs/index.html` with status 200, plus 302/301 redirects for `/agents`, `/llms`, `/install`, and `/docs`.
+- Zone routes `vesselops.dev/*` and `www.vesselops.dev/*` in zone `vesselops.dev`, with `workers_dev = false`. No Custom Domain is declared, so the existing proxied apex/www CNAMEs to the Cloudflare Tunnel stay intact as a fallback if the Worker is removed. Worker routes intercept matching requests before the origin.
+- Workers Static Assets applies `dist/_headers` (CSP, cache-control, content types for raw markdown, `llms*.txt`, `agents.md`, `install.sh`, and `X-Vessel-Site: worker`) and `dist/_redirects` (rewrites and short redirects).
+
+Required repository secrets (Settings → Secrets and variables → Actions):
+
+| Secret | Value / permissions |
+| --- | --- |
+| `CLOUDFLARE_ACCOUNT_ID` | Account ID that owns the `vesselops.dev` zone |
+| `CLOUDFLARE_API_TOKEN` | Scoped API token with **Account → Workers Scripts: Edit** and **Zone → Workers Routes: Edit** for `vesselops.dev` (Zone: Read if Wrangler requests it) |
+
+The smoke test waits for the Worker route to answer at `https://vesselops.dev/` with `X-Vessel-Site: worker` (the Python tunnel server does not send this header, so it proves the Worker is serving), then verifies CSP, `/docs/ui.html`, the wasm/install/markdown content types, `/llms.txt`, `.well-known/vessel.json`, and the custom 404. It requires the Worker to answer within about 40 seconds of deploy; if the account has no Workers Routes permission the deploy fails before the smoke test and the tunnel keeps serving the last build.
+
+Validate the config locally without deploying:
+
+```sh
+cd site
+bun run build.ts && bun test
+bunx wrangler@4.177.0 deploy --config wrangler.toml --dry-run --outdir /tmp/vessel-worker
+```
+
+### Cloudflare Pages and the tunnel host
+
+- **Cloudflare Pages:** publish `site/dist` to a Pages project; `_headers` and `_redirects` are picked up. Attach `vesselops.dev` and `www.vesselops.dev` after removing any conflicting Worker routes.
+- **Existing tunnel host:** the built `dist/` can be served behind the Vessel Cloudflare tunnel on loopback (`vesselops-site.service`, `127.0.0.1:18090` on the Hetzner host), which is how the site was first deployed. Keep the static server bound to loopback; the tunnel ingress maps `vesselops.dev` and `www.vesselops.dev` to it. Worker routes take precedence while deployed.
 
 After changing the domain or release version, update `SITE_URL`, `RELEASE_TAG` and related constants in `site/src/shared.ts`, rebuild and rerun `bun test`.
 

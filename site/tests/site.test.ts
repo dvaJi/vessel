@@ -364,14 +364,18 @@ describe("public assets and deployment config", () => {
     const headers = read("_headers");
     expect(headers).toContain("Content-Security-Policy:");
     expect(headers).toContain("default-src 'self'");
-    expect(headers).toContain("script-src 'self'");
+    expect(headers).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(headers).toContain("X-Content-Type-Options: nosniff");
+    expect(headers).toContain("X-Vessel-Site: worker");
     expect(headers).toContain("Content-Type: text/plain; charset=utf-8");
     expect(headers).toContain("Content-Type: text/markdown; charset=utf-8");
     const redirects = read("_redirects");
     expect(redirects).toContain("/agents /agents.md 302");
     expect(redirects).toContain("/llms /llms.txt 302");
     expect(redirects).toContain("/install /install.sh 302");
+    expect(redirects).toContain("/docs /docs/ 301");
+    expect(redirects).toContain("/ /index.html 200");
+    expect(redirects).toContain("/docs/ /docs/index.html 200");
   });
 
   test("fonts, wasm, og image and blood source have valid signatures", () => {

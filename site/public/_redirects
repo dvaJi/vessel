@@ -1,3 +1,6 @@
 /agents /agents.md 302
 /llms /llms.txt 302
 /install /install.sh 302
+/docs /docs/ 301
+/ /index.html 200
+/docs/ /docs/index.html 200

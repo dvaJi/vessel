@@ -1,0 +1,129 @@
+name: Deploy site
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "Vessel-Architecture.md"
+      - "Vessel-Design-Review.md"
+      - "README.md"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-vesselops-worker
+  cancel-in-progress: false
+
+env:
+  WRANGLER_VERSION: "4.177.0"
+  SITE_URL: "https://vesselops.dev"
+
+jobs:
+  deploy:
+    name: Build and deploy Worker (vesselops.dev)
+    runs-on: ubuntu-24.04
+    environment:
+      name: production
+      url: https://vesselops.dev
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Build and test site
+        working-directory: site
+        run: |
+          bun run build.ts
+          bun test
+
+      - name: Verify static asset output
+        working-directory: site
+        run: |
+          set -euo pipefail
+          for f in dist/index.html dist/404.html dist/_headers dist/_redirects dist/og.png dist/wasm/vessel-sim.wasm dist/llms.txt dist/agents.md; do
+            test -s "$f" || { echo "::error::missing site artifact $f"; exit 1; }
+          done
+          grep -q 'wasm-unsafe-eval' dist/_headers
+          grep -q 'X-Vessel-Site: worker' dist/_headers
+
+      - name: Require Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
+            echo "::error::Missing repository secret CLOUDFLARE_API_TOKEN. Create a token with Account Workers Scripts:Edit and Zone Workers Routes:Edit for vesselops.dev."
+            exit 1
+          fi
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            echo "::error::Missing repository secret CLOUDFLARE_ACCOUNT_ID."
+            exit 1
+          fi
+
+      - name: Deploy Worker with static assets
+        working-directory: site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bunx "wrangler@${WRANGLER_VERSION}" deploy --config wrangler.toml
+
+      - name: Smoke test Worker routes
+        run: |
+          set -euo pipefail
+          hdr="$(mktemp)"
+          trap 'rm -f "$hdr" "$hdr.clean"' EXIT
+
+          fetch_headers() {
+            curl -fsS --max-time 25 -D "$hdr" -o /dev/null "$1"
+            tr -d '\r' < "$hdr" > "$hdr.clean"
+            mv "$hdr.clean" "$hdr"
+          }
+          content_type() {
+            fetch_headers "$1"
+            awk -F': ' 'tolower($1)=="content-type"{print $2; exit}' "$hdr"
+          }
+          require_header() {
+            fetch_headers "$1"
+            if ! grep -qi "$2" "$hdr"; then
+              echo "::error::Missing header matching '$2' from $1"
+              cat "$hdr"
+              exit 1
+            fi
+          }
+
+          routed=0
+          for attempt in 1 2 3 4 5 6 7 8; do
+            if fetch_headers "${SITE_URL}/" && grep -qi '^x-vessel-site: worker' "$hdr"; then
+              routed=1
+              break
+            fi
+            echo "Waiting for Worker route to answer (attempt ${attempt}/8)..."
+            sleep 5
+          done
+          if [ "$routed" != "1" ]; then
+            echo "::error::Worker route did not answer at ${SITE_URL}/ with X-Vessel-Site: worker"
+            exit 1
+          fi
+
+          require_header "${SITE_URL}/" '^content-security-policy:.*wasm-unsafe-eval'
+          require_header "${SITE_URL}/docs/ui.html" '^content-type: text/html'
+          require_header "${SITE_URL}/" '^x-vessel-site: worker'
+          test "$(content_type "${SITE_URL}/wasm/vessel-sim.wasm")" = "application/wasm"
+          test "$(content_type "${SITE_URL}/install.sh")" = "text/x-shellscript; charset=utf-8"
+          test "$(content_type "${SITE_URL}/agents.md")" = "text/markdown; charset=utf-8"
+          test "$(content_type "${SITE_URL}/docs/ui.md")" = "text/markdown; charset=utf-8"
+
+          curl -fsS --max-time 25 "${SITE_URL}/llms.txt" | grep '^# Vessel$' >/dev/null
+          curl -fsS --max-time 25 "${SITE_URL}/llms.txt" | grep 'docs/ui.md' >/dev/null
+          curl -fsS --max-time 25 "${SITE_URL}/.well-known/vessel.json" | grep '"schema": "vessel.well-known/v1"' >/dev/null
+          test "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "${SITE_URL}/does-not-exist")" = "404"
+          echo "Worker smoke test passed"
