@@ -1,0 +1,172 @@
+// vessel.site.artery - the blood vessels that run down the landing page of vesselops.dev, compiled to
+// freestanding wasm32-unknown-unknown.
+namespace vessel.site.artery;
+
+pub const ROOT_TAG: u32 = 0x4152_5445u32
+
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn finite(x: f32) -> bool { x - x == 0.0f32 }
+
+/// Sine approximation in radians for freestanding wasm32 without libm.
+fn wave(a: f32) -> f32 {
+    let t: f32 = a * 0.15915494f32 + 0.5f32
+    let p: f32 = t - std.f32.floor(t) - 0.5f32
+    let y: f32 = p * (8.0f32 - 16.0f32 * std.f32.abs(p))
+    y * (0.775f32 + 0.225f32 * std.f32.abs(y))
+}
+
+/// Distance between two neighbouring points of a vessel, in CSS pixels.
+const PITCH: f32 = 6.0f32
+/// Seconds per heartbeat, and how fast the pressure wave runs away from the heart.
+const PERIOD: f32 = 1.5f32
+const WAVE: f32 = 760.0f32
+
+@derive(Copy, Default)
+@repr(C)
+pub struct Point { x: f32, y: f32 }
+
+/// `origin` is the distance from the heart to its first point. `taper` is the width lost by its end.
+@derive(Copy, Default)
+@repr(C)
+pub struct Tube { first: u32, count: u32, radius: f32, taper: f32, origin: f32 }
+
+/// The first six floats go to WebGL. `lane` runs from wall (-1) to wall (1).
+@derive(Copy, Default)
+@repr(C)
+pub struct Corpuscle {
+    x: f32, y: f32, tx: f32, ty: f32, size: f32, fade: f32,
+    along: f32, lane: f32, push: f32, v_push: f32, tube: u32, trip: u32,
+}
+
+fn chance(i: u64, salt: u64) -> f32 {
+    let y: f32 = wave(i.to_f32() * 27.73f32 + salt.to_f32() * 15.08f32) * 437.585f32
+    y - std.f32.floor(y)
+}
+
+fn bump(p: f32, at: f32, width: f32) -> f32 {
+    let q: f32 = (p - at) / width
+    let r: f32 = clamp(1.0f32 - q * q, 0.0f32, 1.0f32)
+    r * r
+}
+
+/// Lub, then a softer dub. The shader repeats this for the walls.
+fn beat(turns: f32) -> f32 {
+    let p: f32 = turns - std.f32.floor(turns)
+    bump(p, 0.12f32, 0.11f32) + 0.5f32 * bump(p, 0.36f32, 0.12f32)
+}
+
+fn span(t: Tube) -> f32 { (t.count - 1u32).to_f32() * PITCH }
+
+fn plumbed(tubes: [Tube], points: [Point]) -> bool {
+    if tubes.len == 0u64 { return false }
+    for i: u64 in 0..tubes.len {
+        let t: Tube = tubes[i]
+        if t.count < 2u32 || t.first.to_u64() + t.count.to_u64() > points.len { return false }
+    }
+    true
+}
+
+@export("artery_point_pitch")
+pub fn point_pitch() -> f32 { PITCH }
+
+@export("artery_tube_bytes")
+pub fn tube_bytes() -> u32 { std.mem.size_of<Tube>().to_u32() }
+
+@export("artery_corpuscle_bytes")
+pub fn corpuscle_bytes() -> u32 { std.mem.size_of<Corpuscle>().to_u32() }
+
+/// Spread the cells over the vessels in proportion to their area.
+@export("artery_transfuse")
+pub fn transfuse(mut cells: [Corpuscle], tubes: [Tube], points: [Point]) -> u32 {
+    if !plumbed(tubes, points) { return 1u32 }
+    let total: f32 = 0.0f32
+    for i: u64 in 0..tubes.len { total += span(tubes[i]) * tubes[i].radius }
+    let at: u64 = 0u64
+    let before: f32 = 0.0f32
+    for i: u64 in 0..cells.len {
+        let want: f32 = (i.to_f32() + 0.5f32) / cells.len.to_f32() * total
+        while at + 1u64 < tubes.len && before + span(tubes[at]) * tubes[at].radius < want {
+            before += span(tubes[at]) * tubes[at].radius
+            at += 1u64
+        }
+        cells[i] = Corpuscle {
+            along: clamp((want - before) / tubes[at].radius, 0.0f32, span(tubes[at])),
+            lane: chance(i, 3u64) * 2.0f32 - 1.0f32,
+            size: 4.2f32 + 2.0f32 * chance(i, 7u64),
+            tube: at.to_u32(),
+            ..Corpuscle.default()
+        }
+    }
+    0u32
+}
+
+/// One frame. `rush` is extra speed in pixels per second. The pointer presses cells against the wall.
+@export("artery_circulate")
+pub fn circulate(mut cells: [Corpuscle], tubes: [Tube], points: [Point], x: f32, y: f32, stir: f32, rush: f32, time: f32, dt: f32) -> u32 {
+    if !plumbed(tubes, points) { return 1u32 }
+    if !finite(x) || !finite(y) || !finite(rush) || !finite(time) || !finite(dt) { return 1u32 }
+    let h: f32 = clamp(dt, 0.0f32, 0.05f32)
+    for i: u64 in 0..cells.len {
+        let c: Corpuscle = cells[i]
+        if c.tube.to_u64() >= tubes.len { return 1u32 }
+        let t: Tube = tubes[c.tube.to_u64()]
+        let long: f32 = span(t)
+        let pulse: f32 = beat(time / PERIOD - (t.origin + c.along) / WAVE)
+        // Slow along the wall and in the narrow vessels, fastest in the middle of a wide one.
+        let calibre: f32 = 0.4f32 + 0.6f32 * clamp(t.radius / 8.0f32, 0.0f32, 1.0f32)
+        let speed: f32 = (30.0f32 + 105.0f32 * pulse + clamp(rush, 0.0f32, 900.0f32)) * calibre * (1.0f32 - 0.55f32 * c.lane * c.lane)
+        c.along += speed * h
+        if c.along >= long {
+            c.along = 0.0f32
+            c.trip = (c.trip + 1u32) % 64u32
+            c.lane = chance(i, 11u64 + c.trip.to_u64()) * 2.0f32 - 1.0f32
+        }
+        let step: f32 = c.along / PITCH
+        let k: u64 = clamp(std.f32.floor(step), 0.0f32, (t.count - 2u32).to_f32()).to_u64()
+        let a: Point = points[t.first.to_u64() + k]
+        let b: Point = points[t.first.to_u64() + k + 1u64]
+        let f: f32 = clamp(step - k.to_f32(), 0.0f32, 1.0f32)
+        let dx: f32 = b.x - a.x
+        let dy: f32 = b.y - a.y
+        let d: f32 = std.f32.sqrt(dx * dx + dy * dy + 0.0001f32)
+        c.tx = dx / d
+        c.ty = dy / d
+        let width: f32 = t.radius * (1.0f32 - t.taper * c.along / long) * (1.0f32 + 0.2f32 * pulse)
+        let room: f32 = clamp(width - c.size * 0.42f32, 0.0f32, 40.0f32)
+        let px: f32 = a.x + dx * f
+        let py: f32 = a.y + dy * f
+        if stir > 0.0f32 {
+            let hx: f32 = px - x
+            let hy: f32 = py - y
+            let near: f32 = clamp(1.0f32 - (hx * hx + hy * hy) / 4900.0f32, 0.0f32, 1.0f32)
+            let side: f32 = if hy * c.tx - hx * c.ty < 0.0f32 { -1.0f32 } else { 1.0f32 }
+            c.v_push += side * near * 520.0f32 * h
+        }
+        c.v_push += (-c.push * 70.0f32 - c.v_push * 9.0f32) * h
+        c.push += c.v_push * h
+        let off: f32 = clamp(c.lane * room + c.push, -room, room)
+        c.x = px - c.ty * off
+        c.y = py + c.tx * off
+        c.fade = clamp(c.along / 26.0f32, 0.0f32, 1.0f32) * clamp((long - c.along) / 34.0f32, 0.0f32, 1.0f32)
+        cells[i] = c
+    }
+    0u32
+}
+
+/// Keep-alive anchor for the cdylib build.
+@export("artery_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == ROOT_TAG {
+        let cells: [Corpuscle; 1] = [Corpuscle.default()]
+        let tubes: [Tube; 1] = [Tube.default()]
+        let points: [Point; 1] = [Point.default()]
+        let _ = point_pitch()
+        let _ = tube_bytes() + corpuscle_bytes()
+        let _ = transfuse(mut cells, tubes, points)
+        let _ = circulate(mut cells, tubes, points, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    ROOT_TAG
+}

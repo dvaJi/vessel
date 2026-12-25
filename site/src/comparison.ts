@@ -1,6 +1,8 @@
 // vessel.site.comparison - the comparison page: marks in the feature table and the memory figure.
 // Both are read from the tables in docs/comparison.md; a table with a new shape fails the build.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { esc } from "./shared";
 
 /** One dot of cargo stands for this many megabytes. */
@@ -50,6 +52,18 @@ ${rows}
 </div>`;
 }
 
+/** Name and idle megabytes of each tool, Vessel first, from the same table as the docs page. */
+export function idleMemory(): Array<{ name: string; mb: number }> {
+  const rows = readFileSync(join(import.meta.dir, "../../docs/comparison.md"), "utf8").split(/\r?\n/).filter((l) => l.startsWith("|")).map((l) => l.split("|").slice(1, -1).map((c) => c.trim()));
+  const names = rows.find((r) => r[0] === "Idle, no apps"), values = rows.find((r) => r[0].startsWith("Memory of its own processes"));
+  if (!names || !values || !names[1].startsWith("Vessel")) throw new Error("docs/comparison.md lost its idle memory table");
+  return names.slice(1).map((name, i) => {
+    const m = /^(?:\*\*)?([\d.]+) MB/.exec(values[i + 1]);
+    if (!m) throw new Error(`Not a memory value: ${values[i + 1]}`);
+    return { name, mb: Number(m[1]) };
+  });
+}
+
 export function dotsFor(megabytes: number): number {
   return Math.round(megabytes / MB_PER_DOT);
 }
@@ -72,7 +86,7 @@ function memoryFigure(t: Table): string {
     const rows = (full ? `<rect ${fill} y="${tall - full * pitch}" width="${wide}" height="${full * pitch}"/>` : "") + (rest ? `<rect ${fill} y="${tall - (full + 1) * pitch}" width="${rest * pitch}" height="${pitch}"/>` : "");
     const defs = i === 0 ? `<defs><pattern id="hold-dot" width="${pitch}" height="${pitch}" patternUnits="userSpaceOnUse"><rect class="hold-ink" width="${dot}" height="${dot}"/></pattern></defs>` : "";
     const n = containers[i + 1];
-    return `<div class="pile"><svg width="${wide}" height="${tall}" viewBox="0 0 ${wide} ${tall}" data-dots="${count}" aria-hidden="true">${defs}${rows}</svg><p><strong>${mb} MB</strong>${t.head[i + 1]}<small>${n} ${n === "1" ? "container" : "containers"} for itself</small></p></div>`;
+    return `<div class="pile${i === 0 ? " pile-vessel" : ""}"><svg width="${wide}" height="${tall}" viewBox="0 0 ${wide} ${tall}" data-dots="${count}" aria-hidden="true">${defs}${rows}</svg><p><strong>${mb} MB</strong>${t.head[i + 1]}<small>${n} ${n === "1" ? "container" : "containers"} for itself</small></p></div>`;
   }).join("");
   return `<figure class="hold" data-exhibit="hold" role="group" aria-label="Idle memory, one dot per ${MB_PER_DOT} MB">
 <p class="hold-key"><i aria-hidden="true"></i> = ${MB_PER_DOT} MB of memory at rest</p>

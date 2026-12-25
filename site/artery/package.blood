@@ -1,0 +1,14 @@
+/// `vessel-site-artery`: the vessels on the landing page of vesselops.dev, compiled by Blood to
+/// freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "vessel-site-artery"
+    src: "."
+    entry: "vessel.site.artery.root"
+    deps: []
+    caps: []
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["artery_*"]
+        common: Link { ld_flags: ["--export-memory"] }
+    }
+}
