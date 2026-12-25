@@ -97,7 +97,7 @@ Ask the human before running installers or changing a host if your harness requi
 
 ## Safe operating flow
 
-1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 1\`.
+1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 2\`.
 2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. For the Cloudflare provider, the inventory JSON also carries \`zones[].zone_id\` and \`servers[].tunnel_id\`.
 3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload.
 4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states.
@@ -118,7 +118,7 @@ Request line (one per connection, maximum 64 KiB):
 Payloads are JSON-encoded strings. Response:
 
 \`\`\`json
-{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":1,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
+{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":2,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
 \`\`\`
 
 Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.

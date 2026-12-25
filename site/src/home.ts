@@ -239,8 +239,7 @@ function proof(): string {
       <ul>
         <li>Cloudflare Access has only been verified refusing. The success path needs a paid setting on the test account.</li>
         <li>Background jobs, crash recovery and the read-only <a href="/docs/ui.html">web page</a> are on master. They are not in ${RELEASE_TAG}, and have not yet run against a real Docker host.</li>
-        <li>Without a readiness check, a container that crashes right after it starts can still count as deployed.</li>
-        <li>A workload with a readiness path but no routes always fails to deploy.</li>
+        <li>Updates without a gap need the optional <a href="/docs/deployment.html#updates-without-a-gap">proxy</a> and an app without a volume. They are not in ${RELEASE_TAG}.</li>
         <li>The daemon answers one connection at a time and runs one deploy at a time.</li>
         <li>macOS is untested. Windows runs the local CLI only.</li>
       </ul>

@@ -54,6 +54,9 @@ jobs:
       - name: "Integration test: daemon socket, RPC, audit, secrets sync"
         run: bash scripts/e2e-linux.sh dist/vessel
 
+      - name: "Integration test: updates without a gap (real Docker, constant traffic)"
+        run: RESTART_DOCKER="sudo systemctl restart docker" bash scripts/e2e-gapless.sh dist/vessel
+
       - name: Install OpenSSH server
         run: |
           sudo apt-get update -qq

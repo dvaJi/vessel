@@ -13,7 +13,8 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.model` (`model.blood`) | Inventory/manifest/plan types, validation, host/name/arch checks, FNV-1a hashing, JSON decode helper. | `Manifest`, `WorkloadSpec`, `RouteSpec`, `Inventory`, `PlanPayload` |
 | `vessel.policy` (`policy.blood`) | Role capability matrix and environment restrictions. | `allowed`, `env_allowed`, role constants |
 | `vessel.store` (`store.blood`) | SQLite schema, schema versioning (`meta.schema_version`), durable `synchronous=FULL` pragma and typed CRUD over `sql` + `sql.sqlite` (pure-Blood `bsqlite`, WAL). | `SCHEMA_VERSION`, `init_schema`, `schema_version`, `synchronous_mode`, row types, `StatusInfo` |
-| `vessel.compose` (`compose.blood`) | Deterministic Compose renderer + config hash. | `ComposeParams`, `render`, `config_hash`, `host_port`, `is_exposed` |
+| `vessel.compose` (`compose.blood`) | Deterministic Compose renderer + config hash. | `ComposeParams`, `render`, `config_hash`, `can_run_beside`, `service_name` |
+| `vessel.proxy` (`proxy.blood`) | The optional Caddy container: private ports, configuration rendered from the active releases, atomic reload, and the lease that keeps CLI and daemon from changing it at once. | `enable`, `disable`, `status`, `load`, `render_config`, `pick_port` |
 | `vessel.exec` (`exec.blood`) | Process execution abstraction (`RunSpec` / `RunResult`), live runner over `std.sys.Process`, fixed-argv builders. | `live_run`, `compose_pull`, `compose_up`, `probe`, `ssh_status` |
 | `vessel.edge` (`edge.blood`) | Edge provider op/outcome types, the deterministic memory provider, and the Cloudflare fixed-argv `curl` provider (Access apps/policies, proxied DNS records). | `EdgeOp`, `EdgeOutcome`, `memory_provider`, `cloudflare_op`, `cf_curl_spec`, `failure` |
 | `vessel.plan` (`plan.blood`) | Plan creation (validation → hash → expiry → stored payload) and apply (ordered route provisioning with compensation). | `CreatePlanRequest`, `CreatePlanResult`, `ApplyRequest`, `ApplyResult` |
@@ -93,19 +94,19 @@ Rules enforced by the code today:
 
 ## Control-plane data model
 
-The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 1`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
+The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 2`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
 
 | Table | Key fields | Notes |
 |---|---|---|
 | `servers` | `alias` (PK), `ssh`, `arch`, `generation` | Server-level expected generation, bumped on every applied plan |
 | `workloads` | `(server, project, environment, name)` PK, `spec` (JSON), `generation` | Accepted desired workload specs |
 | `placements` | `(server, project, environment, workload)` PK, `desired_generation`, `active_release`, `status`, `updated_at` | Explicit placement created by `apply`; deploy requires one |
-| `releases` | `id` PK, placement columns, `image`, `config_hash`, `compose_path`, `state`, `created_at`, `prev_release` | States: `pending`, `active`, `superseded`, `failed` |
+| `releases` | `id` PK, placement columns, `image`, `config_hash`, `compose_path`, `state`, `created_at`, `prev_release`, `listen_port`, `upstream_port` | States: `pending`, `active`, `superseded`, `failed` |
 | `routes` | `id` PK, `host` UNIQUE, `path`, `exposure`, owner columns, `zone`, `access_app_id`, `dns_record_id`, `state`, `updated_at` | States: `active`, `access_only`, `rolled_back` |
 | `plans` | `id` PK, `server`, `generation`, `manifest_hash`, `payload` (JSON), `state`, `created_at`, `expires_at` | States: `pending`, `applied`, `failed`, `expired` |
-| `jobs` | `id` PK, `principal`, `role`, `kind` (`deploy`/`rollback`), `target`, `request_id`, `idempotency_key` UNIQUE, `payload_hash`, `state`, `stage`, `result`, `output`, timestamps | States: `queued`, `running`, `done`, `failed`; stage is the current/last step (`pull`, `up`, `readiness`, `compose-up`, `done`) |
+| `jobs` | `id` PK, `principal`, `role`, `kind` (`deploy`/`rollback`), `target`, `request_id`, `idempotency_key` UNIQUE, `payload_hash`, `state`, `stage`, `result`, `output`, timestamps | States: `queued`, `running`, `done`, `failed`; stage is the current/last step (`pull`, `up`, `readiness`, `proxy`, `switch`, `drain`, `compose-up`, `done`) |
 | `events` | `id` PK, `at`, `principal`, `role`, `action`, `target`, `outcome`, `detail` | Audit trail for plan.create, apply, deploy, rollback; exported via `vessel audit list` / RPC `audit.list` (administrator only) |
-| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `1` |
+| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `2` |
 | `principals` | `name` PK, `role`, `uid` | Daemon identity map (uid → principal + role) |
 
 `jobs.idempotency_key` is nullable with a UNIQUE index; empty keys are stored as SQL `NULL`, so non-idempotent jobs do not collide.
@@ -159,7 +160,7 @@ flowchart TD
     PULL -->|fail| FAIL[failed stage pull]
     PULL --> UP["run docker compose up -d"]
     UP -->|fail| FAIL
-    UP --> RDY{"wait_ready: curl probe up to 10 attempts"}
+    UP --> RDY{"readiness answers, or the container stays up?"}
     RDY -->|never ready| FAIL
     RDY -->|ok| OK[release active; previous superseded; placement active_release; job done]
     FAIL --> CMP["compensation: docker compose -f previous-compose up -d"]
@@ -169,6 +170,7 @@ flowchart TD
 - Release files live at `<state-dir>/releases/<release-id>/compose.yaml`; `config_hash` is FNV-1a of the rendered Compose text.
 - Idempotency: `--idempotency-key` + payload hash; a replay with the same key and payload returns the original job row; a different payload is rejected (`conflict`).
 - Compose uses a fixed project `name: vessel-<project>-<environment>` so successive release files recreate the same containers/network/volumes.
+- The diagram shows the default, where Compose replaces the container. With the [proxy](deployment.md#updates-without-a-gap), the new container starts beside the old one, Caddy moves the traffic after the check, and a failure only removes the new container. Such a release has its own Compose service, `<workload>-r<release-id>`, so a command on its file cannot touch another release.
 - Captured stdout/stderr is redacted against the workload's declared secret files under `/etc/vessel/secrets/<project>/<environment>/<NAME>` (values shorter than 4 chars are skipped; longer values become `***`) and clipped to 32 KiB before being stored on job rows or returned.
 - Job result JSON: `{"release": <id>, "image": "<image>", "error": ""}`.
 - Over RPC the reply comes as soon as the job is queued; see [Jobs](daemon-rpc.md#jobs).
@@ -178,7 +180,7 @@ flowchart TD
 
 - Validates placement, target release ownership/state (must not be `failed`), and that the target is not already active.
 - `--dry-run` returns `{dry_run: true, state: "planned", steps: [...]}` without touching the database or Docker.
-- Real flow mirrors deploy: optional `compose-up` on the target release file, readiness probe, success swaps active/superseded states; failure compensates with the currently active release file and leaves the active release unchanged.
+- The real run is the same rollout as a deploy, with the target release's own file and without a pull: start, check, activate; a failure leaves the active release in place.
 - A rollback restores image and configuration references; it cannot undo data changes (see [Manual escape path](escape.md)).
 
 ## Design decisions (summary)
@@ -186,9 +188,9 @@ flowchart TD
 | Decision | Choice in this MVP | Rationale (details in [Design Review](../Vessel-Design-Review.md)) |
 |---|---|---|
 | Multi-server model | Independent per-host daemons; no always-on central controller | Servers keep serving accepted jobs when the laptop/CI/other servers are offline; bounded blast radius |
-| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 1`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
+| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 2`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
 | Edge provider | Deterministic `memory_provider` default plus a fixed-argv `curl` Cloudflare provider (Access apps/policies + proxied DNS CNAMEs) | Blood TLS/crypto is unaudited so API calls go through external `curl`; keeps token out of argv; fake-runner tests cover request logic; live Cloudflare flow still to be exercised |
-| Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; no proxy in MVP | Direct cloudflared→loopback is the smallest design. If local routing is needed, Caddy fits better than Traefik (JSON admin API + atomic reload, no Docker socket/labels, built-in health checks/load balancing); Traefik/blue-green remain deferred (Compose recreate has documented downtime) |
+| Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; an optional Caddy takes over the same port | Direct cloudflared→loopback is the smallest design and stays the default. With Caddy an update is one atomic reload, and tunnel and DNS never change |
 | Transport | Fixed-argv `std.sys.Process` + `curl` + `ssh`; `vessel rpc` over Unix socket; no Docker socket in apps | Keeps privileged operations in a narrow executor; no shell interpolation |
 | Identity | Unix peer uid → principal/role from local DB | Cannot be spoofed by request payloads; matches the SSH forced-command model in [Daemon & RPC](daemon-rpc.md) |
 | Toolchain | Blood 0.0.22 pinned syntax; `package.lock` is generated per platform | Package locks are platform/version-sensitive in Blood pre-alpha; see [Development](development.md) and [Troubleshooting](troubleshooting.md) |
@@ -197,7 +199,7 @@ flowchart TD
 
 - **Cloudflare API:** the `curl` provider implements Access apps/policies and proxied DNS records; cloudflared tunnel ingress mappings are expected to be pre-provisioned, and Cloudflare account/tunnel setup stays external. The deterministic `memory_provider` remains the default. No live Cloudflare API calls were made in development (fake-runner tests only).
 - **Fleet SSH transport** builds a fixed `ssh … vessel status` argv; it was verified live against a Hetzner host (`vessel fleet status` reported `online` with live DB counters), and unreachable-host `unknown`/`partial: true` behavior is unit-tested.
-- **Proxy / blue-green:** direct `cloudflared` → loopback ports is the intended ingress. If a local proxy is needed, **Caddy** is the better fit over Traefik (single static binary, loopback-only JSON admin API with atomic reload, no Docker socket/label dependency, simple deterministic config, built-in health checks and upstream load balancing). Traefik, blue-green switching, load-balanced replicas, preview domains, and a central controller remain intentionally absent.
+- **Updates without a gap** need the optional proxy and an app without a volume; see [Deployment](deployment.md#updates-without-a-gap). Load-balanced replicas, preview domains and a central controller are absent.
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (SOPS/age keys and decryption stay on the host); Vessel only references resulting secret files and stores no values. Restic backups stay external; the runbook in [Deployment and releases](deployment.md#secrets-backups-and-restore) was validated with a backup → check → restore drill including SQLite `integrity_check`.
 - **Platform coverage:** Linux x86-64 (GitHub Actions CI + container, all 45 tests + both e2e scripts + Docker build), Linux ARM64 (GitHub Actions `ubuntu-24.04-arm`: 45 tests, `e2e-linux.sh`, release binary), Windows local CLI (tested with Blood 0.0.22; daemon socket mode is Linux/macOS-only and socket tests return early), macOS untested. A real Hetzner Ubuntu 24.04 host validated systemd daemon, forced-command principals, plan/apply, deploy/rollback, fleet status and audit export.
 

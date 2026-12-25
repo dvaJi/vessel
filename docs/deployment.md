@@ -123,7 +123,7 @@ The full system spans trust boundaries outside this repository (Cloudflare accou
 
 ### Upgrade
 
-- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`1`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (1)`), so never downgrade against a newer DB. Back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
+- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`2`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (2)`), so never downgrade against a newer DB. Version 2 adds two columns to `releases` at the first start; older binaries then refuse the database, so back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
 - Code changes should follow the pinned Blood snapshot; re-run the full gate ([Development guide](development.md)) and the container checks.
 
 ## Cloudflare edge provider
@@ -185,30 +185,55 @@ restic -r /var/backups/vessel-restic check
 # restore drill into a scratch directory (never overwrite live state first):
 restic -r /var/backups/vessel-restic restore latest --target /tmp/vessel-restore
 sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'PRAGMA integrity_check;'       # expect: ok
-sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHERE key = "schema_version";' # 1
+sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHERE key = "schema_version";' # 2
 ```
 
 - The control DB is WAL with `synchronous = FULL`; restic captures `vessel.db` plus `-wal`/`-shm` files. For a hot consistent copy either stop the daemon for the backup window, use `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` / `VACUUM INTO`, or verify the restore with `integrity_check` before swapping in (restore procedure in [Manual escape path](escape.md)).
-- Restore into place: stop `vessel daemon`, restore the snapshot/DB + `<state-dir>` Compose files (needed for rollback), start the daemon, verify `vessel status` (`schema_version: 1`), `vessel routes list`, `vessel audit list`.
+- Restore into place: stop `vessel daemon`, restore the snapshot/DB + `<state-dir>` Compose files (needed for rollback), start the daemon, verify `vessel status` (`schema_version: 2`), `vessel routes list`, `vessel audit list`.
 - **Drill result (container, Ubuntu 24.04, restic from apt):** backed up a 4 KiB random data file plus a SQLite control DB (`meta` row), `restic check` reported no errors, deleted the originals, restored to a scratch target, SHA-256 matched for both files, and `PRAGMA integrity_check` returned `ok` with `schema_version = 1`.
 - **Audit trail off-host:** schedule `vessel --db /var/lib/vessel/vessel.db audit list > /var/backups/vessel-audit-$(date +%F).json` (or RPC `audit.list` as an administrator) and include it in backups. `observer` cannot read audit events.
 
+## Updates without a gap
+
+By default a deploy replaces the container: Compose stops the old one and starts the new one, and requests in between fail. With the proxy enabled, an app that allows it is updated with no such gap:
+
+```bash
+vessel --db /var/lib/vessel/vessel.db proxy enable --state-dir /var/lib/vessel/data
+vessel --db /var/lib/vessel/vessel.db proxy status
+```
+
+Use the daemon's own database and state directory. The command starts one container, `vessel-proxy`: Caddy 2.11.9, pinned by digest. Nothing changes for an app until its next deploy, and **nothing changes in Cloudflare**: `cloudflared` keeps using the same `127.0.0.1:<host_port>`. Caddy listens there, and each release gets a private port behind it.
+
+**Which apps.** A workload with at least one route, no `volume`, `replicas` of 1, and no `"update": "recreate"`. For a short time two copies of it run at once, and they need the memory for it. Set `"update": "recreate"` when that is not safe, for example when the app also runs scheduled jobs or migrations at its start.
+
+**What happens in a deploy or rollback:**
+
+1. Start the new container on its private port. The old one keeps serving.
+2. Check it: the `readiness` path must answer, for up to about 30 seconds. Without `readiness`, any HTTP answer counts, and the container must then stay up for 3 seconds. Set `readiness`; it is the better check.
+3. Reload Caddy with the new port and ask the app once more through the stable port.
+4. Record the new release as active.
+5. Wait 10 seconds for open requests, then stop and remove the old container.
+
+If a step before 4 fails, the new container is removed and the old one was never touched.
+
+**What to know:**
+
+- **The first deploy after `proxy enable` has one short gap** for each app. The old container still holds the stable port, so it must stop before Caddy can listen there. The same goes for a rollback to a release from before the proxy.
+- Requests that take longer than the 10 seconds, and WebSockets to the old release, end when its container stops. Clients have to connect again.
+- The promise is for traffic through the route. Other containers find the app by its name on the Docker network and can reach either copy during the update.
+- Caddy does not need the daemon. After a restart of Docker or of the server it comes back with the same configuration, from `<state-dir>/proxy/config/caddy.json`. If it stops, every app behind it is unreachable until it runs again.
+- Its admin interface is a socket inside the container, not a network port. The container has no Docker socket and only two capabilities. It passes the forwarding headers from `cloudflared` on unchanged.
+- It takes about 44 MB of memory (PSS, one app, measured with the same Caddy version outside a container).
+- Ports 20000–29999 on loopback are for releases. Do not use them for other services.
+- If the daemon dies during an update, its next start puts traffic back on the active release and removes the other container.
+
+**Turning it off:** `vessel proxy disable`, deploy each app that `proxy status` still lists, then run `vessel proxy disable` again to remove the container.
+
 ## Ingress and proxy choice
 
-**Primary recommendation: no local proxy.** Compose publishes routed workloads on loopback (`127.0.0.1:<host_port>`) and `cloudflared` maps hostnames (with optional paths) directly to those loopback ports; Cloudflare Access sits in front of `access` routes. This is the smallest attack surface, adds no extra process/API/labels to reconcile, and matches the current provider and compensation model (`ensure_route` is a local no-op).
+`cloudflared` maps hostnames to loopback ports, and Cloudflare Access sits in front of `access` routes. The proxy is optional and only moves traffic between two releases of one app; it does no TLS and no routing by hostname. Without it there is one process less, and updates have a gap.
 
-If a local reverse proxy is later required (path-based routing across several ports, local TLS termination, active health checks, zero-downtime upstream switching), **Caddy fits this design better than Traefik**:
-
-| Concern | Caddy | Traefik |
-|---|---|---|
-| Config model | Single JSON config (plus optional Caddyfile) accepted by a loopback-only admin API (`POST /load`), atomically reloaded without restart | Dynamic config via file/Docker/KV providers and labels; more concepts (entrypoints, routers, services, middlewares, providers) |
-| Integration with Vessel | Vessel renders one deterministic JSON document per apply (same hashing/plan/compensate model as Compose) and posts it to `127.0.0.1:2019/load` with a probe/rollback | Either write dynamic config files and restart, or mount/use Docker provider labels (Vessel deliberately never mounts the Docker socket) |
-| Upstreams | `reverse_proxy` to `127.0.0.1:<host_port>` per route; upstreams can be load-balanced with active/passive health checks and retries | Equivalent, plus a richer middleware ecosystem |
-| Footprint / ops | One static Go binary (official container or distro package), one config, predictable memory use | Larger feature set and config surface; dashboards/metrics add value only if you already run them |
-| Blue-green | Health-checked multi-upstream groups + atomic config reload can switch/add upstreams cleanly | Traefik can also do weighted/failover services, but dynamic-provider integration is the bigger cost |
-| Why not others | Nginx/HAProxy use static files + reload signals (awkward to make atomic and agent-safe); Pangolin overlaps Cloudflare Access/tunnel management; Zoraxy/Nginx Proxy Manager are GUI-first | — |
-
-If/when a proxy is added: keep it strictly behind `cloudflared`, bind its admin API to loopback, render its config deterministically from active route rows (extend `ensure_route` to emit the config and reload atomically, treating reload failure like a route failure with compensation), and never expose `/admin` or the dashboard via public ingress. Blue-green app switching is not required for the current single-replica Compose recreate model; the simpler next step for fleet-wide safety is staged rollouts initiated through CI/agent RPC (`production_ci` deploy to canaries first).
+Caddy was chosen over Traefik because it takes one JSON document and swaps it atomically, and needs neither the Docker socket nor labels. Nginx and HAProxy would work with static files and reload signals, but give no clear answer on whether a new configuration was accepted.
 
 ## Current automation boundaries
 
@@ -216,9 +241,9 @@ If/when a proxy is added: keep it strictly behind `cloudflared`, bind its admin 
 |---|---|
 | Cloudflare DNS/Access/Tunnel reconciliation | `memory_provider` remains the default; `--provider cloudflare` fixed-argv `curl` adapter reconciles Access apps/policies + proxied DNS CNAMEs (fake-runner unit tests only; tunnel ingress mappings are pre-provisioned; no live Cloudflare API calls) |
 | SSH fleet status | Fixed argv implemented and unit-tested; live run only against a non-existent host |
-| Traefik / blue-green / zero-downtime | Not included; direct cloudflared→loopback is the intended ingress. If a local proxy is needed, Caddy is recommended over Traefik ([Ingress and proxy choice](#ingress-and-proxy-choice)); deploy/rollback use Compose recreate with documented downtime and compensation |
+| Updates without a gap | Optional, for routed apps without a volume ([Updates without a gap](#updates-without-a-gap)); everything else is replaced by Compose with a short gap |
 | SOPS/age decryption, Restic backups | `vessel secrets sync` wrapper implemented and e2e-tested with a stand-in `sops`; Restic recipe drilled in a container; SOPS/age/restic binaries and keys remain operator-managed |
-| Hardening | Schema version (`meta.schema_version=1`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; jobs run on a background worker and are recovered after a crash; connections are answered one at a time |
+| Hardening | Schema version (`meta.schema_version=2`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; jobs run on a background worker and are recovered after a crash; connections are answered one at a time |
 | Windows daemon/rpc | Unsupported (Unix sockets unavailable in Blood on Windows); local CLI works |
 | macOS | Untested (release archive exists upstream) |
 | Release pipeline | Workflows authored and Dockerfile built/tested locally; GitHub Actions run itself was not triggered from here |
