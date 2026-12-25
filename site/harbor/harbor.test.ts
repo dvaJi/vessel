@@ -96,6 +96,57 @@ describe("Blood harbor wasm", () => {
     expect(h.x.harbor_sail(h.shipPtr, 0, h.seaPtr, h.cells, 0, 0, 0, 0, 0.01) >>> 0).toBe(1);
   });
 
+  test("diagram requests stay on their lines, follow the arrows and report arrivals", () => {
+    const { x } = boot();
+    // 0 -> 1 -> 2, and 1 -> 3 as a refusal. Stop 0 is the only way in.
+    const corners = [[0, 0], [0, 100], [0, 110], [0, 150], [80, 150], [0, 110], [-60, 170]];
+    const lines = [[0, 2, 0, 1, 0, 1, 100], [2, 3, 1, 2, 0, 0, 120], [5, 2, 1, 3, 1, 0, 84.85]];
+    const count = x.harbor_crew() * 4, size = x.harbor_mote_bytes();
+    const linePtr = x.blood_alloc(x.harbor_line_bytes() * 3, 16), pointPtr = x.blood_alloc(corners.length * 8, 16), heatPtr = x.blood_alloc(16, 16), ptr = x.blood_alloc(size * count, 16);
+    expect(x.harbor_line_bytes()).toBe(28);
+    const view = new DataView(x.memory.buffer);
+    lines.forEach((l, i) => l.forEach((v, k) => (k < 4 ? view.setUint32(linePtr + i * 28 + k * 4, v, true) : view.setFloat32(linePtr + i * 28 + k * 4, v, true))));
+    new Float32Array(x.memory.buffer, pointPtr, 14).set(corners.flat());
+    const heat = new Float32Array(x.memory.buffer, heatPtr, 4).fill(0);
+    const motes = new Float32Array(x.memory.buffer, ptr, (size / 4) * count);
+    const ids = new Uint32Array(x.memory.buffer, ptr, (size / 4) * count);
+    x.harbor_embark(ptr, count, linePtr, 3);
+    const seen = new Set<number>(), warm = [0, 0, 0, 0];
+    for (let f = 0; f < 3000; f++) {
+      expect(x.harbor_travel(ptr, count, linePtr, 3, pointPtr, 7, heatPtr, 4, 0, 0, 0, 1 / 60) >>> 0).toBe(0);
+      heat.forEach((h, i) => { warm[i] = Math.max(warm[i], h); });
+      for (let m = 0; m < count; m++) {
+        const at = m * (size / 4), line = ids[at + 9];
+        seen.add(line);
+        if (line === 0 && Math.abs(motes[at]) > 6) throw new Error("a request left its line");
+        if ((line === 2) !== (motes[at + 4] === 1)) throw new Error("only the refusal is crimson");
+      }
+    }
+    expect([...seen].sort()).toEqual([0, 1, 2]);
+    expect(warm[0]).toBe(0);
+    for (const i of [1, 2, 3]) expect(warm[i]).toBeGreaterThan(0.5);
+    expect(x.harbor_send(ptr, count, linePtr, 3, 0, 1) >>> 0).toBe(0);
+    expect(ids[9]).toBeGreaterThan(0);
+    expect(x.harbor_send(ptr, count, linePtr, 3, 0, 2) >>> 0).toBe(1);
+    expect(x.harbor_send(ptr, count, linePtr, 3, 99, 1) >>> 0).toBe(1);
+    expect(x.harbor_travel(ptr, count, linePtr, 3, pointPtr, 4, heatPtr, 4, 0, 0, 0, 0.01) >>> 0).toBe(1);
+  });
+
+  test("the memory plot comes to rest exactly on its places", () => {
+    const { x } = boot();
+    const count = 400, wide = x.harbor_dot_bytes() / 4, ptr = x.blood_alloc(wide * 4 * count, 16);
+    const dots = new Float32Array(x.memory.buffer, ptr, wide * count).fill(0);
+    for (let i = 0; i < count; i++) dots.set([(i % 26) * 5, 250 - Math.floor(i / 26) * 5, i * 0.002], i * wide + 6);
+    const run = (seconds: number, stir: number) => { for (let f = 0; f < seconds * 60; f++) x.harbor_stow(ptr, count, 60, 240, stir, 1 / 60); };
+    const worst = () => { let d = 0; for (let i = 0; i < count; i++) d = Math.max(d, Math.hypot(dots[i * wide] - dots[i * wide + 6], dots[i * wide + 1] - dots[i * wide + 7])); return d; };
+    run(5, 0);
+    expect(worst()).toBeLessThan(0.1);
+    run(0.3, 1);
+    expect(worst()).toBeGreaterThan(5);
+    run(5, 0);
+    expect(worst()).toBeLessThan(0.1);
+  });
+
   test("refused requests never reach the actuator", () => {
     const h = boot();
     h.x.harbor_queue(h.grainPtr, h.count);

@@ -1,4 +1,4 @@
-// vessel.site.harbor - sea, ship and request-gate simulations for the WebGL2 exhibits on vesselops.dev.
+// vessel.site.harbor - sea, ship, request-gate, diagram-traffic and memory-plot simulations for the WebGL2 exhibits on vesselops.dev.
 namespace vessel.site.harbor;
 
 // ── shared ────────────────────────────────────────────────────────────────────────────────────
@@ -310,6 +310,225 @@ pub fn flow(mut grains: [Grain], role: u32, production: u32, x: f32, y: f32, sti
     }
 }
 
+// ── the charts: requests travel along the lines of a diagram in the docs ──────────────────────
+
+/// A corner of a line, in CSS pixels of the drawing.
+@derive(Copy, Default)
+@repr(C)
+pub struct Point { x: f32, y: f32 }
+
+/// A line of `count` points from stop `from` to stop `to`. `ink` marks a refusal, `entry` a line
+/// whose first stop nothing leads to.
+@derive(Copy, Default)
+@repr(C)
+pub struct Line { first: u32, count: u32, from: u32, to: u32, ink: f32, entry: f32, length: f32 }
+
+/// A grain of a request. `lag` keeps it behind the head of its packet, `off` beside the line.
+@derive(Copy, Default)
+@repr(C)
+pub struct Mote {
+    x: f32, y: f32, vx: f32, vy: f32, ink: f32, fade: f32,
+    along: f32, off: f32, v_off: f32, line: u32, hop: u32, trip: u32,
+}
+
+/// Grains that travel as one request.
+pub const CREW: u64 = 14u64
+const PACE: f32 = 92.0f32
+const HOPS: u32 = 16u32
+
+/// Branch `lines` leaving `stop`, the same one for every grain of a packet. `lines.len` if none does.
+fn branch(lines: [Line], stop: u32, packet: u64, salt: u64) -> u64 {
+    let ways: u64 = 0u64
+    for i: u64 in 0..lines.len { if lines[i].from == stop { ways += 1u64 } }
+    if ways == 0u64 { return lines.len }
+    let pick: u64 = std.num.min<u64>((chance(packet, salt) * ways.to_f32()).to_u64(), ways - 1u64)
+    let seen: u64 = 0u64
+    for i: u64 in 0..lines.len {
+        if lines[i].from == stop {
+            if seen == pick { return i }
+            seen += 1u64
+        }
+    }
+    lines.len
+}
+
+fn gate_in(lines: [Line], packet: u64, trip: u32) -> u64 {
+    let ways: u64 = 0u64
+    for i: u64 in 0..lines.len { if lines[i].entry > 0.5f32 { ways += 1u64 } }
+    if ways == 0u64 { return packet % lines.len }
+    let pick: u64 = (packet + trip.to_u64()) % ways
+    let seen: u64 = 0u64
+    for i: u64 in 0..lines.len {
+        if lines[i].entry > 0.5f32 {
+            if seen == pick { return i }
+            seen += 1u64
+        }
+    }
+    0u64
+}
+
+fn depart(lines: [Line], i: u64, line: u64, trip: u32, wait: f32) -> Mote {
+    Mote {
+        along: -wait - (i % CREW).to_f32() * 2.6f32 - chance(i, 5u64) * 5.0f32,
+        off: (chance(i, 9u64) - 0.5f32) * 5.0f32,
+        ink: lines[line].ink, line: line.to_u32(), hop: 0u32, trip: trip, ..Mote.default()
+    }
+}
+
+/// Put `m` where its line is `along` pixels in, with the direction it moves in.
+fn locate(mut m: Mote, line: Line, points: [Point]) {
+    let left: f32 = if m.along > 0.0f32 { m.along } else { 0.0f32 }
+    let start: u64 = line.first.to_u64()
+    let stop: u64 = start + line.count.to_u64() - 1u64
+    for i: u64 in start..stop {
+        let a: Point = points[i]
+        let b: Point = points[i + 1u64]
+        let dx: f32 = b.x - a.x
+        let dy: f32 = b.y - a.y
+        let span: f32 = std.f32.sqrt(dx * dx + dy * dy)
+        if left <= span || i + 1u64 == stop {
+            let ux: f32 = dx / span
+            let uy: f32 = dy / span
+            let t: f32 = clamp(left, 0.0f32, span)
+            m.x = a.x + ux * t - uy * m.off
+            m.y = a.y + uy * t + ux * m.off
+            m.vx = ux * PACE
+            m.vy = uy * PACE
+            return
+        }
+        left -= span
+    }
+}
+
+fn sound(lines: [Line], points: [Point], stops: u64) -> bool {
+    if lines.len == 0u64 { return false }
+    for i: u64 in 0..lines.len {
+        let l: Line = lines[i]
+        if l.count < 2u32 || (l.first + l.count).to_u64() > points.len || l.to.to_u64() >= stops || !(l.length > 1.0f32) { return false }
+    }
+    true
+}
+
+@export("harbor_line_bytes")
+pub fn line_bytes() -> u32 { std.mem.size_of<Line>().to_u32() }
+
+@export("harbor_mote_bytes")
+pub fn mote_bytes() -> u32 { std.mem.size_of<Mote>().to_u32() }
+
+@export("harbor_crew")
+pub fn crew() -> u32 { CREW.to_u32() }
+
+@export("harbor_embark")
+pub fn embark(mut motes: [Mote], lines: [Line]) -> u32 {
+    if lines.len == 0u64 { return 1u32 }
+    for i: u64 in 0..motes.len {
+        let packet: u64 = i / CREW
+        motes[i] = depart(lines, i, gate_in(lines, packet, 0u32), 0u32, packet.to_f32() * 120.0f32)
+    }
+    0u32
+}
+
+/// Send one packet from `stop` now. 1 when no line leaves it.
+@export("harbor_send")
+pub fn send(mut motes: [Mote], lines: [Line], packet: u32, stop: u32) -> u32 {
+    let first: u64 = packet.to_u64() * CREW
+    if first + CREW > motes.len || lines.len == 0u64 { return 1u32 }
+    let trip: u32 = motes[first].trip + 1u32
+    let line: u64 = branch(lines, stop, packet.to_u64(), trip.to_u64())
+    if line == lines.len { return 1u32 }
+    for i: u64 in first..first + CREW { motes[i] = depart(lines, i, line, trip, 0.0f32) }
+    0u32
+}
+
+/// One frame. `heat` holds one value per stop: 1 as a request arrives, then cooling.
+@export("harbor_travel")
+pub fn travel(mut motes: [Mote], lines: [Line], points: [Point], mut heat: [f32], x: f32, y: f32, stir: f32, dt: f32) -> u32 {
+    if !sound(lines, points, heat.len) { return 1u32 }
+    let h: f32 = clamp(dt, 0.0f32, 0.05f32)
+    for i: u64 in 0..heat.len { heat[i] = heat[i] * (1.0f32 - 0.9f32 * h) }
+    for i: u64 in 0..motes.len {
+        let m: Mote = motes[i]
+        let packet: u64 = i / CREW
+        m.along += PACE * h
+        if m.along >= lines[m.line.to_u64()].length {
+            let at: Line = lines[m.line.to_u64()]
+            heat[at.to.to_u64()] = clamp(heat[at.to.to_u64()] + 0.14f32, 0.0f32, 1.0f32)
+            m.hop += 1u32
+            let next: u64 = if m.hop < HOPS { branch(lines, at.to, packet, (m.trip * 5u32 + m.hop * 3u32).to_u64() % 89u64) } else { lines.len }
+            if next == lines.len {
+                let trip: u32 = m.trip + 1u32
+                m = depart(lines, i, gate_in(lines, packet, trip), trip, 40.0f32 + chance(packet, trip.to_u64() % 83u64) * 260.0f32)
+            } else {
+                m.along -= at.length
+                m.line = next.to_u32()
+                if lines[next].ink > 0.5f32 { m.ink = 1.0f32 }
+            }
+        }
+        let home: f32 = (chance(i, 9u64) - 0.5f32) * 5.0f32
+        if stir > 0.0f32 {
+            let dx: f32 = m.x - x
+            let dy: f32 = m.y - y
+            let d2: f32 = dx * dx + dy * dy
+            if d2 < 1600.0f32 {
+                let side: f32 = if dx * -m.vy + dy * m.vx < 0.0f32 { -1.0f32 } else { 1.0f32 }
+                m.v_off += side * (1600.0f32 - d2) * 1.1f32 * h
+            }
+        }
+        m.v_off += ((home - m.off) * 60.0f32 - m.v_off * 7.0f32) * h
+        m.off += m.v_off * h
+        locate(mut m, lines[m.line.to_u64()], points)
+        m.fade = if m.hop == 0u32 { clamp(m.along / 12.0f32, 0.0f32, 1.0f32) } else { 1.0f32 }
+        motes[i] = m
+    }
+    0u32
+}
+
+// ── the hold: one dot of cargo per half megabyte ──────────────────────────────────────────────
+
+/// A dot that falls to its place at (`tx`, `ty`) after `wait` seconds. It shows below `roof` only.
+@derive(Copy, Default)
+@repr(C)
+pub struct Dot { x: f32, y: f32, vx: f32, vy: f32, ink: f32, fade: f32, tx: f32, ty: f32, wait: f32, roof: f32 }
+
+@export("harbor_dot_bytes")
+pub fn dot_bytes() -> u32 { std.mem.size_of<Dot>().to_u32() }
+
+/// One frame. The page writes `tx`, `ty`, `wait` and `roof`; a dot starts its fall when its wait is over.
+@export("harbor_stow")
+pub fn stow(mut dots: [Dot], x: f32, y: f32, stir: f32, dt: f32) {
+    let h: f32 = clamp(dt, 0.0f32, 0.05f32)
+    for i: u64 in 0..dots.len {
+        let d: Dot = dots[i]
+        if d.wait > 0.0f32 {
+            d.wait -= h
+            d.fade = 0.0f32
+            d.x = d.tx + (chance(i, 3u64) - 0.5f32) * 16.0f32
+            d.y = d.roof - 8.0f32 - chance(i, 7u64) * 30.0f32
+        } else {
+            d.fade = if d.y < d.roof { 0.0f32 } else { toward(d.fade, 1.0f32, 9.0f32, h) }
+            if stir > 0.0f32 {
+                let dx: f32 = d.x - x
+                let dy: f32 = d.y - y
+                let d2: f32 = dx * dx + dy * dy
+                if d2 < 900.0f32 {
+                    let w: f32 = (900.0f32 - d2) * 2.4f32 * h
+                    d.vx += (if dx < 0.0f32 { -1.0f32 } else { 1.0f32 }) * w * (0.3f32 + chance(i, 13u64))
+                    d.vy -= w * (0.5f32 + chance(i, 17u64))
+                }
+            }
+            d.vx += ((d.tx - d.x) * 46.0f32 - d.vx * 7.0f32) * h
+            d.vy += 900.0f32 * h
+            d.x += d.vx * h
+            d.y += d.vy * h
+            if d.y >= d.ty {
+                d.y = d.ty
+                d.vy = if d.vy > 90.0f32 { -d.vy * 0.22f32 } else { 0.0f32 }
+            }
+        }
+        dots[i] = d
+    }
+}
+
 /// Keep-alive anchor: a cdylib rooted at a function closes only over what that function calls.
 @export("harbor_root")
 pub fn root(flag: u32) -> u32 {
@@ -323,6 +542,16 @@ pub fn root(flag: u32) -> u32 {
         let _ = gate_open(0u32, 0u32, 0u32)
         queue(mut grains)
         flow(mut grains, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let motes: [Mote; 1] = [Mote.default()]
+        let lines: [Line; 1] = [Line.default()]
+        let points: [Point; 1] = [Point.default()]
+        let heat: [f32; 1] = [0.0f32]
+        let dots: [Dot; 1] = [Dot.default()]
+        let _ = line_bytes() + mote_bytes() + crew() + dot_bytes()
+        let _ = embark(mut motes, lines)
+        let _ = send(mut motes, lines, 0u32, 0u32)
+        let _ = travel(mut motes, lines, points, mut heat, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        stow(mut dots, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
     }
     ROOT_TAG
 }

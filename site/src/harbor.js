@@ -1,6 +1,6 @@
 // vesselops.dev exhibits: a halftone cargo ship and the request gates, printed with WebGL2.
 // Every position on screen comes from Blood: site/harbor/harbor.blood compiled to harbor.wasm.
-// Loaded on the home page only. Without WebGL2 or WebAssembly the still images stay in place.
+// On docs pages it runs the traffic on the diagrams and the memory plot. Loaded only where needed. Without WebGL2 or WebAssembly the still images stay in place.
 
 (() => {
   "use strict";
@@ -592,7 +592,219 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
     if (loop) loopRef.wake = loop.wake;
   }
 
+  // ── diagram traffic ───────────────────────────────────────────────────────
+
+  // x, y, direction, ink and fade lead both structs, so requests and cargo share one shader.
+  const SPECKS = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 at;
+layout(location = 1) in vec2 v;
+layout(location = 2) in vec2 mark;
+uniform vec2 uSheet;
+uniform float uDot, uTrail;
+out vec2 vMark;
+void main() {
+  float back = float(gl_InstanceID);
+  vec2 p = (at - v * back * uTrail) / uSheet;
+  gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
+  gl_PointSize = uDot;
+  vMark = vec2(mark.x, clamp(mark.y, 0., 1.) * (1. - back * .3));
+}`;
+  // Dots around a box that light up as a request arrives.
+  const GLOW = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 at;
+layout(location = 1) in vec2 v;
+uniform vec2 uSheet;
+uniform float uDot;
+uniform float uHeat[64];
+out vec2 vMark;
+void main() {
+  vec2 p = at / uSheet;
+  gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
+  float heat = uHeat[int(v.x)];
+  gl_PointSize = uDot * (.5 + .5 * heat);
+  vMark = vec2(0., clamp(heat * 1.1 - v.y, 0., .55));
+}`;
+
+  function specks(gl, stride, data, usage) {
+    const vao = gl.createVertexArray(), buffer = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    for (let i = 0; i < 3 && i * 8 < stride; i++) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 2, gl.FLOAT, false, stride, i * 8); }
+    return { vao, buffer };
+  }
+
+  function blank(gl) {
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.clearColor(10 / 255, 10 / 255, 10 / 255, 1);
+  }
+
+  /** The pointer over `area`, in CSS pixels of the canvas. */
+  function pointer(area, canvas) {
+    const hand = { x: 0, y: 0, on: 0 };
+    area.addEventListener("pointermove", (event) => {
+      const r = canvas.getBoundingClientRect();
+      hand.x = event.clientX - r.left;
+      hand.y = event.clientY - r.top;
+      hand.on = 1;
+    }, { passive: true });
+    for (const gone of ["pointerleave", "pointercancel"]) area.addEventListener(gone, () => { hand.on = 0; });
+    return hand;
+  }
+
+  function trafficExhibit(stage, canvas, wasm) {
+    const sheet = canvas.parentElement;
+    const scroll = stage.querySelector(".chart-scroll");
+    scroll.scrollLeft = (scroll.scrollWidth - scroll.clientWidth) / 2;
+
+    const wires = [...stage.querySelectorAll("path[data-from]")];
+    const nodes = [...stage.querySelectorAll("[data-node]")];
+    const fed = new Set(wires.map((w) => w.dataset.to));
+    const lines = [], points = [];
+    for (const wire of wires) {
+      const corners = wire.getAttribute("d").slice(1).split("L").map((p) => p.split(" ").map(Number));
+      let length = 0;
+      corners.forEach((p, i) => { if (i) length += Math.hypot(p[0] - corners[i - 1][0], p[1] - corners[i - 1][1]); });
+      lines.push({ first: points.length, count: corners.length, from: +wire.dataset.from, to: +wire.dataset.to, ink: wire.classList.contains("is-refused") ? 1 : 0, entry: fed.has(wire.dataset.from) ? 0 : 1, length });
+      points.push(...corners);
+    }
+    const crew = wasm.harbor_crew(), packets = Math.max(3, Math.min(9, Math.round(wires.length / 2.4)));
+    const count = crew * packets, moteBytes = wasm.harbor_mote_bytes();
+    const alloc = (bytes) => { const p = wasm.blood_alloc(bytes, 16); if (!p) throw new Error("wasm allocator failed"); return p; };
+    const linePtr = alloc(wasm.harbor_line_bytes() * lines.length), pointPtr = alloc(8 * points.length);
+    const heatPtr = alloc(4 * nodes.length), motePtr = alloc(moteBytes * count);
+    const view = new DataView(wasm.memory.buffer);
+    lines.forEach((l, i) => {
+      const at = linePtr + i * wasm.harbor_line_bytes();
+      [l.first, l.count, l.from, l.to].forEach((v, k) => view.setUint32(at + k * 4, v, true));
+      [l.ink, l.entry, l.length].forEach((v, k) => view.setFloat32(at + 16 + k * 4, v, true));
+    });
+    new Float32Array(wasm.memory.buffer, pointPtr, points.length * 2).set(points.flat());
+    new Float32Array(wasm.memory.buffer, heatPtr, nodes.length).fill(0);
+    wasm.harbor_embark(motePtr, count, linePtr, lines.length);
+
+    const hand = pointer(sheet, canvas);
+    const travel = (dt) => wasm.harbor_travel(motePtr, count, linePtr, lines.length, pointPtr, points.length, heatPtr, nodes.length, hand.x, hand.y, hand.on, dt);
+    for (let i = 0; i < 240; i++) travel(1 / 60);
+
+    // Pointing at a box brings its own lines forward; pressing it sends a request down one of them.
+    let turn = 0;
+    nodes.forEach((node) => {
+      const id = node.dataset.node;
+      const own = wires.filter((w) => w.dataset.from === id || w.dataset.to === id);
+      node.addEventListener("pointerenter", () => { for (const w of own) w.classList.add("is-near"); });
+      node.addEventListener("pointerleave", () => { for (const w of own) w.classList.remove("is-near"); });
+    });
+
+    const halo = nodes.flatMap((node, k) => {
+      const b = node.querySelector(".chart-box").getBBox(), out = [];
+      for (let ring = 0; ring < 2; ring++) {
+        const d = 4 + ring * 5, x0 = b.x - d, y0 = b.y - d, across = Math.round((b.width + 2 * d) / 5), down = Math.round((b.height + 2 * d) / 5);
+        const put = (i, j) => { if ((i + j + ring) % 2 === 0) out.push(x0 + (i * (b.width + 2 * d)) / across, y0 + (j * (b.height + 2 * d)) / down, k, ring * 0.55); };
+        for (let i = 0; i <= across; i++) { put(i, 0); put(i, down); }
+        for (let j = 1; j < down; j++) { put(0, j); put(across, j); }
+      }
+      return out;
+    });
+
+    const loop = run(stage, canvas, (gl) => {
+      const ink = link(gl, SPECKS, DOT), glow = link(gl, GLOW, DOT);
+      const moving = specks(gl, moteBytes, moteBytes * count, gl.DYNAMIC_DRAW), fixed = specks(gl, 16, new Float32Array(halo), gl.STATIC_DRAW);
+      blank(gl);
+      let dpr = 1;
+      return {
+        settle() {},
+        resize(_w, _h, ratio) { dpr = ratio; },
+        frame(dt) {
+          if (dt) travel(dt);
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.useProgram(glow.program);
+          gl.uniform2f(glow.at.uSheet, canvas.width / dpr, canvas.height / dpr);
+          gl.uniform1f(glow.at.uDot, 3 * dpr);
+          gl.uniform1fv(glow.at.uHeat, new Float32Array(wasm.memory.buffer, heatPtr, nodes.length));
+          gl.bindVertexArray(fixed.vao);
+          gl.drawArrays(gl.POINTS, 0, halo.length / 4);
+          gl.useProgram(ink.program);
+          gl.uniform2f(ink.at.uSheet, canvas.width / dpr, canvas.height / dpr);
+          gl.uniform1f(ink.at.uDot, 2.5 * dpr);
+          gl.uniform1f(ink.at.uTrail, 0.03);
+          gl.bindVertexArray(moving.vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, moving.buffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(wasm.memory.buffer, motePtr, moteBytes * count));
+          gl.drawArraysInstanced(gl.POINTS, 0, count, 3);
+        },
+      };
+    });
+    if (!loop) return;
+    stage.querySelector(".chart-hint").hidden = false;
+    for (const node of nodes) {
+      const id = node.dataset.node;
+      if (!wires.some((w) => w.dataset.from === id)) continue;
+      node.classList.add("can-send");
+      node.addEventListener("click", () => { wasm.harbor_send(motePtr, count, linePtr, lines.length, turn++ % packets, +id); });
+    }
+  }
+
+  // ── the memory plot ───────────────────────────────────────────────────────
+
+  function holdExhibit(stage, canvas, wasm) {
+    const PITCH = 5, DOT_SIZE = 4;
+    const piles = [...stage.querySelectorAll("[data-dots]")];
+    const count = piles.reduce((sum, p) => sum + Number(p.dataset.dots), 0);
+    const bytes = wasm.harbor_dot_bytes(), ptr = wasm.blood_alloc(bytes * count, 16);
+    if (!ptr) throw new Error("wasm allocator failed");
+    const wide = bytes / 4, dots = () => new Float32Array(wasm.memory.buffer, ptr, wide * count);
+    dots().fill(0);
+    // Every dot goes to the place of its twin in the still drawing.
+    const aim = (fresh) => {
+      const to = dots(), base = canvas.getBoundingClientRect();
+      let i = 0;
+      for (const pile of piles) {
+        const r = pile.getBoundingClientRect(), across = Math.floor(r.width / PITCH);
+        const x0 = Math.round(r.left - base.left), y0 = Math.round(r.bottom - base.top);
+        for (let k = 0; k < Number(pile.dataset.dots); k++, i++) {
+          const row = Math.floor(k / across), at = i * wide;
+          to[at + 6] = x0 + (k % across) * PITCH + DOT_SIZE / 2;
+          to[at + 7] = y0 - (row + 1) * PITCH + DOT_SIZE / 2;
+          to[at + 9] = y0 - r.height;
+          if (fresh) to[at + 8] = 0.15 + k * 0.0021;
+        }
+      }
+    };
+    aim(true);
+    const hand = pointer(canvas.parentElement, canvas);
+    run(stage, canvas, (gl) => {
+      const ink = link(gl, SPECKS, DOT);
+      const cargo = specks(gl, bytes, bytes * count, gl.DYNAMIC_DRAW);
+      blank(gl);
+      let dpr = 1;
+      return {
+        settle() {},
+        resize(_w, _h, ratio) { dpr = ratio; aim(false); },
+        frame(dt) {
+          wasm.harbor_stow(ptr, count, hand.x, hand.y, hand.on, dt);
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.useProgram(ink.program);
+          gl.uniform2f(ink.at.uSheet, canvas.width / dpr, canvas.height / dpr);
+          gl.uniform1f(ink.at.uDot, DOT_SIZE * dpr);
+          gl.uniform1f(ink.at.uTrail, 0);
+          gl.bindVertexArray(cargo.vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, cargo.buffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, dots());
+          gl.drawArraysInstanced(gl.POINTS, 0, count, 1);
+        },
+      };
+    });
+  }
+
   // ── start ─────────────────────────────────────────────────────────────────
+
+  const EXHIBITS = { hero: shipExhibit, deploy: shipExhibit, gates: gateExhibit, traffic: trafficExhibit, hold: holdExhibit };
 
   async function start() {
     const response = await fetch(document.body.dataset.harbor || "/wasm/harbor.wasm");
@@ -601,7 +813,7 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
     for (const stage of stages) {
       const canvas = stage.querySelector("canvas");
       try {
-        (stage.dataset.exhibit === "gates" ? gateExhibit : shipExhibit)(stage, canvas, instance.exports);
+        EXHIBITS[stage.dataset.exhibit](stage, canvas, instance.exports);
       } catch (error) {
         console.warn("vessel exhibit unavailable:", error);
       }

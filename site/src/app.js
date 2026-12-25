@@ -147,6 +147,20 @@
     select(Math.max(0, tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true")), false);
   }
 
+  // ── comparison: one rival at a time ───────────────────────────────────────
+
+  for (const versus of document.querySelectorAll("[data-versus]")) {
+    const buttons = [...versus.querySelectorAll("[data-rival]")];
+    const show = (rival) => {
+      versus.dataset.versus = rival;
+      for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.rival === rival));
+    };
+    for (const button of buttons) button.addEventListener("click", () => show(button.dataset.rival));
+    versus.querySelector(".versus-pick").hidden = false;
+    // Five columns do not fit a phone.
+    if (matchMedia("(max-width: 700px)").matches) show(buttons[1].dataset.rival);
+  }
+
   // ── docs filter ───────────────────────────────────────────────────────────
 
   const filters = document.querySelectorAll("[data-doc-filter]");
