@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Updates without a gap, with real containers and constant traffic.
-# Needs Docker with Compose, curl and python3. Uses 127.0.0.1:$PORT, the port after it and the container name
-# vessel-proxy, so do not run it on a server that already uses Vessel's proxy.
+# Needs Docker with Compose, curl and python3. Uses 127.0.0.1:$PORT and the port after it, and private ports
+# from 20001, so do not run it on a server that already uses Vessel's proxy.
 set -euo pipefail
 
 BIN="$(readlink -f "${1:-dist/vessel}")"
@@ -17,16 +17,13 @@ V=("$BIN" --db "$TMP/vessel.db" --state-dir "$STATE")
 DAEMON_PID=""
 LOAD_PID=""
 
-if docker inspect vessel-proxy >/dev/null 2>&1; then
-  echo "e2e-gapless: a vessel-proxy container already exists here; not touching it" >&2
-  exit 1
-fi
+PROXY_PID=""
 
 cleanup() {
   touch "$TMP/stop"
   [ -z "$DAEMON_PID" ] || kill "$DAEMON_PID" 2>/dev/null || true
   [ -z "$LOAD_PID" ] || wait "$LOAD_PID" 2>/dev/null || true
-  docker rm -f vessel-proxy >/dev/null 2>&1 || true
+  [ -z "$PROXY_PID" ] || kill "$PROXY_PID" 2>/dev/null || true
   docker ps -aq --filter label=vessel.project=e2egap | xargs -r docker rm -f >/dev/null 2>&1 || true
   docker network rm vessel-e2egap-staging >/dev/null 2>&1 || true
   rm -rf "$TMP"
@@ -36,7 +33,7 @@ trap cleanup EXIT
 fail() {
   echo "e2e-gapless: FAIL: $*" >&2
   docker ps -a >&2 || true
-  docker logs --tail 20 vessel-proxy >&2 2>&1 || true
+  [ ! -f "$TMP/proxy.log" ] || cat "$TMP/proxy.log" >&2
   [ ! -f "$TMP/daemon.log" ] || cat "$TMP/daemon.log" >&2
   exit 1
 }
@@ -124,6 +121,10 @@ docker rm -f vessel-e2egap-staging-crash >/dev/null 2>&1 || true
 ok "readiness of internal workloads, and a crash right after the start"
 
 # 2. The first deploy with the proxy hands the port over: one short gap, which is measured.
+if "${V[@]}" proxy enable >/dev/null; then fail "proxy enable must refuse without a running proxy"; fi
+"$BIN" proxy run --state-dir "$STATE" >"$TMP/proxy.log" 2>&1 &
+PROXY_PID=$!
+for _ in $(seq 1 100); do grep -q 'proxy ready' "$TMP/proxy.log" && break; sleep 0.05; done
 "${V[@]}" proxy enable >/dev/null || fail "proxy enable"
 load_start
 deploy "$V1" >/dev/null || fail "hand-over deploy"
@@ -191,24 +192,22 @@ serves vessel-e2egap-staging-web-r8 "crash before the switch"
 case "$("${V[@]}" job get "$JOB")" in *interrupted*) ;; *) fail "the cut job is not marked" ;; esac
 kill "$DAEMON_PID"; wait "$DAEMON_PID" 2>/dev/null || true; DAEMON_PID=""
 
-# 7. Docker restarts: ports and routing come back without Vessel.
+# 7. Docker restarts: ports and routing come back without the daemon.
 if [ -n "${RESTART_DOCKER:-}" ]; then
   $RESTART_DOCKER
   BACK=""
   for _ in $(seq 1 60); do if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$PORT/health"; then BACK=1; break; fi; sleep 1; done
   [ -n "$BACK" ] || fail "the app did not come back after a Docker restart"
-  ok "back after a Docker restart, without Vessel"
+  ok "back after a Docker restart, without the daemon"
 fi
 
 # 8. Off again.
 "${V[@]}" proxy disable >/dev/null || fail "proxy disable"
 deploy "$V1" >/dev/null || fail "deploy after disable"
 serves vessel-e2egap-staging-web "after disable"
-"${V[@]}" proxy disable >/dev/null || fail "second proxy disable"
-docker inspect vessel-proxy >/dev/null 2>&1 || fail "the proxy went away while the second app still used it"
 "${V[@]}" deploy other --server here --project e2egap --env staging --image "$V1" >/dev/null || fail "second app after disable"
-"${V[@]}" proxy disable >/dev/null || fail "third proxy disable"
-if docker inspect vessel-proxy >/dev/null 2>&1; then fail "the proxy container is still there"; fi
+case "$("${V[@]}" proxy status)" in *'"apps":[]'*) ;; *) fail "the proxy still has apps: $("${V[@]}" proxy status)" ;; esac
+kill "$PROXY_PID"; wait "$PROXY_PID" 2>/dev/null || true; PROXY_PID=""
 curl -fsS -o /dev/null "http://127.0.0.1:$PORT/health" || fail "the app does not answer without the proxy"
-ok "proxy disabled and removed"
+ok "proxy disabled and stopped"
 echo "e2e-gapless: ALL OK"

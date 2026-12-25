@@ -28,7 +28,8 @@
 | `routes list` | Show route records | yes | observer+ |
 | `deploy` | Deploy an image to an existing placement | yes | deployment_agent (non-prod), production_ci, administrator |
 | `rollback` | Restore a prior release (dry-run or real) | yes | same as `deploy` |
-| `proxy enable`, `disable`, `status` | Caddy in front of apps, for updates without a gap | yes | local only |
+| `proxy run` | The proxy process, for updates without a gap | no | local only |
+| `proxy enable`, `disable`, `status` | Let deploys use the proxy, or show what it serves | yes | local only |
 | `job get` | Show one job with stage/result/output | yes | observer+ |
 | `logs` | Recent jobs (with outputs) for a workload | yes | observer+ |
 | `history` | Releases for a workload, newest first | yes | observer+ |
@@ -168,16 +169,20 @@ Validates the target release and either returns a dry-run plan (`dry_run: true`,
 - A failed rollback prints `state: "failed"`, `stage: "readiness"`/`"compose-up"` and exits `1`; the active release stays unchanged (compensation runs the current active Compose file).
 - `--dry-run` does not write the DB or run Docker.
 
+### `vessel proxy run [--state-dir DIR]`
+
+The proxy process for updates without a gap. Runs until it is stopped, opens no database, prints `{"ok":true,"message":"proxy ready",...}` when it listens, and exits 2 when it cannot start. Run it as a service; see [Updates without a gap](deployment.md#updates-without-a-gap).
+
 ### `vessel proxy enable [--state-dir DIR]` / `vessel proxy disable` / `vessel proxy status`
 
-Runs Caddy in front of apps so that updates have no gap; see [Updates without a gap](deployment.md#updates-without-a-gap). `--state-dir` must be absolute and the one the daemon uses. All three print:
+`enable` lets later deploys use the running proxy. `--state-dir` must be absolute and the same for the daemon, the proxy and this command. All three print:
 
 ```json
-{"enabled":true,"dir":"/var/lib/vessel/data/proxy",
+{"enabled":true,"dir":"/var/lib/vessel/state/proxy",
  "apps":[{"target":"hel-1/shop/production/api","release":12,"listen_port":8080,"upstream_port":20012}]}
 ```
 
-`apps` are the releases that traffic goes to through the proxy. `disable` affects later deploys and removes the container once `apps` is empty. Not available over RPC.
+`apps` are the releases that traffic goes to through the proxy. `disable` affects later deploys; stop the service once `apps` is empty. Not available over RPC.
 
 ### `vessel job get JOB_ID`
 
@@ -239,7 +244,7 @@ Prints usage text (no database touched).
 |---|---|---|
 | `--db PATH` | all DB commands, `daemon` | SQLite control DB path (default `.vessel/vessel.db`) |
 | `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
-| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy enable` | release Compose file root (default `.vessel/data`) |
+| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable` | release Compose file root (default `.vessel/data`) |
 | `--server ALIAS` | `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list` | server alias / destination |
 | `--project NAME` | `deploy`, `rollback`, `logs`, `history`, `routes list` | project disambiguation / filter |
 | `--env ENV` | `deploy`, `rollback`, `logs`, `history` | environment (default `production`) |

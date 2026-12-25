@@ -41,7 +41,7 @@ curl -fsS http://127.0.0.1:<host_port><readiness>
 
 Notes:
 - The top-level Compose project name is `vessel-<project>-<environment>`, so different release files recreate the same containers/network/volumes.
-- A release behind the [proxy](deployment.md#updates-without-a-gap) has its own container, `vessel-<project>-<environment>-<workload>-r<id>`, and starting its file does not move traffic. To move it by hand, start the file, change the `dial` port in `<state-dir>/proxy/config/caddy.json` to the port in that file, and run `docker exec vessel-proxy caddy reload --config /etc/vessel-proxy/caddy.json --address unix//run/vessel-admin.sock`. Vessel writes that file again at its next deploy.
+- A release behind the [proxy](deployment.md#updates-without-a-gap) has its own container, `vessel-<project>-<environment>-<workload>-r<id>`, and starting its file does not move traffic. To move it by hand, start the file, set `upstream` in `<state-dir>/proxy/routes.json` to the port in that file, and run `curl --unix-socket <state-dir>/proxy/control.sock http://proxy/reload`. Vessel writes that file again at its next deploy.
 - A rollback restores image and configuration references only; it does not undo database or volume data changes. Restore data from backups or run a reviewed migration instead.
 - Readiness failures can leave an unhealthy container running; bring the previous release's Compose file back up as above and inspect `docker logs`.
 

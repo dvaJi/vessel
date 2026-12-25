@@ -408,9 +408,9 @@ pub fn remove_idle(rel: vessel.store.ReleaseRow, owner: str, run: (vessel.exec.R
 /// Starts `next` and makes it the active release, or puts everything back as it was. Used by deploys
 /// and rollbacks; `up_stage` is the name they give the start in the job.
 ///
-/// With a proxied `next` the old container keeps serving until Caddy has moved the traffic, so a
+/// With a proxied `next` the old container keeps serving until the proxy has moved the traffic, so a
 /// failure only removes the new one. The exception is an old container that still publishes the stable
-/// port itself: Caddy can take the port only after it is gone, which is one short gap.
+/// port itself: the proxy can take the port only after it is gone, which is one short gap.
 priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, up_stage: str, before: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.deploy.Rollout needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let owner: str = vessel.deploy.lease_owner(work.principal.clone(), work.job_id)
     defer vessel.proxy.unlock(owner.clone())
@@ -433,14 +433,14 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
 
     if beside {
         let dir: str = vessel.store.get_meta(vessel.proxy.DIR_KEY.clone())?
-        let res: vessel.exec.RunResult = run(vessel.exec.compose_up(vessel.proxy.compose_file(dir)))
+        let res: vessel.exec.RunResult = run(vessel.proxy.ping(dir))
         if !res.ok {
             log.push_str("proxy: ${vessel.deploy.step_line(res.clone())}\n")
             stage = "proxy"
-            message = "the proxy does not start: ${vessel.deploy.step_error(res.clone())}"
+            message = "the proxy does not answer: ${vessel.deploy.step_error(res.clone())}"
         }
     } else if old_proxied {
-        // The new container publishes the stable port, so Caddy has to let go of it first.
+        // The new container publishes the stable port, so the proxy has to let go of it first.
         vessel.proxy.lock(owner.clone())?
         old = vessel.deploy.serving(next.clone())?
         proxy_moved = true
@@ -758,7 +758,7 @@ priv fn is_active(id: i64) -> bool needs { sql.Db } fails { vessel.err.VError } 
 }
 
 /// Undoes a rollout that stopped half way when a proxied release is involved: removes the new
-/// container, lets Caddy follow the database again and starts the active release. Returns whether the
+/// container, lets the proxy follow the database again and starts the active release. Returns whether the
 /// active release is certainly back. Without a proxied release nobody can tell whose container runs.
 priv fn put_back(id: i64, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     try {

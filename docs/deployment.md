@@ -195,14 +195,36 @@ sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHE
 
 ## Updates without a gap
 
-By default a deploy replaces the container: Compose stops the old one and starts the new one, and requests in between fail. With the proxy enabled, an app that allows it is updated with no such gap:
+By default a deploy replaces the container: Compose stops the old one and starts the new one, and requests in between fail. With the proxy, an app that allows it is updated with no such gap. The proxy is part of the `vessel` binary and runs as its own service, next to the daemon and as the same user:
 
-```bash
-vessel --db /var/lib/vessel/vessel.db proxy enable --state-dir /var/lib/vessel/data
-vessel --db /var/lib/vessel/vessel.db proxy status
+```ini
+# /etc/systemd/system/vessel-proxy.service
+[Unit]
+Description=Vessel proxy
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/vessel proxy run --state-dir /var/lib/vessel/state
+User=vessel
+Group=vessel
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vessel/state
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-Use the daemon's own database and state directory. The command starts one container, `vessel-proxy`: Caddy 2.11.9, pinned by digest. Nothing changes for an app until its next deploy, and **nothing changes in Cloudflare**: `cloudflared` keeps using the same `127.0.0.1:<host_port>`. Caddy listens there, and each release gets a private port behind it.
+```bash
+sudo systemctl enable --now vessel-proxy
+sudo -u vessel vessel --db /var/lib/vessel/vessel.db proxy enable --state-dir /var/lib/vessel/state
+sudo -u vessel vessel --db /var/lib/vessel/vessel.db proxy status
+```
+
+Use the daemon's own database and state directory. Nothing changes for an app until its next deploy, and **nothing changes in Cloudflare**: `cloudflared` keeps using the same `127.0.0.1:<host_port>`. The proxy listens there, and each release gets a private port behind it. A `host_port` below 1024 also needs `AmbientCapabilities=CAP_NET_BIND_SERVICE` in the unit.
 
 **Which apps.** A workload with at least one route, no `volume`, `replicas` of 1, and no `"update": "recreate"`. For a short time two copies of it run at once, and they need the memory for it. Set `"update": "recreate"` when that is not safe, for example when the app also runs scheduled jobs or migrations at its start.
 
@@ -210,7 +232,7 @@ Use the daemon's own database and state directory. The command starts one contai
 
 1. Start the new container on its private port. The old one keeps serving.
 2. Check it: the `readiness` path must answer, for up to about 30 seconds. Without `readiness`, any HTTP answer counts, and the container must then stay up for 3 seconds. Set `readiness`; it is the better check.
-3. Reload Caddy with the new port and ask the app once more through the stable port.
+3. Tell the proxy the new port and ask the app once more through the stable port. Open requests stay where they are; the next request goes to the new release, also on a connection that was open before.
 4. Record the new release as active.
 5. Wait 10 seconds for open requests, then stop and remove the old container.
 
@@ -218,23 +240,34 @@ If a step before 4 fails, the new container is removed and the old one was never
 
 **What to know:**
 
-- **The first deploy after `proxy enable` has one short gap** for each app. The old container still holds the stable port, so it must stop before Caddy can listen there. The same goes for a rollback to a release from before the proxy.
+- **The first deploy after `proxy enable` has one short gap** for each app. The old container still holds the stable port, so it must stop before the proxy can listen there. The same goes for a rollback to a release from before the proxy.
 - Requests that take longer than the 10 seconds, and WebSockets to the old release, end when its container stops. Clients have to connect again.
 - The promise is for traffic through the route. Other containers find the app by its name on the Docker network and can reach either copy during the update.
-- Caddy does not need the daemon. After a restart of Docker or of the server it comes back with the same configuration, from `<state-dir>/proxy/config/caddy.json`. If it stops, every app behind it is unreachable until it runs again.
-- Its admin interface is a socket inside the container, not a network port. The container has no Docker socket and only two capabilities. It passes the forwarding headers from `cloudflared` on unchanged.
-- It takes about 44 MB of memory (PSS, one app, measured with the same Caddy version outside a container).
+- The proxy does not need the daemon or Docker. It starts with the routes in `<state-dir>/proxy/routes.json`. If it stops, every app behind it is unreachable until it runs again, so let systemd restart it.
+- **Restarting the proxy cuts open connections**, for example to use a new version of it. After you replace the `vessel` binary the old proxy keeps running, and it only has to restart when the proxy itself changed.
+- It listens on `127.0.0.1` only and does no HTTPS. It is written for `cloudflared` in front of it, not for the open internet. It speaks HTTP/1.1, WebSocket included, but not HTTP/2, so gRPC does not work through it.
+- It is commanded through `<state-dir>/proxy/control.sock`, which only its own user and root can open. It passes every byte of a request on unchanged, forwarding headers included.
+- It takes about 4 MB of memory.
 - Every app on a server needs its own `host_port`, also across projects and environments. A deploy that wants a port another app serves is refused.
 - Ports 20000–29999 on loopback are for releases. Do not use them for other services.
 - If the daemon dies during an update, its next start puts traffic back on the active release and removes the other container.
 
-**Turning it off:** `vessel proxy disable`, deploy each app that `proxy status` still lists, then run `vessel proxy disable` again to remove the container.
+**Turning it off:** `vessel proxy disable`, deploy each app that `proxy status` still lists, then stop the service.
 
 ## Ingress and proxy choice
 
-`cloudflared` maps hostnames to loopback ports, and Cloudflare Access sits in front of `access` routes. The proxy is optional and only moves traffic between two releases of one app; it does no TLS and no routing by hostname. Without it there is one process less, and updates have a gap.
+`cloudflared` maps hostnames to loopback ports, and Cloudflare Access sits in front of `access` routes. The proxy is optional and only moves traffic between two releases of one app. Without it there is one process less, and updates have a gap.
 
-Caddy was chosen over Traefik because it takes one JSON document and swaps it atomically, and needs neither the Docker socket nor labels. Nginx and HAProxy would work with static files and reload signals, but give no clear answer on whether a new configuration was accepted.
+The proxy is Vessel's own, written in Blood like the rest. It can be small because it needs no HTTPS, no hostnames and no configuration language. We first built this with Caddy and compared both on one laptop on 25 December 2026, with the same app behind them, 32 connections and a very short answer:
+
+| | Vessel proxy | Caddy 2.11.9 |
+|---|---:|---:|
+| Memory after the load (PSS) | 4.2 MB | 36 MB |
+| Requests per second | about 42,000 | about 18,000 |
+| Processor time per request | 20 µs | 124 µs |
+| Time added to one request (median) | about 0.03 ms | about 0.12 ms |
+
+Caddy does far more, and is proven on the open internet, which this proxy is not. `scripts/e2e-relay.py` tests the proxy with 35 checks of unusual clients and apps, and `scripts/e2e-gapless.sh` tests whole deploys under constant traffic.
 
 ## Current automation boundaries
 

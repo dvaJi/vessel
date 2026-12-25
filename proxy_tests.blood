@@ -78,8 +78,8 @@ priv fn active(workload: str) -> i64 needs { sql.Db } fails { vessel.err.VError 
     vessel.store.get_placement("hel-1", "shop", "production", workload.clone())?.map({ move p => p.active_release }) ?? -1i64
 }
 
-priv fn caddy() -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_text("/state/proxy/config/caddy.json") ?? ""
+priv fn routes() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("/state/proxy/routes.json") ?? ""
 }
 
 test "a proxied update starts the new release, moves traffic, then stops the old one" {
@@ -88,8 +88,8 @@ test "a proxied update starts the new release, moves traffic, then stops the old
         enable()?
         let first: Vec<str> = []
         assert deploy("api", mut first, "")?.state == "done"
-        assert caddy().contains(r#""listen":["127.0.0.1:8080"]"#)
-        assert caddy().contains(r#""dial":"127.0.0.1:20001""#)
+        assert routes().contains(r#""listen":8080"#)
+        assert routes().contains(r#""upstream":20001"#)
 
         let calls: Vec<str> = []
         let job = deploy("api", mut calls, "")?
@@ -97,11 +97,11 @@ test "a proxied update starts the new release, moves traffic, then stops the old
         assert active("api")? == 2i64
         let up: u64 = at(calls, "releases/2/compose.yaml up")?
         let ready: u64 = at(calls, "http://127.0.0.1:20002/health")?
-        let switched: u64 = at(calls, "caddy reload")?
+        let switched: u64 = at(calls, "/reload")?
         let through: u64 = at(calls, "http://127.0.0.1:8080/health")?
         let stopped: u64 = at(calls, "releases/1/compose.yaml rm --stop --force api-r1")?
         assert up < ready && ready < switched && switched < through && through < stopped
-        assert caddy().contains("20002") && !caddy().contains("20001")
+        assert routes().contains("20002") && !routes().contains("20001")
 
         let text: str = std.sys.Fs.read_text("/state/releases/2/compose.yaml") ?? ""
         assert text.contains("  api-r2:\n")
@@ -120,14 +120,14 @@ test "a failure before the switch or at it leaves the old container alone" {
         let stages: Vec<str> = ["pull", "up", "readiness", "switch", "switch", "proxy"]
         for i in 0..stages.len() {
             let id: u64 = i + 2u64
-            let broken: Vec<str> = ["compose.yaml pull", "releases/${id}/compose.yaml up", "2000${id}/health", "caddy reload", "8080/health", "proxy/compose.yaml up"]
+            let broken: Vec<str> = ["compose.yaml pull", "releases/${id}/compose.yaml up", "2000${id}/health", "/reload", "8080/health", "/status"]
             let calls: Vec<str> = []
             let job = deploy("api", mut calls, broken[i].clone())?
             assert job.state == "failed"
             assert job.stage == stages[i]
             assert !ran(calls, "releases/1/compose.yaml")
             assert active("api")? == 1i64
-            assert caddy().contains("20001") && !caddy().contains("2000${id}")
+            assert routes().contains("20001") && !routes().contains("2000${id}")
             assert ran(calls, "rm --stop --force api-r${id}") == (i > 0u64)
         }
     }
@@ -138,11 +138,11 @@ test "the first proxied update takes the port over from the old container, or gi
         apply(manifest("", "/health"))?
         let before: Vec<str> = []
         assert deploy("api", mut before, "")?.state == "done"
-        assert !ran(before, "caddy")
+        assert !ran(before, "--unix-socket")
         enable()?
 
         let failing: Vec<str> = []
-        assert deploy("api", mut failing, "caddy reload")?.stage == "switch"
+        assert deploy("api", mut failing, "/reload")?.stage == "switch"
         assert at(failing, "releases/2/compose.yaml rm")? < at(failing, "releases/1/compose.yaml up")?
         assert active("api")? == 1i64
 
@@ -150,16 +150,16 @@ test "the first proxied update takes the port over from the old container, or gi
         assert deploy("api", mut calls, "")?.state == "done"
         let ready: u64 = at(calls, "20003/health")?
         let gone: u64 = at(calls, "releases/1/compose.yaml rm --stop --force api")?
-        assert ready < gone && gone < at(calls, "caddy reload")?
+        assert ready < gone && gone < at(calls, "/reload")?
         assert active("api")? == 3i64
 
-        // Back to the release from before the proxy: Caddy lets go of the port before Docker takes it.
+        // Back to the release from before the proxy: the proxy lets go of the port before Docker takes it.
         let back: Vec<str> = []
         let req = vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "api", to_release: 1i64 }
         assert vessel.deploy.rollback(req, "op", "administrator", { spec => fake(mut back, "", spec) })?.state == "done"
-        assert at(back, "caddy reload")? < at(back, "releases/1/compose.yaml up")?
+        assert at(back, "/reload")? < at(back, "releases/1/compose.yaml up")?
         assert at(back, "rm --stop --force api-r3")? < at(back, "releases/1/compose.yaml up")?
-        assert !caddy().contains("8080")
+        assert !routes().contains("8080")
         assert active("api")? == 1i64
     }
 }
@@ -206,7 +206,7 @@ test "without readiness a container has to stay up, and answer when traffic move
         assert looping.output.contains("restarted right after")
         enable()?
         let silent: Vec<str> = []
-        assert deploy("api", mut silent, "curl -sS")?.output.contains("did not answer HTTP")
+        assert deploy("api", mut silent, "curl -sS -o")?.output.contains("did not answer HTTP")
     }
 }
 
@@ -235,7 +235,7 @@ test "after a crash the active release serves and the other container goes" {
         assert vessel.deploy.recover_interrupted({ spec => fake(mut calls, "", spec) })? == 1u64
         assert ran(calls, "rm --stop --force api-r2")
         assert !ran(calls, "rm --stop --force api-r1")
-        assert caddy().contains("20001")
+        assert routes().contains("20001")
         assert vessel.store.get_placement("hel-1", "shop", "production", "api")?.map({ move p => p.status.clone() }) == Option.Some("deployed")
         assert vessel.store.get_job(cut.job_id)?.map({ move j => j.state.clone() }) == Option.Some("failed")
 
@@ -300,24 +300,23 @@ test "a private port steps over ports that a manifest names" {
     }
 }
 
-test "the proxy needs an absolute directory and goes only when nothing uses it" {
+test "the proxy needs an absolute directory and a running process" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
         apply(manifest("", "/health"))?
         let calls: Vec<str> = []
-        let relative: bool = try {
-            let _ = vessel.proxy.enable(".vessel/data", { spec => fake(mut calls, "", spec) })?
-            true
-        } catch { _ => false }
-        assert !relative
+        for bad in [".vessel/data", "/state"] {
+            let on: bool = try {
+                let _ = vessel.proxy.enable(bad.clone(), { spec => fake(mut calls, "/status", spec) })?
+                true
+            } catch { _ => false }
+            assert !on && !vessel.proxy.enabled()?
+        }
         enable()?
         assert deploy("api", mut calls, "")?.state == "done"
-        let off: Vec<str> = []
-        assert vessel.proxy.disable({ spec => fake(mut off, "", spec) })?.apps.len() == 1u64
-        assert !ran(off, "rm --stop")
-        let direct: Vec<str> = []
-        assert deploy("api", mut direct, "")?.state == "done"
-        assert vessel.proxy.disable({ spec => fake(mut off, "", spec) })?.apps.len() == 0u64
-        assert ran(off, "proxy/compose.yaml rm --stop --force proxy")
+        assert vessel.proxy.disable()?.apps.len() == 1u64
+        assert deploy("api", mut calls, "")?.state == "done"
+        assert vessel.proxy.status()?.apps.len() == 0u64
+        assert !routes().contains("8080")
     }
 }
 
@@ -339,7 +338,7 @@ test "an app cannot take the stable port, and so the traffic, of another one" {
         let early = vessel.deploy.prepare_deploy(staging.clone(), "bot", "deployment_agent", "/state")?
         let first: Vec<str> = []
         assert deploy("api", mut first, "")?.state == "done"
-        let before: str = caddy()
+        let before: str = routes()
 
         let calls: Vec<str> = []
         match early.work.clone() {
@@ -347,7 +346,7 @@ test "an app cannot take the stable port, and so the traffic, of another one" {
             Option.None => assert false,
         }
         assert vessel.store.get_job(early.job.id)?.map({ move j => j.state.clone() }) == Option.Some("failed")
-        assert caddy() == before
+        assert routes() == before
         assert !ran(calls, "releases/2/")
         assert ran(calls, "releases/1/compose.yaml rm --stop --force api-r1")
 
@@ -405,8 +404,8 @@ test "a new container that is gone at the switch never gets the traffic" {
             },
         )?
         assert job.stage == "switch"
-        assert !ran(calls, "caddy reload")
+        assert !ran(calls, "/reload")
         assert active("api")? == 1i64
-        assert caddy().contains("20001")
+        assert routes().contains("20001")
     }
 }
