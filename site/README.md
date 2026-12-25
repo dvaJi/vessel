@@ -77,9 +77,9 @@ The `Deploy site` workflow runs on pushes to `master` that touch `site/**`, `doc
 
 `site/wrangler.toml` configures:
 
-- Assets-only Worker `vesselops-site` from `./dist`, `compatibility_date = "2026-12-24"`, `not_found_handling = "404-page"` (serves `404.html` with a 404 status).
+- Assets-only Worker `vesselops-site` from `./dist`, `compatibility_date = "2026-12-24"`, `not_found_handling = "404-page"` (serves `404.html` with a 404 status), and `html_handling = "none"` so flat `.html` and directory index URLs are served directly without Cloudflare's pretty-URL 307 redirects. `_redirects` rewrites `/` to `/index.html` and `/docs/` to `/docs/index.html` with status 200, plus 302/301 redirects for `/agents`, `/llms`, `/install`, and `/docs`.
 - Zone routes `vesselops.dev/*` and `www.vesselops.dev/*` in zone `vesselops.dev`, with `workers_dev = false`. No Custom Domain is declared, so the existing proxied apex/www CNAMEs to the Cloudflare Tunnel stay intact as a fallback if the Worker is removed. Worker routes intercept matching requests before the origin.
-- Workers Static Assets applies `dist/_headers` (CSP, cache-control, content types for raw markdown, `llms*.txt`, `agents.md`, `install.sh`, and `X-Vessel-Site: worker`) and `dist/_redirects` (`/agents`, `/llms`, `/install`).
+- Workers Static Assets applies `dist/_headers` (CSP, cache-control, content types for raw markdown, `llms*.txt`, `agents.md`, `install.sh`, and `X-Vessel-Site: worker`) and `dist/_redirects` (rewrites and short redirects).
 
 Required repository secrets (Settings → Secrets and variables → Actions):
 

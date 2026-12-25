@@ -339,6 +339,9 @@ describe("public assets and deployment config", () => {
     expect(redirects).toContain("/agents /agents.md 302");
     expect(redirects).toContain("/llms /llms.txt 302");
     expect(redirects).toContain("/install /install.sh 302");
+    expect(redirects).toContain("/docs /docs/ 301");
+    expect(redirects).toContain("/ /index.html 200");
+    expect(redirects).toContain("/docs/ /docs/index.html 200");
   });
 
   test("fonts, wasm, og image and blood source have valid signatures", () => {

@@ -18,11 +18,7 @@
   Content-Type: text/plain; charset=utf-8
 /agent-brief.txt
   Content-Type: text/plain; charset=utf-8
-/agents.md
-  Content-Type: text/markdown; charset=utf-8
 /install.sh
   Content-Type: text/x-shellscript; charset=utf-8
 /*.md
-  Content-Type: text/markdown; charset=utf-8
-/docs/*.md
   Content-Type: text/markdown; charset=utf-8

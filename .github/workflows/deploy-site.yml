@@ -79,16 +79,30 @@ jobs:
       - name: Smoke test Worker routes
         run: |
           set -euo pipefail
-          headers() {
-            curl -fsS --max-time 25 -D - -o /dev/null "$1" | tr -d '\r'
+          hdr="$(mktemp)"
+          trap 'rm -f "$hdr" "$hdr.clean"' EXIT
+
+          fetch_headers() {
+            curl -fsS --max-time 25 -D "$hdr" -o /dev/null "$1"
+            tr -d '\r' < "$hdr" > "$hdr.clean"
+            mv "$hdr.clean" "$hdr"
           }
           content_type() {
-            headers "$1" | awk -F': ' 'tolower($1)=="content-type"{print $2; exit}'
+            fetch_headers "$1"
+            awk -F': ' 'tolower($1)=="content-type"{print $2; exit}' "$hdr"
+          }
+          require_header() {
+            fetch_headers "$1"
+            if ! grep -qi "$2" "$hdr"; then
+              echo "::error::Missing header matching '$2' from $1"
+              cat "$hdr"
+              exit 1
+            fi
           }
 
           routed=0
           for attempt in 1 2 3 4 5 6 7 8; do
-            if headers "${SITE_URL}/" | grep -qi '^x-vessel-site: worker'; then
+            if fetch_headers "${SITE_URL}/" && grep -qi '^x-vessel-site: worker' "$hdr"; then
               routed=1
               break
             fi
@@ -100,15 +114,16 @@ jobs:
             exit 1
           fi
 
-          headers "${SITE_URL}/" | grep -qi '^content-security-policy:.*wasm-unsafe-eval'
-          headers "${SITE_URL}/docs/ui.html" | grep -qi '^content-type: text/html'
+          require_header "${SITE_URL}/" '^content-security-policy:.*wasm-unsafe-eval'
+          require_header "${SITE_URL}/docs/ui.html" '^content-type: text/html'
+          require_header "${SITE_URL}/" '^x-vessel-site: worker'
           test "$(content_type "${SITE_URL}/wasm/vessel-sim.wasm")" = "application/wasm"
           test "$(content_type "${SITE_URL}/install.sh")" = "text/x-shellscript; charset=utf-8"
           test "$(content_type "${SITE_URL}/agents.md")" = "text/markdown; charset=utf-8"
           test "$(content_type "${SITE_URL}/docs/ui.md")" = "text/markdown; charset=utf-8"
 
-          curl -fsS --max-time 25 "${SITE_URL}/llms.txt" | grep -q '^# Vessel$'
-          curl -fsS --max-time 25 "${SITE_URL}/llms.txt" | grep -q 'docs/ui.md'
-          curl -fsS --max-time 25 "${SITE_URL}/.well-known/vessel.json" | grep -q '"schema": "vessel.well-known/v1"'
+          curl -fsS --max-time 25 "${SITE_URL}/llms.txt" | grep '^# Vessel$' >/dev/null
+          curl -fsS --max-time 25 "${SITE_URL}/llms.txt" | grep 'docs/ui.md' >/dev/null
+          curl -fsS --max-time 25 "${SITE_URL}/.well-known/vessel.json" | grep '"schema": "vessel.well-known/v1"' >/dev/null
           test "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 25 "${SITE_URL}/does-not-exist")" = "404"
           echo "Worker smoke test passed"
