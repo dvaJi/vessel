@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vessel: deploy anything to servers you own</title>
+<meta name="description" content="One native binary for deploying Docker Compose workloads to your own servers. Agent-native JSON, role-checked RPC, Cloudflare edge, and a manual escape path. Written in Blood.">
+<meta name="theme-color" content="#090909">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Vessel: deploy anything to servers you own">
+<meta property="og:description" content="One native binary. Agent-native JSON. Compose workloads. Cloudflare edge. Written in Blood.">
+<link rel="icon" href="./favicon.svg">
+<link rel="preload" href="./fonts/openmono-regular-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="./fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="./style.css">
+<script type="module" src="./scene.js"></script>
+<script type="module" src="./site.js"></script>
+</head>
+<body>
+<svg width="0" height="0" class="ink-defs" aria-hidden="true">
+  <filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <filter id="stamp-1" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <filter id="stamp-2" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="19" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <filter id="stamp-3" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="31" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <filter id="stamp-4" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="43" result="n"/>
+    <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</svg>
+<div class="grain" aria-hidden="true"></div>
+<div class="grain grain-paper" aria-hidden="true"></div>
+
+<nav class="corner" aria-label="Site">
+  <a href="#top" class="corner-mark">vessel</a>
+  <span class="corner-links">
+    <a href="https://github.com/dvaJi/vessel/blob/master/docs/index.md">docs</a>
+    <a href="https://github.com/dvaJi/vessel/releases">releases</a>
+    <a href="https://github.com/dvaJi/vessel">github</a>
+  </span>
+</nav>
+
+<div class="sheet">
+<main>
+
+<!-- ============================================================ hero -->
+<header id="top" class="hero" data-art>
+  <canvas class="hero-art" data-scene="ship" data-cell="6" data-shift="0.42" aria-label="A container ship printed in halftone dots, riding a dotted sea under a red sun. Drag to turn the camera." role="img"></canvas>
+  <div class="hero-copy">
+    <div class="lockup" aria-hidden="true">
+      <svg class="lockup-mark" viewBox="0 0 120 100">
+        <path d="M6 58h108l-14 30H22z" fill="currentColor"/>
+        <rect x="22" y="38" width="22" height="16" fill="currentColor"/>
+        <rect x="48" y="38" width="22" height="16" fill="currentColor"/>
+        <rect x="74" y="38" width="22" height="16" fill="currentColor"/>
+        <rect x="35" y="18" width="22" height="16" fill="currentColor"/>
+        <rect x="61" y="18" width="22" height="16" fill="currentColor"/>
+      </svg>
+      <span class="lockup-word">VESSEL</span>
+    </div>
+    <h1 class="sr-only">Vessel: deploy anything to servers you own</h1>
+    <p class="lead">
+      a <a class="stamp" href="#binary">single binary</a> for deploying anything to servers you own.<br>
+      <a class="stamp" href="#agents">agent-native</a> JSON, <a class="stamp" href="#pipeline">Compose</a> workloads, a <a class="stamp" href="#fleet">Cloudflare</a> edge.<br>
+      no central controller. every deploy has a <a class="lead-link" href="#escape">manual escape path</a>.
+    </p>
+    <p class="warning"><strong>early pre-alpha.</strong> built on Blood 0.0.22, itself pre-alpha. the Cloudflare adapter has not made live API calls yet.</p>
+
+    <div class="install" data-tabs>
+      <div class="tabs" role="tablist" aria-label="Install with an agent, a terminal or Docker">
+        <button role="tab" aria-selected="true" aria-controls="start-agent" id="tab-agent">agent</button>
+        <button role="tab" aria-selected="false" aria-controls="start-terminal" id="tab-terminal" tabindex="-1">terminal</button>
+        <button role="tab" aria-selected="false" aria-controls="start-docker" id="tab-docker" tabindex="-1">docker</button>
+      </div>
+      <div class="pages">
+        <div role="tabpanel" id="start-agent" aria-labelledby="tab-agent">
+          <button type="button" class="command" data-copy aria-label="Copy the setup prompt for a coding agent"><span class="lines"><span class="line">Set up Vessel from <span class="url">https://github.com/dvaJi/vessel</span> and read docs/cli.md and docs/daemon-rpc.md before running it.</span></span><span class="copy">copy</span></button>
+        </div>
+        <div role="tabpanel" id="start-terminal" aria-labelledby="tab-terminal" hidden>
+          <button type="button" class="command" data-copy aria-label="Copy the terminal commands"><span class="lines"><span class="line">curl -fsSLO <span class="url">https://github.com/dvaJi/vessel/releases/latest/download/vessel-linux-x64.tar.gz</span></span><span class="line">curl -fsSLO <span class="url">https://github.com/dvaJi/vessel/releases/latest/download/SHA256SUMS.txt</span></span><span class="line">sha256sum --ignore-missing -c SHA256SUMS.txt</span><span class="line">tar xzf vessel-linux-x64.tar.gz &amp;&amp; sudo install vessel-linux-x64 /usr/local/bin/vessel</span><span class="line">vessel help</span></span><span class="copy">copy</span></button>
+        </div>
+        <div role="tabpanel" id="start-docker" aria-labelledby="tab-docker" hidden>
+          <button type="button" class="command" data-copy aria-label="Copy the docker command"><span class="lines"><span class="line">docker run --rm <span class="url">ghcr.io/dvaji/vessel:latest</span> help</span></span><span class="copy">copy</span></button>
+        </div>
+      </div>
+      <p class="install-links">
+        <a href="https://github.com/dvaJi/vessel">GitHub <span class="out">↗</span></a>
+        <a href="https://github.com/dvaJi/vessel/blob/master/docs/index.md">Docs <span class="out">↗</span></a>
+        <span class="install-note">linux x64 · arm64 · multi-arch image</span>
+      </p>
+    </div>
+  </div>
+  <p class="hero-hint" aria-hidden="true">drag the ship</p>
+</header>
+
+<!-- ============================================================ one binary -->
+<section id="binary" class="band band-first" aria-label="One binary" data-tabs>
+  <div class="rail">
+    <h2>one binary</h2>
+    <p>the same <code>vessel</code> executable is the operator's CLI, the agent's bridge and the host's control plane. no runtime, no controller to keep alive.</p>
+    <a class="rail-link" href="https://github.com/dvaJi/vessel/blob/master/docs/architecture.md">architecture <span class="out">↗</span></a>
+  </div>
+  <div class="body">
+    <div class="tabs" role="tablist" aria-label="Vessel modes">
+      <button role="tab" aria-selected="true" aria-controls="mode-cli" id="tab-cli">cli</button>
+      <button role="tab" aria-selected="false" aria-controls="mode-rpc" id="tab-rpc" tabindex="-1">rpc</button>
+      <button role="tab" aria-selected="false" aria-controls="mode-daemon" id="tab-daemon" tabindex="-1">daemon</button>
+    </div>
+    <div class="pages">
+      <div role="tabpanel" id="mode-cli" aria-labelledby="tab-cli">
+        <p class="try">on your laptop <span class="act">plan, apply, deploy and roll back against a local SQLite control DB</span></p>
+<pre class="code"><span class="c"># register a server and a zone in vessel-inventory.json</span>
+vessel server add hel-1 --ssh ssh-hel.example.net --arch arm64
+vessel zone add example.com --account acct-1
+
+<span class="c"># validate a manifest, store a plan, apply it</span>
+vessel plan --file vessel.json --server hel-1
+vessel apply --plan 1
+
+<span class="c"># production requires an immutable digest</span>
+vessel deploy api --server hel-1 --env production \
+  --image ghcr.io/owner/api<mark>@sha256:…0001</mark></pre>
+      </div>
+      <div role="tabpanel" id="mode-rpc" aria-labelledby="tab-rpc" hidden>
+        <p class="try">from an agent or CI <span class="act">stdin/stdout bridge to a host's daemon socket. no database on the client</span></p>
+<pre class="code"><span class="c"># sshd forced command: the key decides who you are</span>
+command="/usr/local/bin/vessel rpc --socket /run/vessel/daemon.sock",no-pty,… ssh-ed25519 AAAA…
+
+<span class="c"># one NDJSON line in, one line out</span>
+$ printf '{"v":1,"id":"r1","op":"status"}\n' | ssh ci@hel-1
+<span class="j">{"v":1,"id":"r1","ok":true,
+ "result":"{\"schema_version\":1,\"servers\":1,\"placements\":3,…}",
+ "error_code":"","error_message":""}</span></pre>
+      </div>
+      <div role="tabpanel" id="mode-daemon" aria-labelledby="tab-daemon" hidden>
+        <p class="try">on each host <span class="act">serves a Unix socket, resolves identity from the peer uid, checks the role before parsing the payload</span></p>
+<pre class="code"><span class="c"># systemd unit (excerpt)</span>
+[Service]
+User=vessel
+Group=vessel
+UMask=0007
+ExecStart=/usr/local/bin/vessel daemon \
+  --socket /run/vessel/daemon.sock \
+  --db /var/lib/vessel/vessel.db \
+  --state-dir /var/lib/vessel/state
+
+<span class="c"># map OS users to roles</span>
+vessel principal add ci --role production_ci --uid 1002</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ pipeline -->
+<section id="pipeline" class="band" aria-label="Plan, apply, deploy, rollback" data-tabs data-pipeline>
+  <div class="rail">
+    <h2>plan, apply, deploy</h2>
+    <p>every change is a stored plan with a generation, a hash and an expiry. deploys run <code>pull → up -d → readiness</code> and compensate to the previous release when a step fails.</p>
+    <a class="rail-link" href="https://github.com/dvaJi/vessel/blob/master/docs/cli.md">CLI reference <span class="out">↗</span></a>
+  </div>
+  <div class="body">
+    <ol class="stages" aria-hidden="true">
+      <li data-stage="0">plan</li><li data-stage="1">apply</li><li data-stage="2">deploy</li><li data-stage="3">rollback</li>
+    </ol>
+    <div class="tabs" role="tablist" aria-label="Lifecycle step">
+      <button role="tab" aria-selected="true" aria-controls="step-plan" id="tab-plan">plan</button>
+      <button role="tab" aria-selected="false" aria-controls="step-apply" id="tab-apply" tabindex="-1">apply</button>
+      <button role="tab" aria-selected="false" aria-controls="step-deploy" id="tab-deploy" tabindex="-1">deploy</button>
+      <button role="tab" aria-selected="false" aria-controls="step-rollback" id="tab-rollback" tabindex="-1">rollback</button>
+    </div>
+    <div class="pages">
+      <div role="tabpanel" id="step-plan" aria-labelledby="tab-plan">
+        <p class="try"><code>vessel plan --file vessel.json --server hel-1</code> <span class="act">validates zones, exposure rules, ports, arches and alias conflicts</span></p>
+<pre class="code"><span class="j">{"plan_id":1,"hash":"15629541359390078300","generation":0,"expires_at":…,
+ "actions":[
+  {"kind":"placement","target":"api","detail":"place on hel-1"},
+  {"kind":"route","target":"api.example.com","detail":"public route to api:8080 in zone example.com"},
+  {"kind":"access","target":"admin.example.org","detail":"provision Access protection before DNS for admin"}]}</span></pre>
+      </div>
+      <div role="tabpanel" id="step-apply" aria-labelledby="tab-apply" hidden>
+        <p class="try"><code>vessel apply --plan 1 --provider cloudflare</code> <span class="act">ordered provider steps with compensation</span></p>
+<pre class="code"><span class="c"># ensure_access → ensure_route → ensure_dns, compensated on failure</span>
+<span class="j">{"plan_id":1,"server":"hel-1","generation":1,
+ "routes":[{"id":1,"host":"api.example.com","path":"/","exposure":"public",
+   "workload":"api","zone":"example.com","access_app_id":"",
+   "dns_record_id":"ensure_dns:api.example.com","state":"active"}]}</span></pre>
+      </div>
+      <div role="tabpanel" id="step-deploy" aria-labelledby="tab-deploy" hidden>
+        <p class="try"><code>vessel deploy api --server hel-1 --image …@sha256:…</code> <span class="act">the same idempotency key returns the stored job</span></p>
+<pre class="code"><span class="j">{"id":1,"principal":"operator","role":"administrator","kind":"deploy",
+ "target":"hel-1/llmcrawl/production/api","state":"done","stage":"done",
+ "output":"pull: ok ...\nup: ok ...\nreadiness: ok after 0 retries\n"}</span></pre>
+      </div>
+      <div role="tabpanel" id="step-rollback" aria-labelledby="tab-rollback" hidden>
+        <p class="try"><code>vessel rollback api --server hel-1 --to 1</code> <span class="act">add <code>--dry-run</code> to see the steps without touching Docker</span></p>
+<pre class="code"><span class="j">{"dry_run":false,"job_id":3,"state":"done","stage":"done","from_release":2,"to_release":1,
+ "steps":[{"step":"compose-up","detail":"activate release 1: state/releases/1/compose.yaml"},
+          {"step":"readiness","detail":"probe /"}]}</span></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ manifest -->
+<section id="manifest" class="band" aria-label="Manifest and generated Compose" data-tabs>
+  <div class="rail">
+    <h2>plain files</h2>
+    <p>you write a JSON manifest. Vessel writes a deterministic Compose file per release: loopback-only ports, labels, secrets by file reference. no timestamps, so the hash only changes when the deploy does.</p>
+    <a class="rail-link" href="https://github.com/dvaJi/vessel/blob/master/docs/manifest.md">manifests <span class="out">↗</span></a>
+  </div>
+  <div class="body">
+    <div class="tabs" role="tablist" aria-label="Input or output">
+      <button role="tab" aria-selected="true" aria-controls="file-manifest" id="tab-manifest">vessel.json</button>
+      <button role="tab" aria-selected="false" aria-controls="file-compose" id="tab-compose" tabindex="-1">compose.yaml</button>
+    </div>
+    <div class="pages">
+      <div role="tabpanel" id="file-manifest" aria-labelledby="tab-manifest">
+<pre class="code">{
+  "version": 1,
+  "project": "llmcrawl",
+  "environment": "production",
+  "destination": "hel-1",
+  "workloads": [
+    { "name": "api",
+      "image": "ghcr.io/owner/api<mark>@sha256:…0001</mark>",
+      "port": 8080, "readiness": "/health", "memory": "1GiB",
+      "secrets": ["DATABASE_URL"], "arches": ["arm64"],
+      "routes": [{ "host": "api.example.com", "exposure": <mark>"public"</mark> }] },
+    { "name": "admin", "image": "ghcr.io/owner/admin<mark>@sha256:…0009</mark>", "port": 9090,
+      "routes": [{ "host": "admin.example.org", "exposure": <mark>"access"</mark> }] },
+    { "name": "postgres", "image": "postgres:16",
+      "volume": "pg-data", "mount_path": "/var/lib/postgresql/data",
+      "exposure": <mark>"internal"</mark> }
+  ]
+}</pre>
+      </div>
+      <div role="tabpanel" id="file-compose" aria-labelledby="tab-compose" hidden>
+        <p class="try">release 7, <code>api</code> service <span class="act">excerpt: postgres and the admin service are written the same way</span></p>
+<pre class="code"><span class="c"># Generated by vessel. Manual escape: see docs/escape.md</span>
+name: "vessel-llmcrawl-production"
+services:
+  api:
+    image: "ghcr.io/owner/api@sha256:…0001"
+    container_name: "vessel-llmcrawl-production-api"
+    restart: unless-stopped
+    labels:
+      vessel.server: "hel-1"
+      vessel.project: "llmcrawl"
+      vessel.environment: "production"
+      vessel.workload: "api"
+      vessel.release: <mark>"7"</mark>
+    mem_limit: "1GiB"
+    ports:
+      - <mark>"127.0.0.1:8080:8080"</mark>
+    secrets:
+      - DATABASE_URL
+    networks:
+      - vessel
+networks:
+  vessel:
+    name: "vessel-llmcrawl-production"
+secrets:
+  DATABASE_URL:
+    file: "/etc/vessel/secrets/llmcrawl/production/DATABASE_URL"</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ agents -->
+<section id="agents" class="band" aria-label="Agent-native">
+  <div class="rail">
+    <h2>agent-native</h2>
+    <p>every command prints one JSON document with a stable exit code. agents connect through <code>vessel rpc</code>, and the daemon decides what they may do from the Unix peer uid, before it reads the request.</p>
+    <a class="rail-link" href="https://github.com/dvaJi/vessel/blob/master/docs/daemon-rpc.md">daemon &amp; RPC <span class="out">↗</span></a>
+  </div>
+  <div class="body">
+    <div class="exits">
+      <div><span class="exit-code">0</span><span>done. the result is on stdout.</span></div>
+      <div><span class="exit-code">1</span><span>a deploy or rollback ran and failed. the job JSON says which stage.</span></div>
+      <div><span class="exit-code">2</span><span>an error envelope: <code>bad_request</code>, <code>forbidden</code>, <code>conflict</code>, <code>execution</code>…</span></div>
+    </div>
+    <div class="matrix-wrap">
+      <table class="matrix">
+        <caption class="sr-only">Which roles may call which operations</caption>
+        <thead><tr><th scope="col">role</th><th scope="col">read</th><th scope="col">plan</th><th scope="col">apply</th><th scope="col">deploy</th><th scope="col">audit</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">observer</th><td class="y">●</td><td></td><td></td><td></td><td></td></tr>
+          <tr><th scope="row">deployment_agent</th><td class="y">●</td><td class="p" title="non-production only">◐</td><td></td><td class="p" title="non-production only">◐</td><td></td></tr>
+          <tr><th scope="row">production_ci</th><td class="y">●</td><td></td><td></td><td class="y" title="digest-pinned images">●</td><td></td></tr>
+          <tr><th scope="row">edge_operator</th><td class="y">●</td><td class="y">●</td><td class="y">●</td><td></td><td></td></tr>
+          <tr><th scope="row">administrator</th><td class="y">●</td><td class="y">●</td><td class="y">●</td><td class="y">●</td><td class="y">●</td></tr>
+        </tbody>
+      </table>
+      <p class="model-use">◐ non-production only. production deploys require <code>@sha256:</code> digests.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ fleet -->
+<section id="fleet" class="band band-art" aria-label="Fleet and edge" data-art>
+  <div class="rail">
+    <h2>your fleet, your edge</h2>
+    <p>servers live in one inventory file. placement is explicit. traffic arrives through <code>cloudflared</code> to loopback ports, behind Access policies and proxied DNS that <code>apply</code> reconciles.</p>
+    <a class="rail-link" href="https://github.com/dvaJi/vessel/blob/master/docs/deployment.md">host recipe <span class="out">↗</span></a>
+  </div>
+  <div class="body fleet-body">
+    <canvas class="fleet-art" data-scene="globe" data-cell="5" role="img" aria-label="A halftone planet with six red server beacons and a ring carrying one RPC packet. Drag to turn it."></canvas>
+<pre class="code fleet-code">$ vessel fleet status
+<span class="j">{"servers":[
+  {"alias":"hel-1","status":"online","detail":"{\"schema_version\":1,…}"},
+  {"alias":"home-1","status":"unknown","detail":"timeout"}],
+ "partial":true}</span></pre>
+  </div>
+</section>
+
+<!-- ============================================================ escape -->
+<section id="escape" class="band" aria-label="Manual escape path">
+  <div class="rail">
+    <h2>walk away any time</h2>
+    <p>if the laptop, the daemon or Vessel itself is gone, every release is still a Compose file and a set of labelled Docker objects. operate, roll back, back up or decommission with tools you already have.</p>
+    <a class="rail-link" href="https://github.com/dvaJi/vessel/blob/master/docs/escape.md">escape path <span class="out">↗</span></a>
+  </div>
+  <div class="body">
+<pre class="code"><span class="c"># what is running, and which release</span>
+docker ps -a --filter label=vessel.server
+docker inspect --format '{{json .Config.Labels}}' vessel-llmcrawl-production-api
+
+<span class="c"># roll back by hand: bring an older release's file back up</span>
+docker compose -f /var/lib/vessel/state/releases/<mark>6</mark>/compose.yaml up -d
+
+<span class="c"># remove Vessel, keep workloads: stop the daemon, leave Docker alone</span>
+sudo systemctl disable --now vessel</pre>
+  </div>
+</section>
+
+<!-- ============================================================ verified -->
+<section id="verified" class="band" aria-label="What has been verified">
+  <div class="rail">
+    <h2>what's verified</h2>
+    <p>honest about the edges. here is what has actually run.</p>
+  </div>
+  <div class="body">
+    <ul class="ledger">
+      <li><span class="mark-ok">ran</span> 45/45 tests on Linux x64, Linux arm64 and Windows x64</li>
+      <li><span class="mark-ok">ran</span> sshd forced command → RPC bridge → daemon peer-uid identity</li>
+      <li><span class="mark-ok">ran</span> a real Hetzner host: plan → apply → deploy → redeploy → rollback, HTTP 200 throughout</li>
+      <li><span class="mark-ok">ran</span> Restic backup and restore of a volume and the control DB, integrity checked</li>
+      <li><span class="mark-no">not yet</span> live Cloudflare API calls (the adapter is covered by fake-runner tests)</li>
+      <li><span class="mark-no">not yet</span> macOS, a 24-hour soak, multi-host fleet automation</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============================================================ docs -->
+<section id="docs" class="band" aria-label="Documentation">
+  <div class="rail">
+    <h2>read the docs</h2>
+    <p>written for operators, agents and contributors alike.</p>
+  </div>
+  <div class="body">
+    <nav class="docs-grid" aria-label="Documentation">
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/architecture.md"><b>architecture</b><span>components, states, lifecycles, trust boundaries</span></a>
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/cli.md"><b>cli</b><span>every command, flag, JSON shape and exit code</span></a>
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/manifest.md"><b>manifests</b><span>inventory and manifest schemas, generated Compose</span></a>
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/daemon-rpc.md"><b>daemon &amp; rpc</b><span>socket, identity, roles, every op</span></a>
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/deployment.md"><b>deployment</b><span>host recipe, Cloudflare, secrets, backups</span></a>
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/development.md"><b>development</b><span>toolchain, tests, lint, extending</span></a>
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/troubleshooting.md"><b>troubleshooting</b><span>symptom → cause → fix</span></a>
+      <a href="https://github.com/dvaJi/vessel/blob/master/docs/escape.md"><b>escape path</b><span>run everything without Vessel</span></a>
+    </nav>
+  </div>
+</section>
+
+</main>
+<footer class="foot">
+  <span class="foot-word" aria-hidden="true">VESSEL</span>
+  <p>MIT licensed · written in <a href="https://github.com/anomalyco/blood">Blood</a> · type set in Anton and OpenMono (OFL)</p>
+</footer>
+</div>
+</body>
+</html>
