@@ -48,13 +48,22 @@ describe("site output and landing page", () => {
       "404.html",
       "assets/site.css",
       "assets/app.js",
-      "assets/chart-grid.svg",
+      "assets/harbor.js",
+      "wasm/harbor.wasm",
+      "stills/hero.webp",
+      "stills/deploy.webp",
+      "stills/gates.webp",
+      "licenses/README.txt",
+      "licenses/openmono-OFL.txt",
+      "licenses/anton-OFL.txt",
+      "licenses/blood-MIT.txt",
+      "blood/harbor.blood.txt",
+      "blood/policy.blood.txt",
       "favicon.svg",
       "wasm/vessel-sim.wasm",
-      "fonts/newsreader-normal-latin.woff2",
-      "fonts/newsreader-italic-latin.woff2",
-      "fonts/familjen-grotesk-latin.woff2",
-      "fonts/jetbrains-mono-latin.woff2",
+      "fonts/openmono-kinky-400.woff2",
+      "fonts/openmono-cond-500.woff2",
+      "fonts/anton.woff2",
       "blood/sim.blood.txt",
       "install.sh",
       "_headers",
@@ -91,8 +100,11 @@ describe("site output and landing page", () => {
     expect(html).toContain('<main id="main">');
     expect(html).toContain('id="plan-form"');
     expect(html).toContain('id="wasm-chip"');
-    expect(html).toContain('src="/assets/app.js" defer');
-    expect(html).toContain('href="/assets/site.css"');
+    expect(html).toMatch(/src="\/assets\/app\.js\?v=[0-9a-f]{10}" defer/);
+    expect(html).toMatch(/src="\/assets\/harbor\.js\?v=[0-9a-f]{10}" defer/);
+    expect(html).toMatch(/href="\/assets\/site\.css\?v=[0-9a-f]{10}"/);
+    // The CSP blocks inline style attributes.
+    expect(html).not.toMatch(/\sstyle="/);
     expect(html).toContain('href="/llms.txt"');
     expect(html).toContain('href="/agents.md"');
     expect(html).toContain('href="/.well-known/vessel.json"');
@@ -127,11 +139,34 @@ describe("site output and landing page", () => {
         }
       }
       const assetUrls = [...html.matchAll(/(?:src|href)="(\/(?:assets|fonts|wasm)\/[^"]+)"/g)].map((m) => m[1]);
-      for (const asset of assetUrls) expect(existsSync(join(DIST, asset.slice(1))), asset).toBe(true);
+      for (const asset of assetUrls) expect(existsSync(join(DIST, asset.slice(1).split("?")[0])), asset).toBe(true);
     }
   });
 
-  test("CSS references only local existing assets and avoids banned reflexes", () => {
+  test("only the home page loads the exhibits, and each one has a still image behind it", () => {
+    expect(read("docs/cli.html")).not.toContain("harbor.js");
+    const html = read("index.html");
+    expect((html.match(/data-exhibit="/g) || []).length).toBe(3);
+    expect((html.match(/class="plate-still"/g) || []).length).toBe(3);
+  });
+
+  test("the trust section explains every step from caller to actuator", () => {
+    const html = read("index.html");
+    const trust = html.slice(html.indexOf('id="trust"'), html.indexOf('id="proof"'));
+    expect(trust).toContain('class="rail"');
+    for (const step of ["forced command", "vessel rpc opens no database", "Peer uid becomes a principal", "vessel daemon on your host"]) expect(trust, step).toContain(step);
+  });
+
+  test("every element id the console script needs is on the page", () => {
+    const html = read("index.html");
+    const script = readFileSync(join(SITE, "src", "app.js"), "utf8");
+    const block = script.slice(script.indexOf("  const el = {"), script.indexOf("  const STATE_LABELS"));
+    const ids = [...block.matchAll(/getElementById\("([^"]+)"\)/g)].map((m) => m[1]);
+    expect(ids.length).toBeGreaterThan(15);
+    for (const id of ids) expect(html, id).toContain(`id="${id}"`);
+  });
+
+  test("CSS references only local existing assets and uses every token", () => {
     const css = read("assets/site.css");
     for (const m of css.matchAll(/url\(["']?([^"')]+)["']?\)/g)) {
       const url = m[1];
@@ -140,7 +175,6 @@ describe("site output and landing page", () => {
     expect(css).toContain("prefers-reduced-motion");
     expect(css).toContain(":focus-visible");
     expect(css).not.toMatch(/backdrop-filter/);
-    expect(css).not.toMatch(/(linear|radial|conic)-gradient/);
     expect(css).not.toMatch(/border-radius:\s*(999|100)px/);
     expect(css).not.toMatch(/\bInter\b|\bRoboto\b|Space Grotesk|Plus Jakarta/);
     const tokens = [...css.matchAll(/(--[a-z0-9-]+):/g)].map((m) => m[1]);

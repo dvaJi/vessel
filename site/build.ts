@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { extractDocMeta, renderDocsPage, renderMarkdownDoc, type DocEntry } from "./src/docs";
 import { renderAgentBrief, renderAgentsMd, renderIndexMd, renderLlmsFull, renderLlmsTxt, renderRobots, renderSitemap, renderWellKnown } from "./src/agents";
 import { renderHome } from "./src/home";
-import { SITE_URL, pageShell } from "./src/shared";
+import { SITE_URL, pageShell, stamp } from "./src/shared";
 
 const SITE = import.meta.dir;
 const ROOT = resolve(SITE, "..");
@@ -86,10 +86,9 @@ function loadDocs(): DocEntry[] {
 
 function renderNotFound(): string {
   const content = `<main id="main" class="not-found shell">
-  <p class="section-index">404 / OFF THE CHART</p>
-  <h1 class="hero-title">No berth<br/><em>at this address.</em></h1>
-  <p class="hero-lede">The page does not exist. The documentation index and the agent map are still where you left them.</p>
-  <div class="hero-actions"><a class="button button-primary" href="/docs/">Read the docs</a><a class="button button-quiet" href="/llms.txt">Open llms.txt</a></div>
+  <p class="stamp-line">${stamp("404")}</p>
+  <h1>No berth at this address</h1>
+  <p>This page does not exist. The <a href="/docs/">documentation</a>, the <a href="/llms.txt">agent map</a> and the <a href="/">home page</a> are where you left them.</p>
 </main>`;
   return pageShell({
     title: "404 · Vessel",
@@ -116,16 +115,21 @@ function build(): void {
     copy(join(SITE, "public", "fonts", name), `fonts/${name}`);
   }
   copy(join(SITE, "public", "favicon.svg"), "favicon.svg");
-  copy(join(SITE, "public", "chart-grid.svg"), "assets/chart-grid.svg");
   copy(join(SITE, "public", "wasm", "vessel-sim.wasm"), "wasm/vessel-sim.wasm");
   copy(join(SITE, "src", "styles.css"), "assets/site.css");
   copy(join(SITE, "src", "app.js"), "assets/app.js");
+  copy(join(SITE, "src", "harbor.js"), "assets/harbor.js");
+  copy(join(SITE, "public", "wasm", "harbor.wasm"), "wasm/harbor.wasm");
+  copyDir(join(SITE, "public", "stills"), "stills");
+  copyDir(join(SITE, "public", "licenses"), "licenses");
   if (existsSync(join(SITE, "public", "og.png"))) copy(join(SITE, "public", "og.png"), "og.png");
   if (existsSync(join(SITE, "public", "_headers"))) copy(join(SITE, "public", "_headers"), "_headers");
   if (existsSync(join(SITE, "public", "_redirects"))) copy(join(SITE, "public", "_redirects"), "_redirects");
   copy(join(SITE, "public", "install.sh"), "install.sh");
   copy(join(SITE, "wasm", "sim.blood"), "blood/sim.blood.txt");
   copy(join(SITE, "wasm", "package.blood"), "blood/package.blood.txt");
+  copy(join(SITE, "harbor", "harbor.blood"), "blood/harbor.blood.txt");
+  copy(join(ROOT, "policy.blood"), "blood/policy.blood.txt");
 
   const docs = loadDocs();
   const ids = new Set(docs.map((d) => d.id));

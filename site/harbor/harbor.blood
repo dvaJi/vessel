@@ -1,0 +1,328 @@
+// vessel.site.harbor - sea, ship and request-gate simulations for the WebGL2 exhibits on vesselops.dev.
+namespace vessel.site.harbor;
+
+// ── shared ────────────────────────────────────────────────────────────────────────────────────
+
+pub const ROOT_TAG: u32 = 0x4841_5242u32
+
+/// Sine for a target without libm. The argument is in turns, so the sea tiles exactly.
+pub fn wave(turns: f32) -> f32 {
+    let p: f32 = turns - std.f32.floor(turns) - 0.5f32
+    let y: f32 = p * (16.0f32 * std.f32.abs(p) - 8.0f32)
+    y * (0.775f32 + 0.225f32 * std.f32.abs(y))
+}
+
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// A repeatable value in [0, 1) for grain `i`, different for each `salt`.
+fn chance(i: u64, salt: u64) -> f32 {
+    let x: f32 = i.to_f32() * 0.61803399f32 + salt.to_f32() * 0.38196601f32
+    let y: f32 = wave(x * 7.13f32) * 437.585f32
+    y - std.f32.floor(y)
+}
+
+// ── the sea: a square tile of SIDE by SIDE cells, TILE world units wide ───────────────────────
+
+pub const SIDE: u64 = 96u64
+const TILE: f32 = 30.0f32
+const HALF_LENGTH: f32 = 5.4f32
+const HALF_BEAM: f32 = 1.25f32
+
+/// Uploaded to the shader as one RGBA texel.
+@derive(Copy, Default)
+@repr(C)
+pub struct Cell { swell: f32, ripple: f32, speed: f32, next: f32 }
+
+/// The ship and its two release containers. `cargo` is the new release's height above its slot,
+/// `active` goes from the previous release (0) to the new one (1).
+@derive(Copy, Default)
+@repr(C)
+pub struct Ship {
+    heave: f32, pitch: f32, roll: f32, time: f32,
+    cargo: f32, swing: f32, solid: f32, active: f32,
+    alarm: f32, route: f32, v_heave: f32, v_pitch: f32,
+    v_roll: f32, v_cargo: f32, v_swing: f32, landed: f32,
+}
+
+// The lifecycle states of vessel.site.sim.
+const PLANNED: u32 = 0u32
+const APPLIED: u32 = 1u32
+const DEPLOYING: u32 = 2u32
+const READY: u32 = 3u32
+const FAILED: u32 = 4u32
+
+const HOVER: f32 = 2.7f32
+const AWAY: f32 = 7.5f32
+
+/// Five swells whose wave numbers are whole turns per tile, so neighbouring tiles meet.
+fn swell_at(u: f32, v: f32, t: f32) -> f32 {
+    let a: f32 = 0.17f32 * wave(u + v + t * 0.105f32)
+    let b: f32 = 0.10f32 * wave(2.0f32 * u - v - t * 0.151f32)
+    let c: f32 = 0.055f32 * wave(3.0f32 * u + 2.0f32 * v + t * 0.23f32)
+    let d: f32 = 0.032f32 * wave(6.0f32 * v - 2.0f32 * u + t * 0.33f32)
+    let e: f32 = 0.018f32 * wave(9.0f32 * u + 5.0f32 * v - t * 0.42f32)
+    a + b + c + d + e
+}
+
+fn swells(mut sea: [Cell], t: f32) {
+    let n: f32 = SIDE.to_f32()
+    for i: u64 in 0..sea.len {
+        let u: f32 = (i % SIDE).to_f32() / n
+        let v: f32 = (i / SIDE).to_f32() / n
+        sea[i].swell = swell_at(u, v, t)
+    }
+}
+
+/// The wave equation, with the tile's rim absorbing what reaches it.
+fn ripples(mut sea: [Cell], dt: f32) {
+    let last: u64 = SIDE - 1u64
+    for y: u64 in 1..last {
+        for x: u64 in 1..last {
+            let i: u64 = y * SIDE + x
+            let around: f32 = sea[i - 1u64].ripple + sea[i + 1u64].ripple + sea[i - SIDE].ripple + sea[i + SIDE].ripple
+            let rim: u64 = std.num.min<u64>(std.num.min<u64>(x, last - x), std.num.min<u64>(y, last - y))
+            let calm: f32 = if rim < 10u64 { 1.0f32 - (10u64 - rim).to_f32() * 0.022f32 } else { 1.0f32 }
+            let speed: f32 = (sea[i].speed + (around - 4.0f32 * sea[i].ripple) * 26.0f32 * dt) * (1.0f32 - 0.85f32 * dt) * calm
+            sea[i].next = clamp((sea[i].ripple + speed * dt) * calm, -0.7f32, 0.7f32)
+            sea[i].speed = speed
+        }
+    }
+    for i: u64 in 0..sea.len { sea[i].ripple = sea[i].next }
+}
+
+/// Push the water down around a point in world units.
+fn push(mut sea: [Cell], x: f32, z: f32, radius: f32, force: f32) {
+    let n: f32 = SIDE.to_f32()
+    let cx: f32 = (x / TILE + 0.5f32) * n
+    let cz: f32 = (z / TILE + 0.5f32) * n
+    let r: f32 = radius / TILE * n
+    for i: u64 in 0..sea.len {
+        let dx: f32 = (i % SIDE).to_f32() - cx
+        let dz: f32 = (i / SIDE).to_f32() - cz
+        let d2: f32 = (dx * dx + dz * dz) / (r * r)
+        if d2 < 1.0f32 {
+            let w: f32 = 1.0f32 - d2
+            sea[i].speed = sea[i].speed - force * w * w
+        }
+    }
+}
+
+fn height(sea: [Cell], x: f32, z: f32) -> f32 {
+    let n: f32 = SIDE.to_f32()
+    let cx: f32 = clamp((x / TILE + 0.5f32) * n, 0.0f32, n - 1.0f32)
+    let cz: f32 = clamp((z / TILE + 0.5f32) * n, 0.0f32, n - 1.0f32)
+    let at: Cell = sea[cz.to_u64() * SIDE + cx.to_u64()]
+    at.swell + at.ripple
+}
+
+/// The hull follows the water under its bow, stern and sides on damped springs.
+fn float(mut s: Ship, sea: [Cell], dt: f32) {
+    let bow: f32 = height(sea, HALF_LENGTH * 0.8f32, 0.0f32)
+    let stern: f32 = height(sea, -HALF_LENGTH * 0.8f32, 0.0f32)
+    let port: f32 = height(sea, 0.0f32, HALF_BEAM * 1.6f32)
+    let starboard: f32 = height(sea, 0.0f32, -HALF_BEAM * 1.6f32)
+    let level: f32 = (bow + stern + port + starboard) * 0.25f32
+    s.v_heave += ((level - s.heave) * 9.0f32 - s.v_heave * 2.2f32) * dt
+    s.v_pitch += (((bow - stern) / (HALF_LENGTH * 1.6f32) - s.pitch) * 7.0f32 - s.v_pitch * 2.0f32) * dt
+    s.v_roll += (((port - starboard) / (HALF_BEAM * 3.2f32) - s.roll) * 6.0f32 - s.v_roll * 1.5f32) * dt
+    s.heave += s.v_heave * dt
+    s.pitch += s.v_pitch * dt
+    s.roll += s.v_roll * dt
+}
+
+fn toward(v: f32, goal: f32, rate: f32, dt: f32) -> f32 {
+    v + (goal - v) * clamp(rate * dt, 0.0f32, 1.0f32)
+}
+
+/// The crane: where the new release hangs in each lifecycle state, and the thud when it lands.
+fn crane(mut s: Ship, mut sea: [Cell], state: u32, dt: f32) {
+    let goal: f32 = if state == PLANNED { HOVER } else if state == APPLIED { HOVER * 0.72f32 } else if state == DEPLOYING || state == READY { 0.0f32 } else { AWAY }
+    s.v_cargo += ((goal - s.cargo) * 11.0f32 - s.v_cargo * 5.6f32) * dt
+    s.cargo += s.v_cargo * dt
+    if s.cargo <= 0.0f32 {
+        s.cargo = 0.0f32
+        if s.landed < 0.5f32 {
+            s.landed = 1.0f32
+            s.v_heave = s.v_heave - 0.62f32
+            s.v_roll = s.v_roll + 0.12f32
+            push(mut sea, 0.0f32, 1.9f32, 2.4f32, 1.5f32)
+            push(mut sea, 0.0f32, -1.9f32, 2.4f32, 1.5f32)
+        }
+        s.v_cargo = 0.0f32
+        s.swing = 0.0f32
+        s.v_swing = 0.0f32
+    } else {
+        if s.cargo > 0.2f32 { s.landed = 0.0f32 }
+        s.v_swing += (-s.swing * 5.0f32 - s.v_swing * 0.7f32 - s.v_roll * 0.9f32 + 0.05f32 * wave(s.time * 0.21f32)) * dt
+        s.swing += s.v_swing * dt
+    }
+    s.solid = toward(s.solid, if state == PLANNED { 0.0f32 } else { 1.0f32 }, 3.0f32, dt)
+    s.active = toward(s.active, if state == READY { 1.0f32 } else { 0.0f32 }, 4.0f32, dt)
+    s.alarm = toward(s.alarm, if state == FAILED { 1.0f32 } else { 0.0f32 }, 5.0f32, dt)
+    s.route = toward(s.route, if state == PLANNED { 0.0f32 } else { 1.0f32 }, 1.6f32, dt)
+}
+
+@export("harbor_cell_bytes")
+pub fn cell_bytes() -> u32 { std.mem.size_of<Cell>().to_u32() }
+
+@export("harbor_ship_bytes")
+pub fn ship_bytes() -> u32 { std.mem.size_of<Ship>().to_u32() }
+
+@export("harbor_side")
+pub fn side() -> u32 { SIDE.to_u32() }
+
+@export("harbor_launch")
+pub fn launch(mut ship: [Ship], mut sea: [Cell]) -> u32 {
+    if ship.len != 1u64 || sea.len != SIDE * SIDE { return 1u32 }
+    for i: u64 in 0..sea.len { sea[i] = Cell.default() }
+    ship[0u64] = Ship { cargo: HOVER, time: 3.0f32, ..Ship.default() }
+    swells(mut sea, 3.0f32)
+    ship[0u64].heave = height(sea, 0.0f32, 0.0f32)
+    0u32
+}
+
+/// One frame. `force` pushes the water at (`x`, `z`); long frames are split so the sea stays stable.
+@export("harbor_sail")
+pub fn sail(mut ship: [Ship], mut sea: [Cell], state: u32, x: f32, z: f32, force: f32, dt: f32) -> u32 {
+    if ship.len != 1u64 || sea.len != SIDE * SIDE { return 1u32 }
+    let span: f32 = clamp(dt, 0.0f32, 0.05f32)
+    if force > 0.0f32 { push(mut sea, x, z, 1.5f32, clamp(force, 0.0f32, 3.0f32)) }
+    let s: Ship = ship[0u64]
+    let steps: u64 = 3u64
+    let h: f32 = span / steps.to_f32()
+    for _step: u64 in 0..steps {
+        s.time += h
+        ripples(mut sea, h)
+        float(mut s, sea, h)
+        crane(mut s, mut sea, state, h)
+    }
+    swells(mut sea, s.time)
+    ship[0u64] = s
+    0u32
+}
+
+// ── the gates: requests drift through the trust boundary, one lane per operation ──────────────
+
+pub const ROLES: u32 = 5u32
+pub const LANES: u32 = 6u32
+const GATE: f32 = 0.60f32
+const END: f32 = 1.04f32
+
+/// `x` and `y` in plate fractions; `ink` 1 for a refused grain; `fade` its opacity.
+@derive(Copy, Default)
+@repr(C)
+pub struct Grain { x: f32, y: f32, vx: f32, vy: f32, ink: f32, fade: f32 }
+
+fn role_name(role: u32) -> str {
+    if role == 0u32 { return vessel.policy.ROLE_OBSERVER }
+    if role == 1u32 { return vessel.policy.ROLE_DEPLOYMENT_AGENT }
+    if role == 2u32 { return vessel.policy.ROLE_PRODUCTION_CI }
+    if role == 3u32 { return vessel.policy.ROLE_EDGE_OPERATOR }
+    vessel.policy.ROLE_ADMINISTRATOR
+}
+
+fn lane_op(lane: u32) -> str {
+    if lane == 0u32 { return "status" }
+    if lane == 1u32 { return "plan.create" }
+    if lane == 2u32 { return "apply" }
+    if lane == 3u32 { return "deploy" }
+    if lane == 4u32 { return "rollback" }
+    "audit.list"
+}
+
+/// Vessel's own decision, from the same policy.blood the daemon is built with.
+@export("harbor_allowed")
+pub fn gate_open(role: u32, lane: u32, production: u32) -> u32 {
+    if role >= ROLES || lane >= LANES { return 0u32 }
+    let environment: str = if production == 1u32 { "production" } else { "staging" }
+    let who: str = role_name(role)
+    let op: str = lane_op(lane)
+    if vessel.policy.allowed(who, op) && vessel.policy.env_allowed(who, op, environment) { 1u32 } else { 0u32 }
+}
+
+fn lane_y(lane: u64) -> f32 { (lane.to_f32() + 0.5f32) / LANES.to_f32() }
+
+/// Send grain `i` in from the left. Requests travel in short packets.
+fn enter(i: u64, trip: u64) -> Grain {
+    let lane: u64 = i % LANES.to_u64()
+    let spread: f32 = chance(i, trip + 3u64) - 0.5f32
+    let packet: f32 = std.f32.floor(chance(i, 11u64) * 5.0f32) * 0.24f32
+    Grain {
+        x: -0.03f32 - packet - chance(i, trip + 7u64) * 0.10f32,
+        y: lane_y(lane) + spread * 0.052f32,
+        vx: 0.16f32 + 0.05f32 * chance(i, 17u64),
+        vy: 0.0f32, ink: 0.0f32, fade: 1.0f32,
+    }
+}
+
+@export("harbor_grain_bytes")
+pub fn grain_bytes() -> u32 { std.mem.size_of<Grain>().to_u32() }
+
+@export("harbor_queue")
+pub fn queue(mut grains: [Grain]) {
+    for i: u64 in 0..grains.len {
+        let g: Grain = enter(i, 0u64)
+        g.x = g.x + chance(i, 23u64) * 0.5f32
+        grains[i] = g
+    }
+}
+
+@export("harbor_flow")
+pub fn flow(mut grains: [Grain], role: u32, production: u32, x: f32, y: f32, stir: f32, time: f32, dt: f32) {
+    let h: f32 = clamp(dt, 0.0f32, 0.05f32)
+    for i: u64 in 0..grains.len {
+        let g: Grain = grains[i]
+        let lane: u64 = i % LANES.to_u64()
+        let home: f32 = lane_y(lane)
+        let open: bool = gate_open(role, lane.to_u32(), production) == 1u32
+        if g.ink > 0.5f32 {
+            // Refused: it comes to rest at the gate, falls back a little and fades out.
+            g.vx = g.vx * (1.0f32 - 1.9f32 * h)
+            g.vy = g.vy + (0.30f32 * (chance(i, 29u64) - 0.5f32) - g.vy) * h
+            g.fade = g.fade - (0.42f32 + 0.5f32 * chance(i, 31u64)) * h
+        } else {
+            let drift: f32 = 0.006f32 * wave(g.x * 2.0f32 + time * 0.11f32 + home)
+            let goal: f32 = 0.16f32 + 0.05f32 * chance(i, 17u64)
+            g.vx = g.vx + (goal - g.vx) * 2.0f32 * h
+            g.vy = g.vy + ((home + drift + (chance(i, 37u64) - 0.5f32) * 0.05f32 - g.y) * 9.0f32 - g.vy * 4.0f32) * h
+            if !open && g.x > GATE - 0.012f32 && g.x < GATE + 0.02f32 {
+                g.ink = 1.0f32
+                g.vx = -0.05f32 - 0.16f32 * chance(i, 41u64)
+                g.vy = 0.22f32 * (chance(i, 43u64) - 0.5f32)
+            }
+        }
+        if stir > 0.0f32 {
+            let dx: f32 = g.x - x
+            let dy: f32 = g.y - y
+            let d2: f32 = dx * dx * 6.0f32 + dy * dy
+            if d2 < 0.03f32 {
+                let w: f32 = (0.03f32 - d2) * 60.0f32 * stir * h
+                g.vx = g.vx + dx * w * 9.0f32
+                g.vy = g.vy + dy * w * 16.0f32
+            }
+        }
+        g.x += g.vx * h
+        g.y += g.vy * h
+        if g.x > END || g.fade <= 0.0f32 || g.x < -1.6f32 { g = enter(i, (time * 7.0f32).to_u64() % 97u64) }
+        grains[i] = g
+    }
+}
+
+/// Keep-alive anchor: a cdylib rooted at a function closes only over what that function calls.
+@export("harbor_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == ROOT_TAG {
+        let sea: [Cell; 1] = [Cell.default()]
+        let ship: [Ship; 1] = [Ship.default()]
+        let grains: [Grain; 1] = [Grain.default()]
+        let _ = cell_bytes() + ship_bytes() + grain_bytes() + side()
+        let _ = launch(mut ship, mut sea)
+        let _ = sail(mut ship, mut sea, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let _ = gate_open(0u32, 0u32, 0u32)
+        queue(mut grains)
+        flow(mut grains, 0u32, 0u32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    ROOT_TAG
+}

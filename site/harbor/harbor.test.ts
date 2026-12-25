@@ -1,0 +1,117 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dir, "../..");
+const bytes = readFileSync(join(ROOT, "site/public/wasm/harbor.wasm"));
+const module = new WebAssembly.Module(bytes);
+
+function boot() {
+  const x = new WebAssembly.Instance(module, {}).exports as any;
+  const side = x.harbor_side() as number;
+  const cells = side * side;
+  const seaPtr = x.blood_alloc(x.harbor_cell_bytes() * cells, 16) as number;
+  const shipPtr = x.blood_alloc(x.harbor_ship_bytes(), 16) as number;
+  const count = 600;
+  const grainPtr = x.blood_alloc(x.harbor_grain_bytes() * count, 16) as number;
+  // Views come after every allocation: growing the memory would detach them.
+  const sea = new Float32Array(x.memory.buffer, seaPtr, cells * 4);
+  const ship = new Float32Array(x.memory.buffer, shipPtr, 16);
+  const grains = new Float32Array(x.memory.buffer, grainPtr, count * 6);
+  const launch = () => x.harbor_launch(shipPtr, 1, seaPtr, cells) >>> 0;
+  const sail = (state: number, seconds: number, force = 0) => {
+    for (let i = 0; i < seconds * 60; i++) x.harbor_sail(shipPtr, 1, seaPtr, cells, state, 3, 4, i === 0 ? force : 0, 1 / 60);
+  };
+  return { x, sea, ship, grains, grainPtr, count, launch, sail, cells, seaPtr, shipPtr };
+}
+const CARGO = 4, SOLID = 6, ACTIVE = 7, ALARM = 8;
+
+describe("Blood harbor wasm", () => {
+  test("has no imports and matches the sources it was built from", () => {
+    expect(WebAssembly.Module.imports(module)).toEqual([]);
+    expect(bytes.length).toBeLessThan(40_000);
+    const lock = readFileSync(join(ROOT, "site/harbor/harbor.lock"), "utf8").trim().split("\n");
+    expect(lock.length).toBe(3);
+    for (const line of lock) {
+      const [hash, file] = line.split(/\s+/);
+      const actual = createHash("sha256").update(readFileSync(join(ROOT, file))).digest("hex");
+      expect(actual, `${file} changed: run site/harbor/build.sh`).toBe(hash);
+    }
+  });
+
+  test("the gates follow vessel.policy", () => {
+    const { x } = boot();
+    const lanes = (role: number, production: number) => [0, 1, 2, 3, 4, 5].map((op) => x.harbor_allowed(role, op, production)).join("");
+    // status, plan.create, apply, deploy, rollback, audit.list
+    expect(lanes(0, 0)).toBe("100000");
+    expect(lanes(1, 0)).toBe("110110");
+    expect(lanes(1, 1)).toBe("100000");
+    expect(lanes(2, 1)).toBe("100110");
+    expect(lanes(3, 1)).toBe("111000");
+    expect(lanes(4, 1)).toBe("111111");
+    expect(x.harbor_allowed(9, 0, 0)).toBe(0);
+    expect(x.harbor_allowed(4, 9, 0)).toBe(0);
+  });
+
+  test("a deploy lands the container, a failure or rollback lifts it off", () => {
+    const h = boot();
+    expect(h.launch()).toBe(0);
+    h.sail(0, 3);
+    expect(h.ship[CARGO]).toBeGreaterThan(2);
+    expect(h.ship[SOLID]).toBeLessThan(0.05);
+    h.sail(2, 3);
+    expect(h.ship[CARGO]).toBe(0);
+    expect(h.ship[ACTIVE]).toBeLessThan(0.05);
+    h.sail(3, 2);
+    expect(h.ship[ACTIVE]).toBeGreaterThan(0.95);
+    h.sail(5, 4);
+    expect(h.ship[CARGO]).toBeGreaterThan(6);
+    expect(h.ship[ACTIVE]).toBeLessThan(0.05);
+    h.sail(4, 2);
+    expect(h.ship[ALARM]).toBeGreaterThan(0.95);
+  });
+
+  test("the sea tiles, answers a push and settles again", () => {
+    const h = boot();
+    h.launch();
+    const ripple = () => { let m = 0; for (let i = 1; i < h.sea.length; i += 4) m = Math.max(m, Math.abs(h.sea[i])); return m; };
+    h.sail(0, 0.5, 3);
+    expect(ripple()).toBeGreaterThan(0.05);
+    h.sail(0, 30);
+    expect(ripple()).toBeLessThan(0.02);
+    for (const v of h.sea) expect(Number.isFinite(v)).toBe(true);
+    const side = h.x.harbor_side();
+    let step = 0, seam = 0;
+    for (let y = 0; y < side; y++) {
+      seam = Math.max(seam, Math.abs(h.sea[(y * side + side - 1) * 4] - h.sea[y * side * 4]));
+      for (let c = 1; c < side; c++) step = Math.max(step, Math.abs(h.sea[(y * side + c) * 4] - h.sea[(y * side + c - 1) * 4]));
+    }
+    expect(seam).toBeLessThanOrEqual(step * 1.1);
+  });
+
+  test("bad buffer sizes are refused", () => {
+    const h = boot();
+    expect(h.x.harbor_launch(h.shipPtr, 1, h.seaPtr, 10) >>> 0).toBe(1);
+    expect(h.x.harbor_sail(h.shipPtr, 0, h.seaPtr, h.cells, 0, 0, 0, 0, 0.01) >>> 0).toBe(1);
+  });
+
+  test("refused requests never reach the actuator", () => {
+    const h = boot();
+    h.x.harbor_queue(h.grainPtr, h.count);
+    let refused = 0, through = 0;
+    for (let i = 0; i < 1200; i++) {
+      h.x.harbor_flow(h.grainPtr, h.count, 0, 1, 0, 0, 0, i / 60, 1 / 60);
+      for (let g = 0; g < h.count; g++) {
+        const px = h.grains[g * 6];
+        if (g % 6 === 0) { if (px > 0.9) through++; }
+        else {
+          if (i > 300 && px > 0.66) throw new Error(`lane ${g % 6} passed the gate`);
+          if (h.grains[g * 6 + 4] === 1) refused++;
+        }
+      }
+    }
+    expect(refused).toBeGreaterThan(0);
+    expect(through).toBeGreaterThan(0);
+  });
+});

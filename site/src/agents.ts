@@ -60,6 +60,7 @@ ${background.map(linkLine).join("\n")}
 - Live Cloudflare Access success path is not enabled on the public test account; DNS, conflict refusal, compensation and tunnel delivery are verified. No API tokens appear in this file.
 - macOS is untested. Windows supports local CLI; socket daemon mode is Linux and macOS only.
 - The daemon serializes connections; reads have a 10 second timeout.
+- On master, not in ${RELEASE_TAG}: RPC \`deploy\` and \`rollback\` return a queued job, so poll \`job.get\` until it is \`done\` or \`failed\`. The raw docs describe master.
 `;
 }
 
@@ -121,6 +122,8 @@ Payloads are JSON-encoded strings. Response:
 \`\`\`
 
 Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
+
+On master, not in ${RELEASE_TAG}: \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
 
 Roles and capabilities (checked before payload decode on mutating ops):
 
@@ -213,7 +216,7 @@ Vessel is one native binary that turns an agent's intent into a checked plan, an
 - Release ${RELEASE_TAG} (${RELEASE_URL}), container image \`${GHCR_IMAGE}:${RELEASE_TAG}\`
 - Written in Blood ${BLOOD_VERSION}, MIT license
 - Linux x86-64 and arm64 binaries, Windows local CLI, macOS untested
-- 45 passing tests; Linux x64 + arm64 CI; live Hetzner host proof; Cloudflare DNS + tunnel verified on this domain
+- ${RELEASE_TAG}: 45 passing tests on Windows x64, Linux x64 and Linux arm64; live Hetzner host proof; Cloudflare DNS + tunnel verified on this domain
 
 ## Install
 
