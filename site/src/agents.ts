@@ -9,12 +9,14 @@ const DOC_SUMMARIES: Record<string, string> = {
   cli: "Every local command, flag, JSON shape and exit code, plus secrets sync, audit list and provider options.",
   manifest: "Inventory and manifest schemas, validation rules, generated Compose and Cloudflare provider metadata.",
   "daemon-rpc": "Daemon socket lifecycle, peer-uid identity, role matrix, NDJSON protocol and every RPC op.",
+  ui: "vessel ui: read-only loopback web page as a daemon socket client, access checks and limits.",
   deployment: "Host prerequisites, CI and release workflows, Docker image, systemd and sshd recipe, Cloudflare provider, secrets, backups and ingress choice.",
   development: "Toolchain, build and test commands, cross-platform lock caveat, test strategy, e2e scripts and extension guide.",
   troubleshooting: "Symptom to cause to fix tables for toolchain, CLI, validation, Docker, daemon, Cloudflare and CI.",
   escape: "How to inspect, roll back, back up and decommission without Vessel.",
   "vessel-architecture": "Original architecture and evaluation brief for the Vessel design.",
   "vessel-design-review": "Feasibility assessment and trade-offs from the pre-implementation review.",
+  comparison: "Vessel next to Gocker, Dokploy and Coolify, with sources and benchmark notes.",
 };
 
 export function renderLlmsTxt(docs: DocEntry[]): string {

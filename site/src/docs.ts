@@ -113,6 +113,7 @@ export function extractDocMeta(markdown: string, fallbackTitle: string): { title
 
 export function rewriteHtmlLinks(html: string, ids: Set<string>): string {
   return html.replace(/href="([^"]+)"/g, (_match, href: string) => {
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(href)) return `href="${href}"`;
     if (!/\.md(?:#.*)?$/.test(href) && !/README\.md(?:#.*)?$/.test(href)) return `href="${href}"`;
     const [rawPath, hash = ""] = href.split("#");
     const suffix = hash ? `#${hash}` : "";

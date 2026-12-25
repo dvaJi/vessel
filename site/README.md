@@ -79,5 +79,5 @@ After changing the domain or release version, update `SITE_URL`, `RELEASE_TAG` a
 ## Adding docs
 
 1. Edit or add markdown in `../docs/` (or root for background docs).
-2. Register the entry in `DOC_DEFS` in `site/build.ts` (order, nav label, group, raw path, HTML path).
+2. Register the entry in `DOC_DEFS` in `site/build.ts` (order, nav label, group, raw path, HTML path). Optional entries (`ui.md`, `comparison.md`) are skipped until their source exists; files under `docs/img/` are copied automatically when present.
 3. Run `bun run build.ts && bun test`. Raw markdown, `llms.txt`, `llms-full.txt`, `.well-known/vessel.json`, the sitemap and docs navigation all regenerate from the registry.

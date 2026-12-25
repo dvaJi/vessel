@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { rewriteHtmlLinks } from "../src/docs";
 
 const SITE = resolve(import.meta.dir, "..");
 const ROOT = resolve(SITE, "..");
@@ -180,11 +181,28 @@ describe("documentation pages", () => {
     expect(index).not.toContain("coming ba…");
   });
 
+  test("link rewriting leaves external URLs ending in .md untouched", () => {
+    const out = rewriteHtmlLinks('<a href="https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md">bench</a><a href="ui.md#top">ui</a>', new Set(["ui"]));
+    expect(out).toContain('href="https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md"');
+    expect(out).toContain('href="ui.html#top"');
+  });
+
   test("raw markdown mirrors match repository sources", () => {
     for (const doc of ["index", "architecture", "manifest", "cli", "daemon-rpc", "deployment", "troubleshooting", "escape", "development"]) {
       const raw = readFileSync(join(DIST, "docs", `${doc}.md`), "utf8");
       const source = readFileSync(join(ROOT, "docs", `${doc}.md`), "utf8");
       expect(raw).toBe(source);
+    }
+    for (const extra of ["ui", "comparison"]) {
+      if (existsSync(join(ROOT, "docs", `${extra}.md`))) {
+        expect(existsSync(join(DIST, "docs", `${extra}.html`)), `${extra} html`).toBe(true);
+        expect(readFileSync(join(DIST, "docs", `${extra}.md`), "utf8")).toBe(readFileSync(join(ROOT, "docs", `${extra}.md`), "utf8"));
+      }
+    }
+    if (existsSync(join(ROOT, "docs", "ui.md")) && existsSync(join(ROOT, "docs", "img", "ui-overview.png"))) {
+      const image = readFileSync(join(DIST, "docs", "img", "ui-overview.png"));
+      const source = readFileSync(join(ROOT, "docs", "img", "ui-overview.png"));
+      expect(image.equals(source)).toBe(true);
     }
     expect(read("README.md")).toBe(readFileSync(join(ROOT, "README.md"), "utf8"));
     expect(read("Vessel-Architecture.md")).toBe(readFileSync(join(ROOT, "Vessel-Architecture.md"), "utf8"));
@@ -269,7 +287,7 @@ describe("agent-first surfaces", () => {
     expect(facts.license).toBe("MIT");
     expect(facts.agent.llmsTxt).toBe("https://vesselops.dev/llms.txt");
     expect(facts.agent.brief).toBe("https://vesselops.dev/agents.md");
-    expect(facts.docs.length).toBe(DOC_IDS.length);
+    expect(facts.docs.length).toBeGreaterThanOrEqual(DOC_IDS.length);
     for (const doc of facts.docs) {
       expect(existsSync(join(DIST, doc.html.replace("https://vesselops.dev", "").slice(1))), doc.html).toBe(true);
       expect(existsSync(join(DIST, doc.markdown.replace("https://vesselops.dev", "").slice(1))), doc.markdown).toBe(true);

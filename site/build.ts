@@ -2,10 +2,10 @@
 
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { addHeadingIdsAndToc, extractDocMeta, renderDocsPage, renderMarkdownDoc, stripNav, type DocEntry } from "./src/docs";
+import { extractDocMeta, renderDocsPage, renderMarkdownDoc, type DocEntry } from "./src/docs";
 import { renderAgentBrief, renderAgentsMd, renderIndexMd, renderLlmsFull, renderLlmsTxt, renderRobots, renderSitemap, renderWellKnown } from "./src/agents";
 import { renderHome } from "./src/home";
-import { SITE_URL, esc, pageShell } from "./src/shared";
+import { SITE_URL, pageShell } from "./src/shared";
 
 const SITE = import.meta.dir;
 const ROOT = resolve(SITE, "..");
@@ -17,6 +17,7 @@ interface DocDef {
   nav: string;
   group: string;
   rawPath: string;
+  optional?: boolean;
 }
 
 const DOC_DEFS: DocDef[] = [
@@ -25,12 +26,14 @@ const DOC_DEFS: DocDef[] = [
   { id: "manifest", source: "docs/manifest.md", nav: "Manifests and Compose", group: "Concepts", rawPath: "/docs/manifest.md" },
   { id: "cli", source: "docs/cli.md", nav: "CLI reference", group: "Reference", rawPath: "/docs/cli.md" },
   { id: "daemon-rpc", source: "docs/daemon-rpc.md", nav: "Daemon and RPC", group: "Reference", rawPath: "/docs/daemon-rpc.md" },
+  { id: "ui", source: "docs/ui.md", nav: "Read-only web page", group: "Reference", rawPath: "/docs/ui.md", optional: true },
   { id: "deployment", source: "docs/deployment.md", nav: "Deployment and releases", group: "Operations", rawPath: "/docs/deployment.md" },
   { id: "troubleshooting", source: "docs/troubleshooting.md", nav: "Troubleshooting", group: "Operations", rawPath: "/docs/troubleshooting.md" },
   { id: "escape", source: "docs/escape.md", nav: "Manual escape path", group: "Operations", rawPath: "/docs/escape.md" },
   { id: "development", source: "docs/development.md", nav: "Development guide", group: "Operations", rawPath: "/docs/development.md" },
   { id: "vessel-architecture", source: "Vessel-Architecture.md", nav: "Architecture brief", group: "Background", rawPath: "/Vessel-Architecture.md" },
   { id: "vessel-design-review", source: "Vessel-Design-Review.md", nav: "Design review", group: "Background", rawPath: "/Vessel-Design-Review.md" },
+  { id: "comparison", source: "docs/comparison.md", nav: "Comparison", group: "Background", rawPath: "/docs/comparison.md", optional: true },
 ];
 
 function ensureDir(path: string): void {
@@ -49,13 +52,24 @@ function copy(from: string, toRel: string): void {
   copyFileSync(from, to);
 }
 
+function copyDir(from: string, toRel: string): void {
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    if (entry.isDirectory()) copyDir(join(from, entry.name), `${toRel}/${entry.name}`);
+    else copy(join(from, entry.name), `${toRel}/${entry.name}`);
+  }
+}
+
 function loadDocs(): DocEntry[] {
-  return DOC_DEFS.map((def) => {
+  const loaded: DocEntry[] = [];
+  for (const def of DOC_DEFS) {
     const file = join(ROOT, def.source);
-    if (!existsSync(file)) throw new Error(`Missing doc source: ${def.source}`);
+    if (!existsSync(file)) {
+      if (def.optional) continue;
+      throw new Error(`Missing doc source: ${def.source}`);
+    }
     const markdown = readFileSync(file, "utf8");
     const meta = extractDocMeta(markdown, def.nav);
-    return {
+    loaded.push({
       id: def.id,
       sourceFile: def.source,
       nav: def.nav,
@@ -65,8 +79,9 @@ function loadDocs(): DocEntry[] {
       markdown,
       rawPath: def.rawPath,
       htmlPath: def.id === "index" ? "/docs/" : `/docs/${def.id}.html`,
-    };
-  });
+    });
+  }
+  return loaded;
 }
 
 function renderNotFound(): string {
@@ -114,6 +129,10 @@ function build(): void {
 
   const docs = loadDocs();
   const ids = new Set(docs.map((d) => d.id));
+
+  // Optional docs image assets (for example docs/img/ui-overview.png).
+  const docsImg = join(ROOT, "docs", "img");
+  if (existsSync(docsImg)) copyDir(docsImg, "docs/img");
 
   // Raw markdown mirrors. Links between markdown files stay valid because layout mirrors the repo.
   for (const doc of docs) {
