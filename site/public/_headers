@@ -1,0 +1,27 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'
+  Link: </llms.txt>; rel="describedby"; type="text/plain"
+/assets/*
+  Cache-Control: public, max-age=86400
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+/wasm/*
+  Cache-Control: public, max-age=31536000, immutable
+/llms.txt
+  Content-Type: text/plain; charset=utf-8
+/llms-full.txt
+  Content-Type: text/plain; charset=utf-8
+/agent-brief.txt
+  Content-Type: text/plain; charset=utf-8
+/agents.md
+  Content-Type: text/markdown; charset=utf-8
+/install.sh
+  Content-Type: text/x-shellscript; charset=utf-8
+/*.md
+  Content-Type: text/markdown; charset=utf-8
+/docs/*.md
+  Content-Type: text/markdown; charset=utf-8

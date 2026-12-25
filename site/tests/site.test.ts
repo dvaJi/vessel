@@ -1,0 +1,343 @@
+import { beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+
+const SITE = resolve(import.meta.dir, "..");
+const ROOT = resolve(SITE, "..");
+const DIST = join(SITE, "dist");
+
+const DOC_IDS = [
+  "index",
+  "architecture",
+  "manifest",
+  "cli",
+  "daemon-rpc",
+  "deployment",
+  "troubleshooting",
+  "escape",
+  "development",
+  "vessel-architecture",
+  "vessel-design-review",
+];
+
+function read(rel: string): string {
+  return readFileSync(join(DIST, rel), "utf8");
+}
+
+function walk(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) walk(full, out);
+    else out.push(full);
+  }
+  return out;
+}
+
+beforeAll(() => {
+  const proc = Bun.spawnSync(["bun", "run", "build.ts"], { cwd: SITE, stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) {
+    throw new Error(`site build failed: ${proc.stderr.toString()}\n${proc.stdout.toString()}`);
+  }
+});
+
+describe("site output and landing page", () => {
+  test("core pages and files exist", () => {
+    for (const rel of [
+      "index.html",
+      "404.html",
+      "assets/site.css",
+      "assets/app.js",
+      "assets/chart-grid.svg",
+      "favicon.svg",
+      "wasm/vessel-sim.wasm",
+      "fonts/newsreader-normal-latin.woff2",
+      "fonts/newsreader-italic-latin.woff2",
+      "fonts/familjen-grotesk-latin.woff2",
+      "fonts/jetbrains-mono-latin.woff2",
+      "blood/sim.blood.txt",
+      "install.sh",
+      "_headers",
+      "_redirects",
+      "og.png",
+      "llms.txt",
+      "llms-full.txt",
+      "agents.md",
+      "agent-brief.txt",
+      "index.md",
+      "README.md",
+      "robots.txt",
+      "sitemap.xml",
+      ".well-known/vessel.json",
+    ]) {
+      expect(existsSync(join(DIST, rel)), rel).toBe(true);
+    }
+    for (const id of DOC_IDS) {
+      expect(existsSync(join(DIST, "docs", id === "index" ? "index.html" : `${id}.html`)), id).toBe(true);
+    }
+    for (const doc of ["index", "architecture", "manifest", "cli", "daemon-rpc", "deployment", "troubleshooting", "escape", "development"]) {
+      expect(existsSync(join(DIST, "docs", `${doc}.md`)), doc).toBe(true);
+    }
+  });
+
+  test("home page has accessible structure, agent metadata and self-contained assets", () => {
+    const html = read("index.html");
+    expect(html).toContain("<html lang=\"en\">");
+    expect(html).toContain('<meta name="description"');
+    expect(html).toContain('<link rel="canonical" href="https://vesselops.dev/"');
+    expect(html).toContain('<link rel="alternate" type="text/markdown" href="/index.md"');
+    expect(html).toContain('<link rel="alternate" type="text/plain" href="/llms.txt"');
+    expect(html).toContain('class="skip-link" href="#main"');
+    expect(html).toContain('<main id="main">');
+    expect(html).toContain('id="plan-form"');
+    expect(html).toContain('id="wasm-chip"');
+    expect(html).toContain('src="/assets/app.js" defer');
+    expect(html).toContain('href="/assets/site.css"');
+    expect(html).toContain('href="/llms.txt"');
+    expect(html).toContain('href="/agents.md"');
+    expect(html).toContain('href="/.well-known/vessel.json"');
+    expect(html).toContain('href="/agent-brief.txt"');
+    expect(html).toContain("BLOOD → WASM");
+    expect(html).not.toContain("http://");
+    expect(html).not.toMatch(/<script(?![^>]*src=)[^>]*>/);
+    expect(html).not.toContain("undefined");
+    expect(html).not.toContain("[object Object]");
+  });
+
+  test("every generated HTML page has one h1, one main, a title and valid internal links", () => {
+    const htmlFiles = walk(DIST).filter((file) => file.endsWith(".html"));
+    expect(htmlFiles.length).toBeGreaterThanOrEqual(13);
+    for (const file of htmlFiles) {
+      const rel = relative(DIST, file).replaceAll("\\", "/");
+      const html = readFileSync(file, "utf8");
+      expect((html.match(/<h1[\s>]/g) || []).length, `${rel} h1 count`).toBe(1);
+      expect((html.match(/<main[\s>]/g) || []).length, `${rel} main count`).toBe(1);
+      expect(html, rel).toContain("<title>");
+      const links = [...html.matchAll(/(?:href|src)="([^"]+)"/g)].map((m) => m[1]);
+      for (const rawHref of links) {
+        const href = rawHref.replaceAll("&amp;", "&");
+        if (!href || href.startsWith("#") || /^(https?:|mailto:|tel:|data:)/i.test(href)) continue;
+        const clean = href.split("#")[0].split("?")[0];
+        if (!clean) continue;
+        let target = clean.startsWith("/") ? join(DIST, clean.slice(1)) : resolve(dirname(file), clean);
+        if (clean.endsWith("/")) target = join(target, "index.html");
+        if (!existsSync(target) || !statSync(target).isFile()) {
+          if (!clean.includes(".") && existsSync(`${target}.html`)) continue;
+          throw new Error(`broken internal link in ${rel}: ${href}`);
+        }
+      }
+      const assetUrls = [...html.matchAll(/(?:src|href)="(\/(?:assets|fonts|wasm)\/[^"]+)"/g)].map((m) => m[1]);
+      for (const asset of assetUrls) expect(existsSync(join(DIST, asset.slice(1))), asset).toBe(true);
+    }
+  });
+
+  test("CSS references only local existing assets and avoids banned reflexes", () => {
+    const css = read("assets/site.css");
+    for (const m of css.matchAll(/url\(["']?([^"')]+)["']?\)/g)) {
+      const url = m[1];
+      if (url.startsWith("/")) expect(existsSync(join(DIST, url.slice(1))), url).toBe(true);
+    }
+    expect(css).toContain("prefers-reduced-motion");
+    expect(css).toContain(":focus-visible");
+    expect(css).not.toMatch(/backdrop-filter/);
+    expect(css).not.toMatch(/(linear|radial|conic)-gradient/);
+    expect(css).not.toMatch(/border-radius:\s*(999|100)px/);
+    expect(css).not.toMatch(/\bInter\b|\bRoboto\b|Space Grotesk|Plus Jakarta/);
+    const tokens = [...css.matchAll(/(--[a-z0-9-]+):/g)].map((m) => m[1]);
+    for (const token of new Set(tokens)) {
+      expect(css.includes(`var(${token})`) || token === "--font-face", `unused token ${token}`).toBe(true);
+    }
+  });
+});
+
+describe("documentation pages", () => {
+  test("docs render markdown to HTML with headings, tables and code blocks", () => {
+    const cli = read("docs/cli.html");
+    expect(cli).toContain("<h1>CLI reference</h1>");
+    expect(cli).toContain('id="conventions"');
+    expect(cli).toContain('class="md-body"');
+    expect(cli).toContain("<table>");
+    expect(cli).toContain("<pre><code");
+    expect(cli).toContain('href="daemon-rpc.html"');
+    expect(cli).toContain('href="/docs/cli.md"');
+    expect(cli).toContain("vessel &lt;command&gt;");
+    expect(cli).toContain("Copy markdown");
+    expect(cli).toContain("On this page");
+    expect(cli).toContain("class=\"docs-nav\"");
+    expect((cli.match(/id="doc-body"/g) || []).length).toBe(1);
+    const bodySection = cli.split('<div class="md-body" id="doc-body">')[1].split('<nav class="doc-pager"')[0];
+    expect(bodySection).not.toContain("href=\"daemon-rpc.md");
+    expect(bodySection).not.toContain("is one native binary");
+  });
+
+  test("docs index and CLI summaries are not duplicated in the body", () => {
+    const index = read("docs/index.html");
+    expect(index).toContain("<h1>Vessel documentation</h1>");
+    expect(index).toContain('<p class="doc-summary">This directory is the documentation set');
+    const indexBody = index.split('<div class="md-body" id="doc-body">')[1].split('<nav class="doc-pager"')[0];
+    expect((indexBody.match(/This directory is the documentation set/g) || []).length).toBe(0);
+    expect(index).toContain("architecture.html");
+    expect(index).toContain("deployment.html");
+    expect(index).not.toContain("coming ba…");
+  });
+
+  test("raw markdown mirrors match repository sources", () => {
+    for (const doc of ["index", "architecture", "manifest", "cli", "daemon-rpc", "deployment", "troubleshooting", "escape", "development"]) {
+      const raw = readFileSync(join(DIST, "docs", `${doc}.md`), "utf8");
+      const source = readFileSync(join(ROOT, "docs", `${doc}.md`), "utf8");
+      expect(raw).toBe(source);
+    }
+    expect(read("README.md")).toBe(readFileSync(join(ROOT, "README.md"), "utf8"));
+    expect(read("Vessel-Architecture.md")).toBe(readFileSync(join(ROOT, "Vessel-Architecture.md"), "utf8"));
+    expect(read("Vessel-Design-Review.md")).toBe(readFileSync(join(ROOT, "Vessel-Design-Review.md"), "utf8"));
+  });
+});
+
+describe("agent-first surfaces", () => {
+  test("llms.txt follows the llmstxt shape and points at real pages", () => {
+    const llms = read("llms.txt");
+    expect(llms.startsWith("# Vessel\n\n> ")).toBe(true);
+    expect(llms).toContain("## Start here");
+    expect(llms).toContain("## Documentation");
+    expect(llms).toContain("https://vesselops.dev/agents.md");
+    expect(llms).toContain("https://vesselops.dev/llms-full.txt");
+    expect(llms).toContain("https://vesselops.dev/docs/architecture.md");
+    expect(llms).toContain("https://vesselops.dev/docs/deployment.md");
+    expect(llms).toContain("https://github.com/dvaJi/vessel");
+    expect(llms).not.toContain("vesselops.dev//");
+    expect(llms).not.toContain("undefined");
+    for (const m of llms.matchAll(/\((https:\/\/vesselops\.dev[^)]+)\)/g)) {
+      const path = m[1].replace("https://vesselops.dev", "").split("#")[0];
+      expect(existsSync(join(DIST, path.slice(1))), m[1]).toBe(true);
+    }
+  });
+
+  test("llms-full.txt concatenates every doc", () => {
+    const full = read("llms-full.txt");
+    expect(full.length).toBeGreaterThan(150_000);
+    for (const doc of DOC_IDS) {
+      const source = doc === "vessel-architecture" ? "Vessel-Architecture.md" : doc === "vessel-design-review" ? "Vessel-Design-Review.md" : `docs/${doc}.md`;
+      expect(full, doc).toContain(`source: ${source}`);
+    }
+    expect(full).toContain("Vessel full documentation");
+    expect(full).toContain("Agent rules and endpoints");
+    expect(full).not.toContain("undefined");
+  });
+
+  test("agents.md covers roles, workflow, rules and honest boundaries", () => {
+    const agents = read("agents.md");
+    for (const needle of [
+      "observer",
+      "deployment_agent",
+      "production_ci",
+      "edge_operator",
+      "administrator",
+      "vessel plan --file",
+      "vessel apply --plan",
+      "vessel rollback",
+      "audit.list",
+      "peer uid",
+      "64 KiB",
+      "10 second",
+      "@sha256:",
+      "Zero Trust",
+      "macOS",
+      "https://vesselops.dev/llms-full.txt",
+      "https://vesselops.dev/.well-known/vessel.json",
+    ]) {
+      expect(agents, needle).toContain(needle);
+    }
+    expect(agents).not.toContain("vesselops.dev//");
+  });
+
+  test("quick brief, index.md, well-known JSON, robots and sitemap are coherent", () => {
+    const brief = read("agent-brief.txt");
+    expect(brief).toContain("VESSEL QUICK BRIEF");
+    expect(brief).toContain("curl -fsSL https://vesselops.dev/install.sh | sh");
+    expect(brief).toContain("vessel rpc --socket");
+    expect(brief).toContain("production_ci");
+
+    const indexMd = read("index.md");
+    expect(indexMd.startsWith("# Vessel\n")).toBe(true);
+    expect(indexMd).toContain("## Quick facts");
+    expect(indexMd).toContain("https://vesselops.dev/agents.md");
+    expect(indexMd).toContain("https://github.com/dvaJi/vessel");
+
+    const facts = JSON.parse(read(".well-known/vessel.json"));
+    expect(facts.schema).toBe("vessel.well-known/v1");
+    expect(facts.name).toBe("Vessel");
+    expect(facts.version).toBe("v0.0.1");
+    expect(facts.license).toBe("MIT");
+    expect(facts.agent.llmsTxt).toBe("https://vesselops.dev/llms.txt");
+    expect(facts.agent.brief).toBe("https://vesselops.dev/agents.md");
+    expect(facts.docs.length).toBe(DOC_IDS.length);
+    for (const doc of facts.docs) {
+      expect(existsSync(join(DIST, doc.html.replace("https://vesselops.dev", "").slice(1))), doc.html).toBe(true);
+      expect(existsSync(join(DIST, doc.markdown.replace("https://vesselops.dev", "").slice(1))), doc.markdown).toBe(true);
+    }
+
+    const robots = read("robots.txt");
+    expect(robots).toContain("User-agent: *");
+    expect(robots).toContain("Allow: /");
+    expect(robots).toContain("Sitemap: https://vesselops.dev/sitemap.xml");
+    expect(robots).toContain("https://vesselops.dev/llms.txt");
+
+    const sitemap = read("sitemap.xml");
+    expect(sitemap).toContain("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">");
+    for (const path of ["/", "/docs/", "/docs/architecture.html", "/agents.md", "/llms.txt", "/llms-full.txt", "/agent-brief.txt", "/.well-known/vessel.json", "/install.sh", "/docs/cli.md"]) {
+      expect(sitemap, path).toContain(`<loc>https://vesselops.dev${path}</loc>`);
+    }
+    const locs = [...sitemap.matchAll(/<loc>https:\/\/vesselops\.dev([^<]*)<\/loc>/g)].map((m) => m[1]);
+    for (const loc of locs) {
+      expect(existsSync(join(DIST, loc.slice(1))), loc).toBe(true);
+    }
+  });
+});
+
+describe("public assets and deployment config", () => {
+  test("installer is POSIX-safe, arch-aware and checksum-verified", () => {
+    const sh = read("install.sh");
+    expect(sh.startsWith("#!/bin/sh\n")).toBe(true);
+    expect(sh).not.toContain("\r\n");
+    expect(sh).toContain("set -eu");
+    expect(sh).toContain("SHA256SUMS.txt");
+    expect(sh).toContain("x86_64|amd64");
+    expect(sh).toContain("aarch64|arm64");
+    expect(sh).toContain("checksum mismatch");
+    expect(sh).toContain("INSTALL_DIR");
+    expect(sh).toContain("curl -fsSL");
+    expect(sh).not.toContain("eval ");
+  });
+
+  test("_headers and _redirects carry the agent and security contracts", () => {
+    const headers = read("_headers");
+    expect(headers).toContain("Content-Security-Policy:");
+    expect(headers).toContain("default-src 'self'");
+    expect(headers).toContain("script-src 'self'");
+    expect(headers).toContain("X-Content-Type-Options: nosniff");
+    expect(headers).toContain("Content-Type: text/plain; charset=utf-8");
+    expect(headers).toContain("Content-Type: text/markdown; charset=utf-8");
+    const redirects = read("_redirects");
+    expect(redirects).toContain("/agents /agents.md 302");
+    expect(redirects).toContain("/llms /llms.txt 302");
+    expect(redirects).toContain("/install /install.sh 302");
+  });
+
+  test("fonts, wasm, og image and blood source have valid signatures", () => {
+    for (const font of readdirSync(join(DIST, "fonts"))) {
+      const bytes = readFileSync(join(DIST, "fonts", font));
+      expect(bytes.subarray(0, 4).toString("latin1")).toBe("wOF2");
+      expect(bytes.length).toBeGreaterThan(10_000);
+    }
+    const wasm = readFileSync(join(DIST, "wasm", "vessel-sim.wasm"));
+    expect(wasm.subarray(0, 4).toString("latin1")).toBe("\u0000asm");
+    expect(wasm.length).toBeLessThan(10_000);
+    const og = readFileSync(join(DIST, "og.png"));
+    expect(og.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    expect(og.length).toBeGreaterThan(20_000);
+
+    const blood = read("blood/sim.blood.txt");
+    expect(blood).toContain("@export(\"vessel_sim_hash\")");
+    expect(blood).toContain("@export(\"vessel_sim_step\")");
+    expect(blood).toContain("namespace vessel.site.sim");
+  });
+});

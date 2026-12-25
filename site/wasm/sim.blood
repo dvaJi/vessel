@@ -1,0 +1,190 @@
+// vessel.site.sim - plan validation, FNV-1a hashing and deployment-lifecycle transitions compiled to wasm32 for vesselops.dev.
+
+namespace vessel.site.sim;
+
+pub const SIM_VERSION: u32 = 1u32
+pub const ROOT_TAG: u32 = 0x5653_454cu32
+
+pub const STATE_PLANNED: u32 = 0u32
+pub const STATE_APPLIED: u32 = 1u32
+pub const STATE_DEPLOYING: u32 = 2u32
+pub const STATE_READY: u32 = 3u32
+pub const STATE_FAILED: u32 = 4u32
+pub const STATE_ROLLED_BACK: u32 = 5u32
+
+pub const EVENT_APPLY: u32 = 0u32
+pub const EVENT_DEPLOY: u32 = 1u32
+pub const EVENT_READY: u32 = 2u32
+pub const EVENT_FAIL_READINESS: u32 = 3u32
+pub const EVENT_ROLLBACK: u32 = 4u32
+pub const EVENT_RESET: u32 = 5u32
+
+pub const INVALID_TRANSITION: u32 = 0xffff_ffffu32
+
+// ── validation, mirrored from vessel.model (model.blood) ──────────────────────────────────────
+
+pub fn slug_ok(s: [u8]) -> bool {
+    if s.len == 0u64 || s.len > 63u64 { return false }
+    if s[0u64] == '-' { return false }
+    for i: u64 in 0..s.len {
+        let c: u8 = s[i]
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            ()
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn host_ok(s: [u8]) -> bool {
+    let n: u64 = s.len
+    if n == 0u64 || n > 253u64 { return false }
+    if s[0u64] == '.' || s[n - 1u64] == '.' { return false }
+    let prev_dot: bool = true
+    let label: u64 = 0u64
+    let dots: u64 = 0u64
+    for i: u64 in 0..n {
+        let c: u8 = s[i]
+        if c == '.' {
+            if prev_dot { return false }
+            if label == 0u64 || label > 63u64 { return false }
+            if s[i - 1u64] == '-' { return false }
+            prev_dot = true
+            label = 0u64
+            dots = dots + 1u64
+        } else if c == '-' {
+            if prev_dot { return false }
+            prev_dot = false
+            label = label + 1u64
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            prev_dot = false
+            label = label + 1u64
+        } else {
+            return false
+        }
+        if label > 63u64 { return false }
+    }
+    if label == 0u64 || dots == 0u64 { return false }
+    true
+}
+
+pub fn path_ok(s: [u8]) -> bool {
+    if s.len == 0u64 || s.len > 512u64 { return false }
+    if s[0u64] != '/' { return false }
+    for i: u64 in 0..s.len {
+        let c: u8 = s[i]
+        if c < 0x20u8 || c == 0x7fu8 { return false }
+    }
+    true
+}
+
+pub fn port_ok(port: u32) -> bool {
+    port >= 1u32 && port <= 65535u32
+}
+
+pub fn exposure_ok(is_public: u32, is_access: u32) -> bool {
+    !(is_public == 1u32 && is_access == 1u32)
+}
+
+pub fn production_image_ok(production: u32, image: [u8]) -> bool {
+    if production == 0u32 { return true }
+    let pat: str = "@sha256:"
+    if image.len < 8u64 { return false }
+    let i: u64 = 0u64
+    while i + 8u64 <= image.len {
+        let match_all: bool = true
+        for j: u64 in 0..8u64 {
+            if image[i + j] != std.text.byte(pat, j) { match_all = false }
+        }
+        if match_all { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// ── FNV-1a 64-bit, identical constants to vessel.model.fnv1a ──────────────────────────────────
+
+@overflow(wrap)
+pub fn fnv1a_bytes(s: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i: u64 in 0..s.len {
+        h = (h ^ s[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+// ── lifecycle state machine ──────────────────────────────────────────────────────────────────
+
+pub fn step_state(state: u32, event: u32) -> u32 {
+    if event == EVENT_RESET { return STATE_PLANNED }
+    if event == EVENT_APPLY && state == STATE_PLANNED { return STATE_APPLIED }
+    if event == EVENT_DEPLOY && state == STATE_APPLIED { return STATE_DEPLOYING }
+    if event == EVENT_READY && state == STATE_DEPLOYING { return STATE_READY }
+    if event == EVENT_FAIL_READINESS && state == STATE_DEPLOYING { return STATE_FAILED }
+    if event == EVENT_ROLLBACK && state == STATE_READY { return STATE_ROLLED_BACK }
+    INVALID_TRANSITION
+}
+
+// ── WASM exports: [u8] crosses as (ptr, len) ──────────────────────────────────────────────────
+
+@export("vessel_sim_version")
+pub fn exp_version() -> u32 { SIM_VERSION }
+
+@export("vessel_sim_slug")
+pub fn exp_slug(s: [u8]) -> u32 {
+    if vessel.site.sim.slug_ok(s) { 0u32 } else { 1u32 }
+}
+
+@export("vessel_sim_host")
+pub fn exp_host(s: [u8]) -> u32 {
+    if vessel.site.sim.host_ok(s) { 0u32 } else { 1u32 }
+}
+
+@export("vessel_sim_path")
+pub fn exp_path(s: [u8]) -> u32 {
+    if vessel.site.sim.path_ok(s) { 0u32 } else { 1u32 }
+}
+
+@export("vessel_sim_port")
+pub fn exp_port(port: u32) -> u32 {
+    if vessel.site.sim.port_ok(port) { 0u32 } else { 1u32 }
+}
+
+@export("vessel_sim_mix")
+pub fn exp_mix(is_public: u32, is_access: u32) -> u32 {
+    if vessel.site.sim.exposure_ok(is_public, is_access) { 0u32 } else { 1u32 }
+}
+
+@export("vessel_sim_image")
+pub fn exp_image(production: u32, image: [u8]) -> u32 {
+    if vessel.site.sim.production_image_ok(production, image) { 0u32 } else { 1u32 }
+}
+
+@export("vessel_sim_hash")
+pub fn exp_hash(s: [u8]) -> u64 {
+    vessel.site.sim.fnv1a_bytes(s)
+}
+
+@export("vessel_sim_step")
+pub fn exp_step(state: u32, event: u32) -> u32 {
+    vessel.site.sim.step_state(state, event)
+}
+
+/// Keep-alive anchor: a cdylib rooted at a function closes only over what that function calls.
+@export("vessel_sim_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == ROOT_TAG {
+        let one: [u8; 1] = [0u8]
+        let _ = vessel.site.sim.exp_version()
+        let _ = vessel.site.sim.exp_slug(one)
+        let _ = vessel.site.sim.exp_host(one)
+        let _ = vessel.site.sim.exp_path(one)
+        let _ = vessel.site.sim.exp_port(8080u32)
+        let _ = vessel.site.sim.exp_mix(1u32, 0u32)
+        let _ = vessel.site.sim.exp_image(0u32, one)
+        let _ = vessel.site.sim.exp_hash(one)
+        let _ = vessel.site.sim.exp_step(0u32, 0u32)
+    }
+    ROOT_TAG
+}

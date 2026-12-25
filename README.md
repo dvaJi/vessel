@@ -6,6 +6,8 @@ Vessel manages servers, projects, workloads, domains and releases through one na
 
 This repository is the **functional MVP** of the proposal in [Vessel-Architecture.md](Vessel-Architecture.md). The evidence, trade-offs and maturity assessment behind the design are in [Vessel-Design-Review.md](Vessel-Design-Review.md).
 
+Project site: **[vesselops.dev](https://vesselops.dev)** (source in [site/](site/), built with Bun and a Blood-compiled WebAssembly plan console; agent map at [`/llms.txt`](https://vesselops.dev/llms.txt)).
+
 ## Documentation
 
 Start at the documentation index: **[docs/index.md](docs/index.md)**.

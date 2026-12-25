@@ -1,0 +1,167 @@
+// vessel.site.build - static site generator for vesselops.dev. Run with `bun run build.ts`.
+
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { addHeadingIdsAndToc, extractDocMeta, renderDocsPage, renderMarkdownDoc, stripNav, type DocEntry } from "./src/docs";
+import { renderAgentBrief, renderAgentsMd, renderIndexMd, renderLlmsFull, renderLlmsTxt, renderRobots, renderSitemap, renderWellKnown } from "./src/agents";
+import { renderHome } from "./src/home";
+import { SITE_URL, esc, pageShell } from "./src/shared";
+
+const SITE = import.meta.dir;
+const ROOT = resolve(SITE, "..");
+const DIST = join(SITE, "dist");
+
+interface DocDef {
+  id: string;
+  source: string;
+  nav: string;
+  group: string;
+  rawPath: string;
+}
+
+const DOC_DEFS: DocDef[] = [
+  { id: "index", source: "docs/index.md", nav: "Documentation index", group: "Start", rawPath: "/docs/index.md" },
+  { id: "architecture", source: "docs/architecture.md", nav: "Architecture", group: "Concepts", rawPath: "/docs/architecture.md" },
+  { id: "manifest", source: "docs/manifest.md", nav: "Manifests and Compose", group: "Concepts", rawPath: "/docs/manifest.md" },
+  { id: "cli", source: "docs/cli.md", nav: "CLI reference", group: "Reference", rawPath: "/docs/cli.md" },
+  { id: "daemon-rpc", source: "docs/daemon-rpc.md", nav: "Daemon and RPC", group: "Reference", rawPath: "/docs/daemon-rpc.md" },
+  { id: "deployment", source: "docs/deployment.md", nav: "Deployment and releases", group: "Operations", rawPath: "/docs/deployment.md" },
+  { id: "troubleshooting", source: "docs/troubleshooting.md", nav: "Troubleshooting", group: "Operations", rawPath: "/docs/troubleshooting.md" },
+  { id: "escape", source: "docs/escape.md", nav: "Manual escape path", group: "Operations", rawPath: "/docs/escape.md" },
+  { id: "development", source: "docs/development.md", nav: "Development guide", group: "Operations", rawPath: "/docs/development.md" },
+  { id: "vessel-architecture", source: "Vessel-Architecture.md", nav: "Architecture brief", group: "Background", rawPath: "/Vessel-Architecture.md" },
+  { id: "vessel-design-review", source: "Vessel-Design-Review.md", nav: "Design review", group: "Background", rawPath: "/Vessel-Design-Review.md" },
+];
+
+function ensureDir(path: string): void {
+  mkdirSync(path, { recursive: true });
+}
+
+function write(rel: string, content: string | Uint8Array): void {
+  const path = join(DIST, rel);
+  ensureDir(dirname(path));
+  writeFileSync(path, content);
+}
+
+function copy(from: string, toRel: string): void {
+  const to = join(DIST, toRel);
+  ensureDir(dirname(to));
+  copyFileSync(from, to);
+}
+
+function loadDocs(): DocEntry[] {
+  return DOC_DEFS.map((def) => {
+    const file = join(ROOT, def.source);
+    if (!existsSync(file)) throw new Error(`Missing doc source: ${def.source}`);
+    const markdown = readFileSync(file, "utf8");
+    const meta = extractDocMeta(markdown, def.nav);
+    return {
+      id: def.id,
+      sourceFile: def.source,
+      nav: def.nav,
+      group: def.group,
+      title: meta.title,
+      description: meta.description,
+      markdown,
+      rawPath: def.rawPath,
+      htmlPath: def.id === "index" ? "/docs/" : `/docs/${def.id}.html`,
+    };
+  });
+}
+
+function renderNotFound(): string {
+  const content = `<main id="main" class="not-found shell">
+  <p class="section-index">404 / OFF THE CHART</p>
+  <h1 class="hero-title">No berth<br/><em>at this address.</em></h1>
+  <p class="hero-lede">The page does not exist. The documentation index and the agent map are still where you left them.</p>
+  <div class="hero-actions"><a class="button button-primary" href="/docs/">Read the docs</a><a class="button button-quiet" href="/llms.txt">Open llms.txt</a></div>
+</main>`;
+  return pageShell({
+    title: "404 · Vessel",
+    description: "Page not found on vesselops.dev.",
+    path: "/404.html",
+    current: "home",
+    bodyClass: "page-not-found",
+    content,
+  });
+}
+
+function build(): void {
+  rmSync(DIST, { recursive: true, force: true });
+  ensureDir(DIST);
+  ensureDir(join(DIST, "assets"));
+  ensureDir(join(DIST, "docs"));
+  ensureDir(join(DIST, "fonts"));
+  ensureDir(join(DIST, "wasm"));
+  ensureDir(join(DIST, "blood"));
+  ensureDir(join(DIST, ".well-known"));
+
+  // Static assets.
+  for (const name of readdirSync(join(SITE, "public", "fonts"))) {
+    copy(join(SITE, "public", "fonts", name), `fonts/${name}`);
+  }
+  copy(join(SITE, "public", "favicon.svg"), "favicon.svg");
+  copy(join(SITE, "public", "chart-grid.svg"), "assets/chart-grid.svg");
+  copy(join(SITE, "public", "wasm", "vessel-sim.wasm"), "wasm/vessel-sim.wasm");
+  copy(join(SITE, "src", "styles.css"), "assets/site.css");
+  copy(join(SITE, "src", "app.js"), "assets/app.js");
+  if (existsSync(join(SITE, "public", "og.png"))) copy(join(SITE, "public", "og.png"), "og.png");
+  if (existsSync(join(SITE, "public", "_headers"))) copy(join(SITE, "public", "_headers"), "_headers");
+  if (existsSync(join(SITE, "public", "_redirects"))) copy(join(SITE, "public", "_redirects"), "_redirects");
+  copy(join(SITE, "public", "install.sh"), "install.sh");
+  copy(join(SITE, "wasm", "sim.blood"), "blood/sim.blood.txt");
+  copy(join(SITE, "wasm", "package.blood"), "blood/package.blood.txt");
+
+  const docs = loadDocs();
+  const ids = new Set(docs.map((d) => d.id));
+
+  // Raw markdown mirrors. Links between markdown files stay valid because layout mirrors the repo.
+  for (const doc of docs) {
+    const raw = readFileSync(join(ROOT, doc.sourceFile), "utf8");
+    write(doc.rawPath.replace(/^\//, ""), raw);
+  }
+  write("README.md", readFileSync(join(ROOT, "README.md"), "utf8"));
+
+  // Documentation HTML pages.
+  for (const doc of docs) {
+    const rendered = renderMarkdownDoc(doc, ids);
+    const fileRel = doc.htmlPath === "/docs/" ? "docs/index.html" : doc.htmlPath.replace(/^\//, "");
+    write(fileRel, renderDocsPage(docs, rendered));
+  }
+
+  // Landing page.
+  write("index.html", renderHome());
+
+  // Agent-readable surfaces.
+  write("llms.txt", renderLlmsTxt(docs));
+  write("llms-full.txt", renderLlmsFull(docs));
+  write("agents.md", renderAgentsMd(docs));
+  write("agent-brief.txt", renderAgentBrief());
+  write("index.md", renderIndexMd());
+  write(".well-known/vessel.json", renderWellKnown(docs));
+  write("robots.txt", renderRobots());
+  write("404.html", renderNotFound());
+
+  // Sitemap.
+  const sitemapUrls: Array<{ loc: string; priority?: string }> = [
+    { loc: `${SITE_URL}/`, priority: "1.0" },
+    { loc: `${SITE_URL}/docs/`, priority: "0.9" },
+    ...docs.filter((d) => d.id !== "index").map((d) => ({ loc: `${SITE_URL}${d.htmlPath}`, priority: "0.8" })),
+    { loc: `${SITE_URL}/agents.md`, priority: "0.9" },
+    { loc: `${SITE_URL}/llms.txt`, priority: "0.8" },
+    { loc: `${SITE_URL}/llms-full.txt`, priority: "0.6" },
+    { loc: `${SITE_URL}/agent-brief.txt`, priority: "0.7" },
+    { loc: `${SITE_URL}/index.md`, priority: "0.6" },
+    { loc: `${SITE_URL}/.well-known/vessel.json`, priority: "0.6" },
+    { loc: `${SITE_URL}/install.sh`, priority: "0.6" },
+    ...docs.map((d) => ({ loc: `${SITE_URL}${d.rawPath}`, priority: "0.4" })),
+  ];
+  write("sitemap.xml", renderSitemap(sitemapUrls));
+
+  const wasmSize = readFileSync(join(SITE, "public", "wasm", "vessel-sim.wasm")).length;
+  const htmlCount = 1 + docs.length + 1;
+  console.log(`built ${htmlCount} HTML pages, ${docs.length} docs, llms.txt + agents.md + .well-known`);
+  console.log(`blood wasm: ${wasmSize} bytes; output: ${DIST}`);
+}
+
+build();
