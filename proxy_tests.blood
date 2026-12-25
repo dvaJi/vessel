@@ -1,0 +1,322 @@
+// Tests for vessel.proxy and for rollouts behind it: order of steps, failures at each stage, recovery.
+namespace vessel.tests.proxy;
+
+const IMG: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+
+fn manifest(update: str, readiness: str) -> vessel.model.Manifest {
+    vessel.model.Manifest {
+        project: "shop",
+        destination: "hel-1",
+        workloads: [
+            vessel.model.WorkloadSpec {
+                name: "api",
+                image: IMG,
+                port: 8080u64,
+                readiness: readiness.clone(),
+                update: update.clone(),
+                routes: [vessel.model.RouteSpec { host: "api.example.com", exposure: "public" }],
+            },
+            vessel.model.WorkloadSpec { name: "worker", image: IMG, port: 7000u64, readiness: "/up" },
+        ],
+    }
+}
+
+priv fn apply(m: vessel.model.Manifest) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    let inv = vessel.model.Inventory {
+        servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net" }],
+        zones: [vessel.model.ZoneSpec { name: "example.com" }],
+    }
+    let res = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m.clone(), inventory: inv }, "op", "administrator")?
+    let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: res.plan_id }, "op", "administrator", { op => vessel.edge.memory_provider(op) })?
+}
+
+priv fn joined(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for p in parts { out = if out.len() == 0u64 { p.clone() } else { "${out}${sep}${p}" } }
+    out
+}
+
+/// Records every command in `calls`; a command that contains `broken` fails.
+priv fn fake(mut calls: Vec<str>, broken: str, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let line: str = joined(spec.argv.clone(), " ")
+    calls.push(line.clone())
+    if broken.len() > 0u64 && line.contains(broken.clone()) {
+        return vessel.exec.RunResult { exit_code: 1i64, stderr: "broken" }
+    }
+    let out: str = if spec.argv.contains("inspect") { "running 0 t0\n" } else { "c1\n" }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+/// Position of the first command that contains `what`; fails the test when there is none.
+priv fn at(calls: Vec<str>, what: str) -> u64 fails { vessel.err.VError } {
+    for i in 0..calls.len() {
+        if calls[i].contains(what.clone()) { return i }
+    }
+    fail vessel.err.VError.NotFound { what: "command '${what}' in ${joined(calls, " | ")}" }
+}
+
+priv fn ran(calls: Vec<str>, what: str) -> bool {
+    for c in calls { if c.contains(what.clone()) { return true } }
+    false
+}
+
+priv fn deploy(workload: str, mut calls: Vec<str>, broken: str) -> vessel.store.JobRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.deploy.deploy(
+        vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: workload.clone(), image: IMG },
+        "op", "administrator", "/state",
+        { spec => fake(mut calls, broken.clone(), spec) },
+    )?
+}
+
+priv fn enable() needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let calls: Vec<str> = []
+    let _ = vessel.proxy.enable("/state", { spec => fake(mut calls, "", spec) })?
+}
+
+priv fn active(workload: str) -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    vessel.store.get_placement("hel-1", "shop", "production", workload.clone())?.map({ move p => p.active_release }) ?? -1i64
+}
+
+priv fn caddy() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("/state/proxy/config/caddy.json") ?? ""
+}
+
+test "a proxied update starts the new release, moves traffic, then stops the old one" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        enable()?
+        let first: Vec<str> = []
+        assert deploy("api", mut first, "")?.state == "done"
+        assert caddy().contains(r#""listen":["127.0.0.1:8080"]"#)
+        assert caddy().contains(r#""dial":"127.0.0.1:20001""#)
+
+        let calls: Vec<str> = []
+        let job = deploy("api", mut calls, "")?
+        assert job.state == "done"
+        assert active("api")? == 2i64
+        let up: u64 = at(calls, "releases/2/compose.yaml up")?
+        let ready: u64 = at(calls, "http://127.0.0.1:20002/health")?
+        let switched: u64 = at(calls, "caddy reload")?
+        let through: u64 = at(calls, "http://127.0.0.1:8080/health")?
+        let stopped: u64 = at(calls, "releases/1/compose.yaml rm --stop --force api-r1")?
+        assert up < ready && ready < switched && switched < through && through < stopped
+        assert caddy().contains("20002") && !caddy().contains("20001")
+
+        let text: str = std.sys.Fs.read_text("/state/releases/2/compose.yaml") ?? ""
+        assert text.contains("  api-r2:\n")
+        assert text.contains("container_name: \"vessel-shop-production-api-r2\"")
+        assert text.contains("127.0.0.1:20002:8080")
+        assert text.contains("aliases:\n          - \"api\"\n          - \"vessel-shop-production-api\"\n")
+    }
+}
+
+test "a failure before the switch or at it leaves the old container alone" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        enable()?
+        let first: Vec<str> = []
+        assert deploy("api", mut first, "")?.state == "done"
+        let stages: Vec<str> = ["pull", "up", "readiness", "switch", "switch", "proxy"]
+        for i in 0..stages.len() {
+            let id: u64 = i + 2u64
+            let broken: Vec<str> = ["compose.yaml pull", "releases/${id}/compose.yaml up", "2000${id}/health", "caddy reload", "8080/health", "proxy/compose.yaml up"]
+            let calls: Vec<str> = []
+            let job = deploy("api", mut calls, broken[i].clone())?
+            assert job.state == "failed"
+            assert job.stage == stages[i]
+            assert !ran(calls, "releases/1/compose.yaml")
+            assert active("api")? == 1i64
+            assert caddy().contains("20001") && !caddy().contains("2000${id}")
+            assert ran(calls, "rm --stop --force api-r${id}") == (i > 0u64)
+        }
+    }
+}
+
+test "the first proxied update takes the port over from the old container, or gives it back" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        let before: Vec<str> = []
+        assert deploy("api", mut before, "")?.state == "done"
+        assert !ran(before, "caddy")
+        enable()?
+
+        let failing: Vec<str> = []
+        assert deploy("api", mut failing, "caddy reload")?.stage == "switch"
+        assert at(failing, "releases/2/compose.yaml rm")? < at(failing, "releases/1/compose.yaml up")?
+        assert active("api")? == 1i64
+
+        let calls: Vec<str> = []
+        assert deploy("api", mut calls, "")?.state == "done"
+        let ready: u64 = at(calls, "20003/health")?
+        let gone: u64 = at(calls, "releases/1/compose.yaml rm --stop --force api")?
+        assert ready < gone && gone < at(calls, "caddy reload")?
+        assert active("api")? == 3i64
+
+        // Back to the release from before the proxy: Caddy lets go of the port before Docker takes it.
+        let back: Vec<str> = []
+        let req = vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "api", to_release: 1i64 }
+        assert vessel.deploy.rollback(req, "op", "administrator", { spec => fake(mut back, "", spec) })?.state == "done"
+        assert at(back, "caddy reload")? < at(back, "releases/1/compose.yaml up")?
+        assert at(back, "rm --stop --force api-r3")? < at(back, "releases/1/compose.yaml up")?
+        assert !caddy().contains("8080")
+        assert active("api")? == 1i64
+    }
+}
+
+test "only a routed workload that agrees gets two containers at once" {
+    let w = manifest("", "").workloads[0].clone()
+    assert vessel.compose.can_run_beside(w.clone())
+    assert !vessel.compose.can_run_beside(manifest("", "").workloads[1].clone())
+    assert !vessel.compose.can_run_beside(manifest("recreate", "").workloads[0].clone())
+    let with_volume = w.clone()
+    with_volume.volume = "data"
+    assert !vessel.compose.can_run_beside(with_volume)
+    let many = w.clone()
+    many.replicas = 2u64
+    assert !vessel.compose.can_run_beside(many)
+}
+
+test "an internal workload with readiness is probed on a private port" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        let calls: Vec<str> = []
+        assert deploy("worker", mut calls, "")?.state == "done"
+        assert ran(calls, "http://127.0.0.1:20001/up")
+        let text: str = std.sys.Fs.read_text("/state/releases/1/compose.yaml") ?? ""
+        assert text.contains("127.0.0.1:20001:7000")
+        assert text.contains("  worker:\n")
+    }
+}
+
+test "without readiness a container has to stay up, and answer when traffic moves to it" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", ""))?
+        let calls: Vec<str> = []
+        let looping = vessel.deploy.deploy(
+            vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "api", image: IMG },
+            "op", "administrator", "/state",
+            { spec =>
+                calls.push("x")
+                let out: str = if spec.argv.contains("inspect") { "running ${calls.len()} t\n" } else { "c1\n" }
+                vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+            },
+        )?
+        assert looping.stage == "readiness"
+        assert looping.output.contains("restarted right after")
+        enable()?
+        let silent: Vec<str> = []
+        assert deploy("api", mut silent, "curl -sS")?.output.contains("did not answer HTTP")
+    }
+}
+
+/// A running daemon job whose release `id` never finished.
+priv fn cut_off(principal: str) -> vessel.deploy.JobWork needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let req = vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "api", image: IMG }
+    let p = vessel.deploy.prepare_deploy(req, principal.clone(), "administrator", "/state")?
+    vessel.store.set_job_progress(p.job.id, "running", "up", p.job.result.clone(), "", 1i64)?
+    match p.work.clone() {
+        Option.Some(w) => w.clone(),
+        Option.None => fail vessel.err.VError.NotFound { what: "work" },
+    }
+}
+
+test "after a crash the active release serves and the other container goes" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        enable()?
+        let first: Vec<str> = []
+        assert deploy("api", mut first, "")?.state == "done"
+
+        // Before the commit: back to release 1, although the dead daemon still held the lease.
+        let cut = cut_off("ci")?
+        assert vessel.store.try_lease(vessel.proxy.LEASE_KEY.clone(), "daemon-${cut.job_id}", vessel.store.now_ns(), vessel.store.now_ns() + 1_000_000_000i64)?
+        let calls: Vec<str> = []
+        assert vessel.deploy.recover_interrupted({ spec => fake(mut calls, "", spec) })? == 1u64
+        assert ran(calls, "rm --stop --force api-r2")
+        assert !ran(calls, "rm --stop --force api-r1")
+        assert caddy().contains("20001")
+        assert vessel.store.get_placement("hel-1", "shop", "production", "api")?.map({ move p => p.status.clone() }) == Option.Some("deployed")
+        assert vessel.store.get_job(cut.job_id)?.map({ move j => j.state.clone() }) == Option.Some("failed")
+
+        // After the commit, while draining: the new release stays active and the old container goes.
+        let drained = cut_off("ci")?
+        match vessel.store.get_release(drained.release)? {
+            Option.Some(r) => vessel.store.activate_release(r, 1i64, 2i64)?,
+            Option.None => assert false,
+        }
+        let after: Vec<str> = []
+        assert vessel.deploy.recover_interrupted({ spec =>
+            let res = fake(mut after, "", spec)
+            if spec.argv.contains("ps") { vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "3\n1\n" } } else { res }
+        })? == 1u64
+        assert active("api")? == 3i64
+        assert ran(after, "rm --stop --force api-r1")
+        assert !ran(after, "rm --stop --force api-r3")
+        assert vessel.store.get_job(drained.job_id)?.map({ move j => j.state.clone() }) == Option.Some("done")
+        assert vessel.store.get_release(drained.release)?.map({ move r => r.state.clone() }) == Option.Some("active")
+    }
+}
+
+test "the lease keeps the CLI and the daemon apart until it runs out" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        assert vessel.store.try_lease("k", "daemon-1", 10i64, 20i64)?
+        assert !vessel.store.try_lease("k", "operator-2", 15i64, 30i64)?
+        vessel.store.drop_lease("k", "operator-2")?
+        assert !vessel.store.try_lease("k", "operator-2", 15i64, 30i64)?
+        assert vessel.store.try_lease("k", "operator-2", 21i64, 30i64)?
+        vessel.store.drop_lease("k", "daemon-*")?
+        assert !vessel.store.try_lease("k", "daemon-1", 22i64, 40i64)?
+        vessel.store.drop_lease("k", "operator-2")?
+        assert vessel.store.try_lease("k", "daemon-1", 22i64, 40i64)?
+    }
+}
+
+test "a version 1 database gets the port columns and keeps its releases" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script(r#"
+CREATE TABLE releases(id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT NOT NULL, project TEXT NOT NULL, environment TEXT NOT NULL, workload TEXT NOT NULL, image TEXT NOT NULL, config_hash TEXT NOT NULL DEFAULT '', compose_path TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL DEFAULT 0, prev_release INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('schema_version', '1');
+INSERT INTO releases(server, project, environment, workload, image) VALUES('hel-1', 'shop', 'production', 'api', 'img');
+"#)?
+        vessel.store.init_schema()?
+        assert vessel.store.schema_version()? == 2i64
+        let rel = vessel.store.get_release(1i64)?
+        assert rel.map({ move r => r.listen_port + r.upstream_port }) == Option.Some(0i64)
+        vessel.store.init_schema()?
+    }
+}
+
+test "a private port steps over ports that a manifest names" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        let m = manifest("", "")
+        m.workloads[0].host_port = 20005u64
+        apply(m)?
+        assert vessel.proxy.pick_port(5i64)? == 20006u64
+        assert vessel.proxy.pick_port(10005i64)? == 20006u64
+        assert vessel.proxy.pick_port(9999i64)? == 29999u64
+    }
+}
+
+test "the proxy needs an absolute directory and goes only when nothing uses it" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        let calls: Vec<str> = []
+        let relative: bool = try {
+            let _ = vessel.proxy.enable(".vessel/data", { spec => fake(mut calls, "", spec) })?
+            true
+        } catch { _ => false }
+        assert !relative
+        enable()?
+        assert deploy("api", mut calls, "")?.state == "done"
+        let off: Vec<str> = []
+        assert vessel.proxy.disable({ spec => fake(mut off, "", spec) })?.apps.len() == 1u64
+        assert !ran(off, "rm --stop")
+        let direct: Vec<str> = []
+        assert deploy("api", mut direct, "")?.state == "done"
+        assert vessel.proxy.disable({ spec => fake(mut off, "", spec) })?.apps.len() == 0u64
+        assert ran(off, "proxy/compose.yaml rm --stop --force proxy")
+    }
+}

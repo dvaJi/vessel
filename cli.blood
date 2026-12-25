@@ -88,6 +88,8 @@ Commands:
   job get JOB_ID
   logs WORKLOAD --server ALIAS [--env ENV] [--project NAME]
   history WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+  proxy enable [--state-dir DIR]  (Caddy in front of apps, for updates without a gap)
+  proxy disable | proxy status
   principal add NAME --role ROLE --uid UID
   secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]
   audit list [--json]
@@ -413,6 +415,24 @@ priv fn handle_rollback(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clo
     0u8
 }
 
+priv fn handle_proxy(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let status = if sub == "enable" {
+        vessel.proxy.enable(vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run(spec) })?
+    } else if sub == "disable" {
+        vessel.proxy.disable({ spec => vessel.exec.live_run(spec) })?
+    } else if sub == "status" {
+        vessel.proxy.status()?
+    } else {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel proxy enable|disable|status" }
+    }
+    if sub != "status" {
+        vessel.store.insert_event(vessel.store.now_ns(), "operator", "administrator", "proxy.${sub}", "proxy", "ok", "")?
+    }
+    let _ = vessel.cli.output(status)
+    0u8
+}
+
 priv fn handle_job(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(1u64) ?? ""
     if sub == "get" {
@@ -533,6 +553,8 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_deploy(args)?
     } else if cmd == "rollback" {
         return vessel.cli.handle_rollback(args)?
+    } else if cmd == "proxy" {
+        return vessel.cli.handle_proxy(args)?
     } else if cmd == "job" {
         return vessel.cli.handle_job(args)?
     } else if cmd == "logs" || cmd == "history" {

@@ -65,6 +65,8 @@ priv fn setup(env: str) -> () needs { sql.Db, std.sys.Clock } fails { vessel.err
 fn runner_ok(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
     if spec.argv.len() > 0u64 && spec.argv[0] == "curl" {
         vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "healthy\n" }
+    } else if spec.argv.contains("inspect") {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "running 0 t0\n" }
     } else {
         vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "ok\n" }
     }
