@@ -13,10 +13,12 @@ pub fn main() -> u8 {
             if wrote { 0u8 } else { 1u8 }
         } else if cmd_name == "rpc" {
             vessel.cli.run_rpc(argv.clone())
+        } else if cmd_name == "ui" {
+            vessel.cli.run_ui(argv.clone())
         } else {
             let db_path: str = vessel.cli.option_value(argv.clone(), "--db") ?? vessel.cli.DEFAULT_DB.clone()
             let outcome: Result<u8, sql.Error> = try {
-                let code: u8 = provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                let code: u8 = provide { sql.sqlite.Open(db_path.clone(), .{}), std.tasks.PoolTasks } {
                     vessel.cli.run(argv.clone())
                 }
                 Result.Ok(code)

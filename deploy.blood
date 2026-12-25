@@ -48,6 +48,39 @@ pub struct RollbackOutcome {
     pub steps: Vec<RollbackPlanStep>,
 }
 
+/// A recorded deploy or rollback job, ready to run. Plain data, so the daemon can hand it to its worker.
+@derive(std.Json, std.Eq, std.Show)
+pub struct JobWork {
+    pub job_id: i64,
+    pub kind: str,
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub release: i64,
+    pub image: str,
+    pub principal: str,
+    pub role: str,
+}
+
+/// Outcome of preparing a job. `work` is None when an idempotency key matched an earlier job.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Prepared {
+    pub job: vessel.store.JobRow,
+    pub work: Option<vessel.deploy.JobWork>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PreparedRollback {
+    pub outcome: vessel.deploy.RollbackOutcome,
+    pub work: Option<vessel.deploy.JobWork>,
+}
+
+/// Principal recorded for local CLI commands. Reserved: `principal add` refuses it.
+pub const LOCAL_PRINCIPAL: str = "operator"
+
+pub const INTERRUPTED: str = "interrupted: the daemon stopped before this job finished"
+
 pub fn job_target(server: str, project: str, environment: str, workload: str) -> str {
     "${server}/${project}/${environment}/${workload}"
 }
@@ -174,7 +207,26 @@ pub fn rollback_payload_hash(req: vessel.deploy.RollbackRequest, project: str) -
     "${h}"
 }
 
-pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.store.JobRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+priv fn require_job(id: i64) -> vessel.store.JobRow needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_job(id)? {
+        Option.Some(j) => j.clone(),
+        Option.None => fail vessel.err.VError.Storage { message: "job ${id} disappeared" },
+    }
+}
+
+priv fn load_spec(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db } fails { vessel.err.VError } {
+    let row = match vessel.store.get_workload(server.clone(), project.clone(), environment.clone(), workload.clone())? {
+        Option.Some(w) => w,
+        Option.None => fail vessel.err.VError.NotFound { what: "workload spec for '${workload}'" },
+    }
+    match vessel.model.decode_json<vessel.model.WorkloadSpec>(row.spec.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail e,
+    }
+}
+
+/// Validates a deploy, writes its release and Compose file and records a `queued` job. Starts nothing.
+pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state_dir: str) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     if !vessel.policy.allowed(role.clone(), "deploy") {
         fail vessel.err.VError.Forbidden { message: "role '${role}' cannot deploy" }
     }
@@ -190,15 +242,7 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
         Option.Some(p) => p,
         Option.None => fail vessel.err.VError.NotFound { what: "placement for '${req.workload}' on '${req.server}'" },
     }
-    let wl_opt = vessel.store.get_workload(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
-    let wl_row = match wl_opt {
-        Option.Some(w) => w,
-        Option.None => fail vessel.err.VError.NotFound { what: "workload spec for '${req.workload}'" },
-    }
-    let spec: vessel.model.WorkloadSpec = match vessel.model.decode_json<vessel.model.WorkloadSpec>(wl_row.spec.clone()) {
-        Result.Ok(v) => v,
-        Result.Err(e) => fail e,
-    }
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
 
     let payload_hash: str = vessel.deploy.deployment_payload_hash(req.clone(), project.clone())
     let key: str = req.idempotency_key.clone()
@@ -209,7 +253,7 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
                 if job.payload_hash != payload_hash {
                     fail vessel.err.VError.Conflict { message: "idempotency key '${key}' was already used with different inputs" }
                 }
-                return job.clone()
+                return vessel.deploy.Prepared { job: job.clone(), work: Option.None }
             }
             Option.None => (),
         }
@@ -245,7 +289,42 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
     vessel.store.set_release_config(release_id, compose_path.clone(), config_hash.clone())?
 
     let job_id: i64 = vessel.store.insert_job(principal.clone(), role.clone(), "deploy", target.clone(), req.request_id.clone(), key.clone(), payload_hash.clone(), created_at)?
-    vessel.store.set_job_progress(job_id, "running", "pull", "", "", created_at)?
+    // The release is stored right away: startup recovery reads it from a job that never finished.
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: req.image.clone(), error: "" })
+    vessel.store.set_job_progress(job_id, "queued", "queued", pending, "", created_at)?
+    let work = vessel.deploy.JobWork {
+        job_id,
+        kind: "deploy",
+        server: req.server.clone(),
+        project: project.clone(),
+        environment: req.environment.clone(),
+        workload: req.workload.clone(),
+        release: release_id,
+        image: req.image.clone(),
+        principal: principal.clone(),
+        role: role.clone(),
+    }
+    vessel.deploy.Prepared { job: vessel.deploy.require_job(job_id)?, work: Option.Some(work) }
+}
+
+/// Runs a prepared deploy: pull, up, readiness, then activation or compensation.
+priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let job_id: i64 = work.job_id
+    let release_id: i64 = work.release
+    let target: str = vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let compose_path: str = match vessel.store.get_release(release_id)? {
+        Option.Some(r) => r.compose_path.clone(),
+        Option.None => fail vessel.err.VError.NotFound { what: "release ${release_id}" },
+    }
+    // Read now, not when the job was queued: another job may have changed the active release since.
+    let prev_release: i64 = match vessel.store.get_placement(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())? {
+        Option.Some(p) => p.active_release,
+        Option.None => fail vessel.err.VError.NotFound { what: "placement for '${work.workload}' on '${work.server}'" },
+    }
+    vessel.store.set_release_prev(release_id, prev_release)?
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: work.image.clone(), error: "" })
+    vessel.store.set_job_progress(job_id, "running", "pull", pending.clone(), "", vessel.store.now_ns())?
 
     let output: std.bytes.Bytes = std.bytes.Bytes.new()
     let failed_stage: str = ""
@@ -253,7 +332,7 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
 
     let pull_res: vessel.exec.RunResult = run(vessel.exec.compose_pull(compose_path.clone()))
     output.push_str("pull: ${vessel.deploy.step_line(pull_res.clone())}\n")
-    vessel.store.set_job_progress(job_id, "running", "pull", "", vessel.deploy.output_for_job(output, spec.clone(), project.clone(), req.environment.clone()), created_at)?
+    vessel.store.set_job_progress(job_id, "running", "pull", pending.clone(), vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
     if !pull_res.ok {
         failed_stage = "pull"
         failed_msg = vessel.deploy.step_error(pull_res.clone())
@@ -262,7 +341,7 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
     if failed_stage.len() == 0u64 {
         let up_res: vessel.exec.RunResult = run(vessel.exec.compose_up(compose_path.clone()))
         output.push_str("up: ${vessel.deploy.step_line(up_res.clone())}\n")
-        vessel.store.set_job_progress(job_id, "running", "up", "", vessel.deploy.output_for_job(output, spec.clone(), project.clone(), req.environment.clone()), created_at)?
+        vessel.store.set_job_progress(job_id, "running", "up", pending.clone(), vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
         if !up_res.ok {
             failed_stage = "up"
             failed_msg = vessel.deploy.step_error(up_res.clone())
@@ -278,7 +357,7 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
                 failed_msg = "readiness probe failed for ${spec.readiness}"
             }
         }
-        vessel.store.set_job_progress(job_id, "running", "readiness", "", vessel.deploy.output_for_job(output, spec.clone(), project.clone(), req.environment.clone()), created_at)?
+        vessel.store.set_job_progress(job_id, "running", "readiness", pending.clone(), vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
     }
 
     if failed_stage.len() > 0u64 {
@@ -293,15 +372,11 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
             }
         }
         vessel.store.set_release_state(release_id, "failed")?
-        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: req.image.clone(), error: failed_msg.clone() })
+        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: work.image.clone(), error: failed_msg.clone() })
         let finished_at: i64 = vessel.store.now_ns()
-        vessel.store.set_job_progress(job_id, "failed", failed_stage.clone(), result_json, vessel.deploy.output_for_job(output, spec.clone(), project.clone(), req.environment.clone()), finished_at)?
-        vessel.store.insert_event(created_at, principal.clone(), role.clone(), "deploy", target.clone(), "failed", failed_stage.clone())?
-        let job_opt = vessel.store.get_job(job_id)?
-        match job_opt {
-            Option.Some(j) => return j.clone(),
-            Option.None => fail vessel.err.VError.Storage { message: "job ${job_id} disappeared" },
-        }
+        vessel.store.set_job_progress(job_id, "failed", failed_stage.clone(), result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
+        vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "deploy", target.clone(), "failed", failed_stage.clone())?
+        return
     }
 
     if prev_release > 0i64 {
@@ -309,18 +384,14 @@ pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state
     }
     vessel.store.set_release_state(release_id, "active")?
     let finished_at: i64 = vessel.store.now_ns()
-    vessel.store.set_placement_active(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), release_id, "deployed", finished_at)?
-    let result_json: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: req.image.clone(), error: "" })
-    vessel.store.set_job_progress(job_id, "done", "done", result_json, vessel.deploy.output_for_job(output, spec.clone(), project.clone(), req.environment.clone()), finished_at)?
-    vessel.store.insert_event(created_at, principal.clone(), role.clone(), "deploy", target.clone(), "ok", "release ${release_id}")?
-    let job_opt = vessel.store.get_job(job_id)?
-    match job_opt {
-        Option.Some(j) => j.clone(),
-        Option.None => fail vessel.err.VError.Storage { message: "job ${job_id} disappeared" },
-    }
+    vessel.store.set_placement_active(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone(), release_id, "deployed", finished_at)?
+    let result_json: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: work.image.clone(), error: "" })
+    vessel.store.set_job_progress(job_id, "done", "done", result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
+    vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "deploy", target.clone(), "ok", "release ${release_id}")?
 }
 
-pub fn rollback(req: vessel.deploy.RollbackRequest, principal: str, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.deploy.RollbackOutcome needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+/// Validates a rollback and records a `queued` job, or answers a dry run. Starts nothing.
+pub fn prepare_rollback(req: vessel.deploy.RollbackRequest, principal: str, role: str) -> vessel.deploy.PreparedRollback needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     if !vessel.policy.allowed(role.clone(), "rollback") {
         fail vessel.err.VError.Forbidden { message: "role '${role}' cannot roll back" }
     }
@@ -346,19 +417,13 @@ pub fn rollback(req: vessel.deploy.RollbackRequest, principal: str, role: str, r
     if current_active == req.to_release {
         fail vessel.err.VError.Conflict { message: "release ${req.to_release} is already active" }
     }
-    let spec: vessel.model.WorkloadSpec = match vessel.store.get_workload(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())? {
-        Option.Some(w) => match vessel.model.decode_json<vessel.model.WorkloadSpec>(w.spec.clone()) {
-            Result.Ok(v) => v,
-            Result.Err(e) => fail e,
-        },
-        Option.None => fail vessel.err.VError.NotFound { what: "workload spec for '${req.workload}'" },
-    }
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
     let steps: Vec<vessel.deploy.RollbackPlanStep> = [
         vessel.deploy.RollbackPlanStep { step: "compose-up", detail: "activate release ${req.to_release}: ${target.compose_path}" },
         vessel.deploy.RollbackPlanStep { step: "readiness", detail: "probe ${spec.readiness}" },
     ]
     if req.dry_run {
-        return vessel.deploy.RollbackOutcome { dry_run: true, job_id: 0i64, state: "planned", stage: "dry_run", from_release: current_active, to_release: req.to_release, steps }
+        return vessel.deploy.PreparedRollback { outcome: vessel.deploy.RollbackOutcome { dry_run: true, job_id: 0i64, state: "planned", stage: "dry_run", from_release: current_active, to_release: req.to_release, steps }, work: Option.None }
     }
     let exists: bool = try {
         std.sys.Fs.exists(target.compose_path.clone())?
@@ -377,7 +442,7 @@ pub fn rollback(req: vessel.deploy.RollbackRequest, principal: str, role: str, r
                 if job.payload_hash != payload_hash {
                     fail vessel.err.VError.Conflict { message: "idempotency key '${key}' was already used with different inputs" }
                 }
-                return vessel.deploy.RollbackOutcome { dry_run: false, job_id: job.id, state: job.state.clone(), stage: job.stage.clone(), from_release: current_active, to_release: req.to_release, steps }
+                return vessel.deploy.PreparedRollback { outcome: vessel.deploy.RollbackOutcome { dry_run: false, job_id: job.id, state: job.state.clone(), stage: job.stage.clone(), from_release: current_active, to_release: req.to_release, steps }, work: Option.None }
             }
             Option.None => (),
         }
@@ -386,7 +451,39 @@ pub fn rollback(req: vessel.deploy.RollbackRequest, principal: str, role: str, r
     let created_at: i64 = vessel.store.now_ns()
     let target_name: str = vessel.deploy.job_target(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())
     let job_id: i64 = vessel.store.insert_job(principal.clone(), role.clone(), "rollback", target_name.clone(), req.request_id.clone(), key.clone(), payload_hash.clone(), created_at)?
-    vessel.store.set_job_progress(job_id, "running", "compose-up", "", "", created_at)?
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: req.to_release, image: target.image.clone(), error: "" })
+    vessel.store.set_job_progress(job_id, "queued", "queued", pending, "", created_at)?
+    let work = vessel.deploy.JobWork {
+        job_id,
+        kind: "rollback",
+        server: req.server.clone(),
+        project: project.clone(),
+        environment: req.environment.clone(),
+        workload: req.workload.clone(),
+        release: req.to_release,
+        image: target.image.clone(),
+        principal: principal.clone(),
+        role: role.clone(),
+    }
+    let outcome = vessel.deploy.RollbackOutcome { dry_run: false, job_id, state: "queued", stage: "queued", from_release: current_active, to_release: req.to_release, steps }
+    vessel.deploy.PreparedRollback { outcome, work: Option.Some(work) }
+}
+
+/// Runs a prepared rollback: up with the older release, readiness, then activation or compensation.
+priv fn execute_rollback(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let job_id: i64 = work.job_id
+    let target_name: str = vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let target = match vessel.store.get_release(work.release)? {
+        Option.Some(r) => r,
+        Option.None => fail vessel.err.VError.NotFound { what: "release ${work.release}" },
+    }
+    let current_active: i64 = match vessel.store.get_placement(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())? {
+        Option.Some(p) => p.active_release,
+        Option.None => fail vessel.err.VError.NotFound { what: "placement for '${work.workload}' on '${work.server}'" },
+    }
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: target.image.clone(), error: "" })
+    vessel.store.set_job_progress(job_id, "running", "compose-up", pending, "", vessel.store.now_ns())?
     let output: std.bytes.Bytes = std.bytes.Bytes.new()
     let up_res: vessel.exec.RunResult = run(vessel.exec.compose_up(target.compose_path.clone()))
     output.push_str("up: ${vessel.deploy.step_line(up_res.clone())}\n")
@@ -418,18 +515,106 @@ pub fn rollback(req: vessel.deploy.RollbackRequest, principal: str, role: str, r
                 Option.None => (),
             }
         }
-        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: req.to_release, image: target.image.clone(), error: failed_msg.clone() })
-        vessel.store.set_job_progress(job_id, "failed", failed_stage.clone(), result_json, vessel.deploy.output_for_job(output, spec.clone(), project.clone(), req.environment.clone()), finished_at)?
-        vessel.store.insert_event(created_at, principal.clone(), role.clone(), "rollback", target_name.clone(), "failed", failed_stage.clone())?
-        return vessel.deploy.RollbackOutcome { dry_run: false, job_id, state: "failed", stage: failed_stage, from_release: current_active, to_release: req.to_release, steps }
+        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: target.image.clone(), error: failed_msg.clone() })
+        vessel.store.set_job_progress(job_id, "failed", failed_stage.clone(), result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
+        vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "rollback", target_name.clone(), "failed", failed_stage.clone())?
+        return
     }
-    if current_active > 0i64 {
+    if current_active > 0i64 && current_active != work.release {
         vessel.store.set_release_state(current_active, "superseded")?
     }
-    vessel.store.set_release_state(req.to_release, "active")?
-    vessel.store.set_placement_active(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), req.to_release, "deployed", finished_at)?
-    let result_json: str = std.json.encode(vessel.deploy.JobResult { release: req.to_release, image: target.image.clone(), error: "" })
-    vessel.store.set_job_progress(job_id, "done", "done", result_json, vessel.deploy.output_for_job(output, spec.clone(), project.clone(), req.environment.clone()), finished_at)?
-    vessel.store.insert_event(created_at, principal.clone(), role.clone(), "rollback", target_name.clone(), "ok", "release ${req.to_release}")?
-    vessel.deploy.RollbackOutcome { dry_run: false, job_id, state: "done", stage: "done", from_release: current_active, to_release: req.to_release, steps }
+    vessel.store.set_release_state(work.release, "active")?
+    vessel.store.set_placement_active(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone(), work.release, "deployed", finished_at)?
+    let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: target.image.clone(), error: "" })
+    vessel.store.set_job_progress(job_id, "done", "done", result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
+    vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "rollback", target_name.clone(), "ok", "release ${work.release}")?
+}
+
+/// Runs a prepared job to its end. A failure outside the pipeline (storage, missing rows) ends the
+/// job as `failed` too, so it never stays `running`.
+pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let outcome: Result<(), vessel.err.VError> = try {
+        if work.kind == "rollback" {
+            vessel.deploy.execute_rollback(work.clone(), run)?
+        } else {
+            vessel.deploy.execute_deploy(work.clone(), run)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            let info = vessel.err.detail(e.clone())
+            let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: work.image.clone(), error: info.message.clone() })
+            if work.kind != "rollback" { vessel.store.set_release_state(work.release, "failed")? }
+            vessel.store.set_job_progress(work.job_id, "failed", "internal", result_json, "", vessel.store.now_ns())?
+        }
+    }
+}
+
+/// Prepares and runs a deploy in the caller (local CLI and tests).
+pub fn deploy(req: vessel.deploy.DeployRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.store.JobRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let prepared = vessel.deploy.prepare_deploy(req, principal, role, state_dir)?
+    match prepared.work.clone() {
+        Option.Some(work) => {
+            vessel.deploy.execute(work, run)?
+            vessel.deploy.require_job(prepared.job.id)?
+        }
+        Option.None => prepared.job.clone(),
+    }
+}
+
+/// Prepares and runs a rollback in the caller (local CLI and tests).
+pub fn rollback(req: vessel.deploy.RollbackRequest, principal: str, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.deploy.RollbackOutcome needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let prepared = vessel.deploy.prepare_rollback(req, principal, role)?
+    match prepared.work.clone() {
+        Option.Some(work) => {
+            vessel.deploy.execute(work, run)?
+            vessel.deploy.refresh_outcome(prepared.outcome.clone())?
+        }
+        Option.None => prepared.outcome.clone(),
+    }
+}
+
+/// Copies the current state and stage of the outcome's job into it.
+pub fn refresh_outcome(out: vessel.deploy.RollbackOutcome) -> vessel.deploy.RollbackOutcome needs { sql.Db } fails { vessel.err.VError } {
+    let job = vessel.deploy.require_job(out.job_id)?
+    let next: vessel.deploy.RollbackOutcome = out.clone()
+    next.state = job.state.clone()
+    next.stage = job.stage.clone()
+    next
+}
+
+/// Ends jobs that an earlier daemon run left `queued` or `running`, and returns how many there were.
+/// They are not run again: nobody knows how far they got. A placement whose job had started gets the
+/// status `interrupted` until the next deploy or rollback succeeds, because its container may belong
+/// to either release. Local CLI jobs are left alone; one may be running right now.
+pub fn recover_interrupted() -> u64 needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let jobs: Vec<vessel.store.JobRow> = vessel.store.list_unfinished_jobs(vessel.deploy.LOCAL_PRINCIPAL.clone())?
+    let count: u64 = jobs.len()
+    for job in jobs {
+        let now: i64 = vessel.store.now_ns()
+        let known: vessel.deploy.JobResult = match vessel.model.decode_json<vessel.deploy.JobResult>(job.result.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => vessel.deploy.JobResult {},
+        }
+        match vessel.store.get_release(known.release)? {
+            Option.Some(rel) => {
+                if job.kind == "deploy" { vessel.store.set_release_state(rel.id, "failed")? }
+                if job.state == "running" {
+                    match vessel.store.get_placement(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone())? {
+                        Option.Some(p) => vessel.store.set_placement_active(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone(), p.active_release, "interrupted", now)?,
+                        Option.None => (),
+                    }
+                }
+            }
+            Option.None => (),
+        }
+        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: known.release, image: known.image.clone(), error: vessel.deploy.INTERRUPTED.clone() })
+        vessel.store.set_job_progress(job.id, "failed", job.stage.clone(), result_json, job.output.clone(), now)?
+        vessel.store.insert_event(now, job.principal.clone(), job.role.clone(), job.kind.clone(), job.target.clone(), "failed", "interrupted")?
+    }
+    count
 }

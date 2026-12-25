@@ -49,7 +49,7 @@ test "daemon handle_conn resolves peer uid and answers status over a socketpair"
         let line: str = "${req}\n"
         let bytes: Vec<u8> = std.bytes.of_str(line)
         std.sys.Net.send(a, bytes)?
-        vessel.daemon.handle_conn(b, "/state", "memory", "")
+        vessel.daemon.handle_conn(b, "/state", "memory", "", { _ => () })
         let resp = vessel.daemon.read_line_within(a, 1_000_000_000u64)
         match resp {
             Result.Ok(text) => {
@@ -78,7 +78,7 @@ test "daemon handle_conn returns bad_request for malformed frames" {
         let bad: str = "not-json\n"
         let bytes: Vec<u8> = std.bytes.of_str(bad)
         std.sys.Net.send(a, bytes)?
-        vessel.daemon.handle_conn(b, "/state", "memory", "")
+        vessel.daemon.handle_conn(b, "/state", "memory", "", { _ => () })
         let resp = vessel.daemon.read_line_within(a, 1_000_000_000u64)
         match resp {
             Result.Ok(text) => {

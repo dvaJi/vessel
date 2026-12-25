@@ -2,6 +2,9 @@
 namespace vessel.rpc;
 
 pub const MAX_FRAME_BYTES: u64 = 65_536u64;
+/// Replies may be larger than requests: job listings and audit exports carry stored text.
+pub const MAX_REPLY_BYTES: u64 = 16_777_216u64;
+pub const MAX_PAGE: i64 = 200i64;
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct Request {
@@ -73,6 +76,36 @@ pub struct EventsResult {
     pub events: Vec<vessel.store.EventRow>,
 }
 
+/// `limit` = 0 means the operation's default; `before_id` = 0 starts at the newest row.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct PageRequest {
+    pub limit: i64 = 0i64,
+    pub before_id: i64 = 0i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlacementsResult {
+    pub placements: Vec<vessel.store.PlacementRow>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct JobsResult {
+    pub jobs: Vec<vessel.store.JobSummaryRow>,
+}
+
+priv fn parse_page(payload: str) -> Result<vessel.rpc.PageRequest, vessel.err.VError> {
+    if payload.len() == 0u64 { return Result.Ok(vessel.rpc.PageRequest {}) }
+    match vessel.model.decode_json<vessel.rpc.PageRequest>(payload) {
+        Result.Ok(p) => {
+            if p.limit < 0i64 || p.limit > vessel.rpc.MAX_PAGE || p.before_id < 0i64 {
+                return Result.Err(vessel.err.VError.BadRequest { message: "limit must be 0..${vessel.rpc.MAX_PAGE} and before_id not negative" })
+            }
+            Result.Ok(p)
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+}
+
 pub fn parse_request(line: str) -> Result<vessel.rpc.Request, vessel.err.VError> {
     vessel.model.decode_json<vessel.rpc.Request>(line)
 }
@@ -105,7 +138,9 @@ priv fn respond(id: str, outcome: Result<str, vessel.err.VError>) -> vessel.rpc.
     }
 }
 
-pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+/// Answers one request. Deploys and rollbacks are recorded here and handed to `submit`, which may run
+/// them right away or queue them; the reply carries the job as it is after `submit` returns.
+pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     let req_id: str = req.id.clone()
     if req.v != 1u64 {
         return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.BadRequest { message: "unsupported protocol version ${req.v}" }))
@@ -121,6 +156,33 @@ pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir:
         let outcome: Result<str, vessel.err.VError> = try {
             let info = vessel.store.stats()?
             Result.Ok(std.json.encode(info))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "whoami" {
+        return vessel.rpc.respond(req_id.clone(), Result.Ok(std.json.encode(identity.clone())))
+    }
+
+    if req.op == "placements.list" || req.op == "jobs.list" {
+        if !vessel.policy.allowed(identity.role.clone(), req.op.clone()) {
+            return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot read ${req.op}" }))
+        }
+        let page: vessel.rpc.PageRequest = match vessel.rpc.parse_page(req.payload.clone()) {
+            Result.Ok(p) => p,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
+        let outcome: Result<str, vessel.err.VError> = try {
+            if req.op == "jobs.list" {
+                let limit: i64 = if page.limit == 0i64 { 50i64 } else { page.limit }
+                let jobs = vessel.store.list_jobs(page.before_id, limit)?
+                Result.Ok(std.json.encode(vessel.rpc.JobsResult { jobs }))
+            } else {
+                let placements = vessel.store.list_placements("")?
+                Result.Ok(std.json.encode(vessel.rpc.PlacementsResult { placements }))
+            }
         } catch {
             e => Result.Err(e),
         }
@@ -252,8 +314,15 @@ pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir:
             Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
         }
         let outcome: Result<str, vessel.err.VError> = try {
-            let job = vessel.deploy.deploy(parsed, identity.name.clone(), identity.role.clone(), state_dir.clone(), run)?
-            Result.Ok(std.json.encode(job))
+            let prepared = vessel.deploy.prepare_deploy(parsed, identity.name.clone(), identity.role.clone(), state_dir.clone())?
+            match prepared.work.clone() {
+                Option.Some(work) => submit(work),
+                Option.None => (),
+            }
+            match vessel.store.get_job(prepared.job.id)? {
+                Option.Some(j) => Result.Ok(std.json.encode(j.clone())),
+                Option.None => Result.Err(vessel.err.VError.Storage { message: "job ${prepared.job.id} disappeared" }),
+            }
         } catch {
             e => Result.Err(e),
         }
@@ -269,8 +338,14 @@ pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir:
             Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
         }
         let outcome: Result<str, vessel.err.VError> = try {
-            let out = vessel.deploy.rollback(parsed, identity.name.clone(), identity.role.clone(), run)?
-            Result.Ok(std.json.encode(out))
+            let prepared = vessel.deploy.prepare_rollback(parsed, identity.name.clone(), identity.role.clone())?
+            match prepared.work.clone() {
+                Option.Some(work) => {
+                    submit(work)
+                    Result.Ok(std.json.encode(vessel.deploy.refresh_outcome(prepared.outcome.clone())?))
+                }
+                Option.None => Result.Ok(std.json.encode(prepared.outcome.clone())),
+            }
         } catch {
             e => Result.Err(e),
         }
@@ -281,8 +356,16 @@ pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir:
         if !vessel.policy.allowed(identity.role.clone(), "audit.list") {
             return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot read audit events" }))
         }
+        let page: vessel.rpc.PageRequest = match vessel.rpc.parse_page(req.payload.clone()) {
+            Result.Ok(p) => p,
+            Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
+        }
         let outcome: Result<str, vessel.err.VError> = try {
-            let events = vessel.store.list_events()?
+            let events = if page.limit == 0i64 && page.before_id == 0i64 {
+                vessel.store.list_events()?
+            } else {
+                vessel.store.list_events_page(page.before_id, if page.limit == 0i64 { 50i64 } else { page.limit })?
+            }
             Result.Ok(std.json.encode(vessel.rpc.EventsResult { events }))
         } catch {
             e => Result.Err(e),

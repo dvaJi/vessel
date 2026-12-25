@@ -110,6 +110,20 @@ pub struct EventRow {
     pub detail: str,
 }
 
+/// Job listing row: everything but the (up to 32 KiB) output, so pages stay small.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct JobSummaryRow {
+    pub id: i64,
+    pub principal: str,
+    pub role: str,
+    pub kind: str,
+    pub target: str,
+    pub state: str,
+    pub stage: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 pub const SCHEMA_VERSION: i64 = 1i64
 
 @derive(std.Json, Eq, Show, Copy)
@@ -427,6 +441,15 @@ pub fn set_release_state(id: i64, state: str) needs { sql.Db } fails { vessel.er
     }
 }
 
+/// Records which release was active when this one started to roll out.
+pub fn set_release_prev(id: i64, prev_release: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec("UPDATE releases SET prev_release = ? WHERE id = ?", [sql.int(prev_release), sql.int(id)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
 pub fn get_release(id: i64) -> Option<ReleaseRow> needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.query_opt<ReleaseRow>(
@@ -526,6 +549,30 @@ pub fn list_jobs_for_target(target: str) -> Vec<JobRow> needs { sql.Db } fails {
     }
 }
 
+/// Newest jobs first, without output. `before_id` = 0 starts at the newest job.
+pub fn list_jobs(before_id: i64, limit: i64) -> Vec<JobSummaryRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<JobSummaryRow>(
+            "SELECT id, principal, role, kind, target, state, stage, created_at, updated_at FROM jobs WHERE (? = 0 OR id < ?) ORDER BY id DESC LIMIT ?",
+            [sql.int(before_id), sql.int(before_id), sql.int(limit)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Jobs that never reached a final state, oldest first, except those run by `skip_principal`.
+pub fn list_unfinished_jobs(skip_principal: str) -> Vec<JobRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<JobRow>(
+            "SELECT id, principal, role, kind, target, request_id, idempotency_key, payload_hash, state, stage, result, output, created_at, updated_at FROM jobs WHERE state IN ('queued', 'running') AND principal <> ? ORDER BY id",
+            [sql.text(skip_principal)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
 pub fn set_job_progress(id: i64, state: str, stage: str, result: str, output: str, updated_at: i64) needs { sql.Db } fails { vessel.err.VError } {
     try {
         let _ = sql.exec(
@@ -551,6 +598,18 @@ pub fn insert_event(at: i64, principal: str, role: str, action: str, target: str
 pub fn list_events() -> Vec<EventRow> needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.query_as<EventRow>("SELECT id, at, principal, role, action, target, outcome, detail FROM events ORDER BY id", [])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Newest events first. `before_id` = 0 starts at the newest event.
+pub fn list_events_page(before_id: i64, limit: i64) -> Vec<EventRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<EventRow>(
+            "SELECT id, at, principal, role, action, target, outcome, detail FROM events WHERE (? = 0 OR id < ?) ORDER BY id DESC LIMIT ?",
+            [sql.int(before_id), sql.int(before_id), sql.int(limit)],
+        )?
     } catch {
         e => fail vessel.store.storage_error(e),
     }
