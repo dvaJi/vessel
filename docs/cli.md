@@ -152,7 +152,7 @@ Prints the job row:
 
 - Exit code `0` when `state` is `done`; `1` when `state` is `failed` (the job JSON still prints; `stage` is the failed step, `result` holds the error).
 - The same `--idempotency-key` with the same request returns the stored job (no new release); a different request under the same key fails with `conflict`.
-- Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line, or `kept serving` when the old container was never stopped. Without a readiness path the line is `running: ok`. Behind the proxy there are also `switch:` and `stop release N:` lines, and the job ends about 10 seconds after traffic moved.
+- Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line, or `kept serving` when the old container was never stopped. Without a readiness path the line is `running: ok`. Behind the proxy there are also `switch:` and `remove release N:` lines, and the job ends about 10 seconds after traffic moved.
 
 ### `vessel rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME] [--dry-run] [--idempotency-key KEY] [--request-id ID]`
 

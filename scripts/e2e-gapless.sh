@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Updates without a gap, with real containers and constant traffic.
-# Needs Docker with Compose, curl and python3. Uses 127.0.0.1:$PORT and the container name
+# Needs Docker with Compose, curl and python3. Uses 127.0.0.1:$PORT, the port after it and the container name
 # vessel-proxy, so do not run it on a server that already uses Vessel's proxy.
 set -euo pipefail
 
 BIN="$(readlink -f "${1:-dist/vessel}")"
 PORT="${PORT:-18480}"
+OTHER=$((PORT + 1))
 V1="${V1:-traefik/whoami:v1.10.3}"
 V2="${V2:-traefik/whoami:v1.11.0}"
 BROKEN="${BROKEN:-alpine:3.22}" # has no web server: its shell ends at once
@@ -41,12 +42,13 @@ fail() {
 }
 ok() { echo "ok: $*"; }
 
-# Two clients: one opens a connection per request, one keeps its connection. A request fails on a
-# refused or cut connection and on any status other than 200.
+# Two clients open a connection per request, one keeps its connection. A request fails on a refused or
+# cut connection and on any status other than 200. One case is counted apart: a kept connection that
+# the server closes between two requests, after which every HTTP client sends the request again.
 cat > "$TMP/load.py" <<'PY'
 import http.client, os, sys, threading, time
 port, stop, out = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-total, bad, lock = [0], [], threading.Lock()
+total, bad, lock, reopened = [0], [], threading.Lock(), [0]
 def client(keep):
     conn = None
     while not os.path.exists(stop):
@@ -58,8 +60,9 @@ def client(keep):
         except Exception as e:
             err, r = repr(e), None
             conn.close(); conn = None
-            # HTTP lets a server close an idle connection; clients then send the request again.
-            if reused and isinstance(e, (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError)): continue
+            if reused and isinstance(e, (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError)):
+                with lock: reopened[0] += 1
+                continue
         if not keep or (r is not None and r.will_close):
             if conn: conn.close()
             conn = None
@@ -69,15 +72,15 @@ def client(keep):
         time.sleep(0.01)
 ts = [threading.Thread(target=client, args=(k,)) for k in (False, False, True)]
 [t.start() for t in ts]; [t.join() for t in ts]
-with open(out, "w") as f: f.write("%d %d\n" % (total[0], len(bad)) + "\n".join(bad[:20]) + "\n")
+with open(out, "w") as f: f.write("%d %d %d\n" % (total[0], len(bad), reopened[0]) + "\n".join(bad[:20]) + "\n")
 PY
 load_start() { rm -f "$TMP/stop"; python3 -I "$TMP/load.py" "$PORT" "$TMP/stop" "$TMP/load.txt" & LOAD_PID=$!; sleep 0.5; }
-load_stop() { sleep 0.5; touch "$TMP/stop"; wait "$LOAD_PID"; LOAD_PID=""; read -r TOTAL BAD < "$TMP/load.txt"; }
+load_stop() { sleep 0.5; touch "$TMP/stop"; wait "$LOAD_PID"; LOAD_PID=""; read -r TOTAL BAD REOPENED < "$TMP/load.txt"; }
 no_gap() {
   load_stop
   [ "$TOTAL" -gt 50 ] || fail "$1: only $TOTAL requests were sent"
   [ "$BAD" = 0 ] || fail "$1: $BAD of $TOTAL requests failed: $(sed -n '2,6p' "$TMP/load.txt")"
-  ok "$1: $TOTAL requests, 0 failed"
+  ok "$1: $TOTAL requests, 0 failed, $REOPENED kept connections reopened"
 }
 deploy() { "${V[@]}" deploy web --server here --project e2egap --env staging --image "$1"; }
 containers() { docker ps -a --filter label=vessel.project=e2egap --filter label=vessel.workload=web --format '{{.Names}}' | sort | tr '\n' ' '; }
@@ -104,6 +107,7 @@ rpc_deploy() { rpc "{\"v\":1,\"id\":\"d\",\"op\":\"deploy\",\"payload\":\"{\\\"s
 cat > "$TMP/manifest.json" <<JSON
 {"version":1,"project":"e2egap","environment":"staging","destination":"here","workloads":[
   {"name":"web","image":"$V1","port":80,"host_port":$PORT,"readiness":"/health","routes":[{"host":"web.example.com","exposure":"public"}]},
+  {"name":"other","image":"$V1","port":80,"host_port":$OTHER,"readiness":"/health","routes":[{"host":"other.example.com","exposure":"public"}]},
   {"name":"inner","image":"$V1","port":80,"readiness":"/health"},
   {"name":"crash","image":"$BROKEN"}]}
 JSON
@@ -127,15 +131,31 @@ load_stop
 serves vessel-e2egap-staging-web-r4 "hand-over"
 ok "hand-over: $BAD of $TOTAL requests failed (one short gap is expected here)"
 
-# 3. An update under load, with a request that is open across the switch.
+# A second app behind the same proxy, and a third that wants the port of the first.
+"${V[@]}" deploy other --server here --project e2egap --env staging --image "$V1" >/dev/null || fail "second app"
+sed 's/"staging"/"qa"/; s/\.example\.com/-qa.example.com/g' "$TMP/manifest.json" > "$TMP/qa.json"
+PLAN="$("${V[@]}" --inventory "$TMP/inv.json" plan --file "$TMP/qa.json" | sed -n 's/.*"plan_id":\([0-9]*\).*/\1/p')"
+"${V[@]}" apply --plan "$PLAN" >/dev/null
+if "${V[@]}" deploy web --server here --project e2egap --env qa --image "$V2" > "$TMP/qa.out"; then fail "an app took the port of another one"; fi
+grep -q 'already serves' "$TMP/qa.out" || fail "port conflict: $(cat "$TMP/qa.out")"
+serves vessel-e2egap-staging-web-r4 "port conflict"
+ok "a port that another app serves is refused"
+
+# 3. An update under load, with a request that is open across the switch, and a long one to the
+# other app, which must not notice the update at all.
 load_start
+curl -s -o /dev/null -w '%{http_code}' --max-time 40 "http://127.0.0.1:$OTHER/?wait=16s" > "$TMP/long.txt" &
+LONG=$!
 ( sleep 1; for _ in $(seq 1 12); do curl -s -o /dev/null -w '%{http_code}\n' --max-time 20 "http://127.0.0.1:$PORT/?wait=3s" & sleep 0.7; done; wait ) > "$TMP/slow.txt" &
 SLOW=$!
 deploy "$V2" >/dev/null || fail "update"
 wait "$SLOW"
+wait "$LONG" || true
+[ "$(cat "$TMP/long.txt")" = 200 ] || fail "an update of one app cut a request to another: $(cat "$TMP/long.txt")"
+ok "a 16 s request to another app survived the update"
 no_gap "update"
 [ "$(sort -u "$TMP/slow.txt")" = 200 ] || fail "a request open across the switch was cut: $(sort "$TMP/slow.txt" | uniq -c)"
-serves vessel-e2egap-staging-web-r5 "update"
+serves vessel-e2egap-staging-web-r6 "update"
 HEADERS="$(curl -s -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Forwarded-Proto: https' "http://127.0.0.1:$PORT/")"
 grep -qi '^X-Forwarded-For: 203.0.113.9[[:space:]]*$' <<<"$HEADERS" || fail "X-Forwarded-For changed: $HEADERS"
 grep -qi '^X-Forwarded-Proto: https[[:space:]]*$' <<<"$HEADERS" || fail "X-Forwarded-Proto changed: $HEADERS"
@@ -145,7 +165,7 @@ ok "forwarding headers reach the app unchanged"
 load_start
 if deploy "$BROKEN" >/dev/null; then fail "a broken release was accepted"; fi
 no_gap "broken release"
-serves vessel-e2egap-staging-web-r5 "broken release"
+serves vessel-e2egap-staging-web-r6 "broken release"
 
 # 5. Rollback.
 load_start
@@ -161,13 +181,13 @@ wait_stage "$JOB" '"stage":"drain"'
 kill -9 "$DAEMON_PID"; wait "$DAEMON_PID" 2>/dev/null || true
 start_daemon
 wait_stage "$JOB" '"state":"done"'
-serves vessel-e2egap-staging-web-r7 "crash while draining"
+serves vessel-e2egap-staging-web-r8 "crash while draining"
 JOB="$(rpc_deploy "$BROKEN")"
 wait_stage "$JOB" '"stage":"up"'
 kill -9 "$DAEMON_PID"; wait "$DAEMON_PID" 2>/dev/null || true
 start_daemon
 no_gap "daemon killed twice"
-serves vessel-e2egap-staging-web-r7 "crash before the switch"
+serves vessel-e2egap-staging-web-r8 "crash before the switch"
 case "$("${V[@]}" job get "$JOB")" in *interrupted*) ;; *) fail "the cut job is not marked" ;; esac
 kill "$DAEMON_PID"; wait "$DAEMON_PID" 2>/dev/null || true; DAEMON_PID=""
 
@@ -185,6 +205,9 @@ fi
 deploy "$V1" >/dev/null || fail "deploy after disable"
 serves vessel-e2egap-staging-web "after disable"
 "${V[@]}" proxy disable >/dev/null || fail "second proxy disable"
+docker inspect vessel-proxy >/dev/null 2>&1 || fail "the proxy went away while the second app still used it"
+"${V[@]}" deploy other --server here --project e2egap --env staging --image "$V1" >/dev/null || fail "second app after disable"
+"${V[@]}" proxy disable >/dev/null || fail "third proxy disable"
 if docker inspect vessel-proxy >/dev/null 2>&1; then fail "the proxy container is still there"; fi
 curl -fsS -o /dev/null "http://127.0.0.1:$PORT/health" || fail "the app does not answer without the proxy"
 ok "proxy disabled and removed"

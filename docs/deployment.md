@@ -224,6 +224,7 @@ If a step before 4 fails, the new container is removed and the old one was never
 - Caddy does not need the daemon. After a restart of Docker or of the server it comes back with the same configuration, from `<state-dir>/proxy/config/caddy.json`. If it stops, every app behind it is unreachable until it runs again.
 - Its admin interface is a socket inside the container, not a network port. The container has no Docker socket and only two capabilities. It passes the forwarding headers from `cloudflared` on unchanged.
 - It takes about 44 MB of memory (PSS, one app, measured with the same Caddy version outside a container).
+- Every app on a server needs its own `host_port`, also across projects and environments. A deploy that wants a port another app serves is refused.
 - Ports 20000–29999 on loopback are for releases. Do not use them for other services.
 - If the daemon dies during an update, its next start puts traffic back on the active release and removes the other container.
 

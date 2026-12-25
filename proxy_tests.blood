@@ -320,3 +320,93 @@ test "the proxy needs an absolute directory and goes only when nothing uses it" 
         assert ran(off, "proxy/compose.yaml rm --stop --force proxy")
     }
 }
+
+/// A second placement of `api` in `environment`, on the same default port.
+priv fn apply_in(environment: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let m = manifest("", "/health")
+    m.environment = environment.clone()
+    m.workloads[0].routes = [vessel.model.RouteSpec { host: "api-${environment}.example.com", exposure: "public" }]
+    apply(m)?
+}
+
+test "an app cannot take the stable port, and so the traffic, of another one" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        apply_in("staging")?
+        enable()?
+        let staging = vessel.deploy.DeployRequest { server: "hel-1", project: "shop", environment: "staging", workload: "api", image: "img:1" }
+        // Prepared while the port was still free, run after production took it.
+        let early = vessel.deploy.prepare_deploy(staging.clone(), "bot", "deployment_agent", "/state")?
+        let first: Vec<str> = []
+        assert deploy("api", mut first, "")?.state == "done"
+        let before: str = caddy()
+
+        let calls: Vec<str> = []
+        match early.work.clone() {
+            Option.Some(w) => vessel.deploy.execute(w, { spec => fake(mut calls, "", spec) })?,
+            Option.None => assert false,
+        }
+        assert vessel.store.get_job(early.job.id)?.map({ move j => j.state.clone() }) == Option.Some("failed")
+        assert caddy() == before
+        assert !ran(calls, "releases/2/")
+        assert ran(calls, "releases/1/compose.yaml rm --stop --force api-r1")
+
+        let refused: str = try {
+            let _ = vessel.deploy.prepare_deploy(staging, "bot", "deployment_agent", "/state")?
+            ""
+        } catch { e => vessel.err.detail(e).message }
+        assert refused.contains("host port 8080 already serves 'hel-1/shop/production/api'")
+    }
+}
+
+test "the serving container is never removed, whatever a waiting job believed" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        enable()?
+        let calls: Vec<str> = []
+        assert deploy("api", mut calls, "")?.state == "done"
+        assert deploy("api", mut calls, "")?.state == "done"
+
+        // Two rollbacks to release 1 in the queue; Docker breaks before the second one runs.
+        let req = vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "api", to_release: 1i64 }
+        let one = vessel.deploy.prepare_rollback(req.clone(), "ci", "administrator")?
+        let two = vessel.deploy.prepare_rollback(req.clone(), "ci", "administrator")?
+        let first: Vec<str> = []
+        match one.work.clone() { Option.Some(w) => vessel.deploy.execute(w, { spec => fake(mut first, "", spec) })?, Option.None => assert false }
+        assert active("api")? == 1i64
+        let second: Vec<str> = []
+        match two.work.clone() { Option.Some(w) => vessel.deploy.execute(w, { spec => fake(mut second, "up", spec) })?, Option.None => assert false }
+        assert second.len() == 0u64
+        assert vessel.store.get_job(two.outcome.job_id)?.map({ move j => j.state.clone() }) == Option.Some("done")
+
+        // A job that drained release 1 while someone rolled back to it.
+        let drain: Vec<str> = []
+        match vessel.store.get_release(1i64)? {
+            Option.Some(r) => assert vessel.deploy.remove_idle(r, "daemon-9", { spec => fake(mut drain, "", spec) })?.contains("active again"),
+            Option.None => assert false,
+        }
+        assert drain.len() == 0u64
+    }
+}
+
+test "a new container that is gone at the switch never gets the traffic" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        enable()?
+        let first: Vec<str> = []
+        assert deploy("api", mut first, "")?.state == "done"
+        let calls: Vec<str> = []
+        let job = vessel.deploy.deploy(
+            vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "api", image: IMG },
+            "op", "administrator", "/state",
+            { spec =>
+                let seen: bool = ran(calls, "20002/health")
+                fake(mut calls, if seen { "20002/health" } else { "" }, spec)
+            },
+        )?
+        assert job.stage == "switch"
+        assert !ran(calls, "caddy reload")
+        assert active("api")? == 1i64
+        assert caddy().contains("20001")
+    }
+}
