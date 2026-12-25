@@ -12,4 +12,5 @@ The visual language follows blood-lang.org. The worn-ink SVG filters and parts o
 halftone and stamp styling are adapted from the Blood website, https://github.com/anomalyco/blood
 MIT License, Copyright (c) 2026 Anomaly: blood-MIT.txt
 
-The ship, sea and gate exhibits are Vessel's own: /blood/harbor.blood.txt
+The ship, sea, gate, tank and artery exhibits are Vessel's own: /blood/harbor.blood.txt and
+/blood/artery.blood.txt

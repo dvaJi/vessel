@@ -10,7 +10,7 @@ Requires [Bun](https://bun.sh) 1.5+. No npm dependencies are installed: the gene
 cd site
 bun run build.ts        # writes site/dist
 bun run preview.ts      # serves http://localhost:4173 (no-cache, production CSP; /health)
-bun test                # generator outputs, links, assets, both Blood WASM modules
+bun test                # generator outputs, links, assets, the Blood WASM modules
 ```
 
 `bun run build.ts` removes and recreates `dist/`, reads the docs directly from `../docs/*.md` plus the two background documents at the repository root, mirrors the raw markdown, renders HTML, and generates all agent-readable files. Rebuild after editing any doc.
@@ -21,7 +21,7 @@ bun test                # generator outputs, links, assets, both Blood WASM modu
 
 | Path | What it is |
 | --- | --- |
-| `index.html` | Landing page: ship hero, simulated deploy with plan console, the three moves, request gates, receipts, agent files, install |
+| `index.html` | Landing page: ship hero, simulated deploy with plan console, memory footprint, the three moves, request gates, receipts, agent files, install |
 | `docs/` | Documentation index and HTML pages rendered from repo markdown with TOC, search filter, code copy buttons, raw markdown buttons and prev/next |
 | `docs/*.md` | Raw markdown mirrors, byte-identical to `../docs/*.md`; `README.md`, `Vessel-Architecture.md`, `Vessel-Design-Review.md` mirror the repo root so relative links stay valid |
 | `llms.txt` | Compact LLM map (llmstxt.org shape): start here, docs, interfaces, background, boundaries |
@@ -34,8 +34,9 @@ bun test                # generator outputs, links, assets, both Blood WASM modu
 | `robots.txt`, `sitemap.xml`, `404.html` | Discoverability and fallback page |
 | `blood/sim.blood.txt`, `blood/package.blood.txt` | Readable copy of the Blood WASM simulator source |
 | `wasm/vessel-sim.wasm` | Blood 0.0.22 wasm32 module (5,815 bytes, zero host imports) |
-| `wasm/harbor.wasm` | Sea, ship, request-gate, diagram-traffic and memory-plot simulations (Blood 0.0.22, zero host imports) |
-| `assets/site.css`, `assets/app.js`, `assets/harbor.js` | Visual system, client runtime, WebGL2 exhibits (home page and docs pages with a figure). Linked with a content hash |
+| `wasm/harbor.wasm` | Sea, ship, request-gate, diagram-traffic, memory-plot and tank simulations (Blood 0.0.22, zero host imports) |
+| `wasm/artery.wasm` | The artery that runs down the landing page (Blood 0.0.22, zero host imports) |
+| `assets/site.css`, `assets/app.js`, `assets/harbor.js`, `assets/artery.js` | Visual system, client runtime, WebGL2 exhibits (home page and docs pages with a figure), artery (home page only). Linked with a content hash |
 | `stills/` | Images shown without WebGL2, WebAssembly or script |
 | `licenses/` | Font licences and credits |
 | `fonts/` | Self-hosted OpenMono and Anton (WOFF2 subsets) |
@@ -71,7 +72,7 @@ The markdown is the only source; nothing here needs a second copy of a diagram o
 - `src/diagram.ts` reads the Mermaid flowcharts, lays them out and writes SVG at build time. It supports `flowchart TD|LR`, one level of `subgraph`, `[box]`, `[(store)]`, `{choice}`, `-->`, `-->|label|` and `-. label .->`, and stops the build on anything else. `LR` is drawn top-down to fit the column. Mermaid itself is not used: it is megabytes of script and needs inline styles, which the CSP forbids.
 - `src/comparison.ts` turns the two tables of `docs/comparison.md` into the marked feature table and the memory plot (one dot per 0.5 MB). A cell's words are always kept.
 - `src/gates.ts` is the role exhibit, shared by the home page and `docs/daemon-rpc.html`.
-- `harbor.js` adds the motion: requests on the lines, boxes that light up on arrival, dots that drop into place. Without WebGL2, script or with reduced motion the drawings stay as they are.
+- `harbor.js` adds the motion: blood in the lines, boxes that fill as it arrives and drain again, dots that drop into place. Without WebGL2, script or with reduced motion the drawings stay as they are.
 
 A new or edited diagram also needs its box and arrow counts updated in `tests/site.test.ts`.
 
@@ -82,6 +83,11 @@ A new or edited diagram also needs its box and arrow counts updated in `tests/si
 - **Ship** (hero and deploy sections): a 96 by 96 cell sea (periodic swells plus a wave equation for ripples), a hull on damped springs, and a crane whose target is the current `vessel_sim_step` state. `app.js` sends each state as a `vessel:state` event. A fragment shader ray-marches the scene into one texel per dot, and a second pass prints the dots.
 - **Gates** (trust section): one lane per operation. The identity gate calls `vessel.policy.allowed` and `env_allowed` from the repository's own `policy.blood`.
 
+- **Tanks** (footprint section): a server's memory to scale, filled by the idle memory of each tool. `src/comparison.ts` reads the numbers from `docs/comparison.md`.
+- **Artery** (whole landing page): `site/artery/artery.blood`, drawn by `site/src/artery.js`. It is laid out from the page's own columns each time they change, grows capillaries into the empty part of each rail, and speeds up when you scroll or a release becomes ready.
+
+Colour means one thing everywhere: crimson is alive (the active release, a request that gets through). What a gate or a check refuses is drained and printed pale.
+
 Exhibits run only while visible, use larger dots when frames are slow, draw a still under `prefers-reduced-motion`, and recover from a lost context. Without WebGL2 or WebAssembly the images in `public/stills/` stay in place and the page still works.
 
 Rebuild after changing `harbor.blood` **or the root `policy.blood`** (Blood 0.0.22 and `wasm-ld` on `PATH`):
@@ -90,7 +96,9 @@ Rebuild after changing `harbor.blood` **or the root `policy.blood`** (Blood 0.0.
 sh site/harbor/build.sh
 ```
 
-It writes `public/wasm/harbor.wasm` and `harbor.lock`. `bun test` compares the lock's hashes with the sources, so a policy change without a rebuild fails CI.
+After changing `artery.blood`, run `sh site/artery/build.sh`, which writes `artery.wasm` and `artery.lock` the same way.
+
+`harbor/build.sh` writes `public/wasm/harbor.wasm` and `harbor.lock`. `bun test` compares the lock's hashes with the sources, so a policy change without a rebuild fails CI.
 
 ## Design system
 

@@ -22,7 +22,7 @@ void main() {
 precision highp float;
 uniform vec2 uCells, uShift;
 uniform vec3 uEye, uAim;
-uniform float uZoom, uLeft;
+uniform float uZoom, uLeft, uBleed;
 uniform vec4 uShip[4];
 uniform sampler2D uSea;
 out vec4 o;
@@ -169,11 +169,20 @@ void main() {
     // Foam where the hull meets the water, and on anything stirred hard.
     vec3 q = aboard(p);
     float gap = max(abs(q.z) - beam(q.x, 0.), abs(q.x) - 5.5);
-    tone += (smoothstep(.55, .0, gap) * (.25 + .75 * noise(p.xz * 7. - time)) * .75);
+    float hullFoam = smoothstep(.55, .0, gap) * (.25 + .75 * noise(p.xz * 7. - time)) * .75;
     vec4 cell = texture(uSea, p.xz / TILE + .5);
     vec2 inside = abs(p.xz) / (TILE * .5);
-    tone += smoothstep(.03, .26, abs(cell.g)) * .7 * step(max(inside.x, inside.y), 1.);
-    // The route: once the edge is applied, a lit lane runs out from the bow.
+    float stirred = smoothstep(.03, .24, abs(cell.g)) * step(max(inside.x, inside.y), 1.);
+    tone += hullFoam + stirred * .78;
+    // Blood seeps out from the hull and thins with distance; whatever stirs the sea brings up more.
+    // The brightest glints stay paper, which is what makes the rest look wet.
+    float curl = noise(p.xz * .42 + vec2(time * .05, -time * .08)) * .65 + noise(p.xz * 1.3 - time * .11) * .35;
+    float bleed = smoothstep(uBleed, 0., gap + (curl - .5) * 6.5);
+    tone += bleed * (.10 + .22 * curl);
+    float splash = smoothstep(.06, .32, stirred);
+    red = max(bleed * (1. - .85 * smoothstep(.8, 1.05, tone)), splash);
+    tone = mix(tone, min(tone, .55 + .33 * curl), splash);
+    // The route: once the edge is applied, a glossy liquid blood lane runs out from the bow.
     float lane = smoothstep(.2, .1, abs(p.z)) * step(5.9, p.x) * step(p.x, 6. + 40. * uShip[2].y);
     lane *= step(.45, fract(p.x * .7 - time * .9)) * step(.01, uShip[2].y);
     tone = max(tone, lane * .95);
@@ -239,7 +248,7 @@ precision highp float;
 uniform sampler2D uScene;
 uniform float uPitch, uTall;
 out vec4 o;
-const vec3 GROUND = vec3(10. / 255.), PAPER = vec3(.93, .915, .88), CRIMSON = vec3(.90, .13, .245);
+const vec3 GROUND = vec3(10. / 255.), PAPER = vec3(.93, .915, .88), CRIMSON = vec3(.95, .06, .145);
 float bayer(ivec2 p) {
   int x = p.x & 3, y = p.y & 3, q = x ^ y;
   return (float(((q & 1) << 3) | ((y & 1) << 2) | (q & 2) | ((y & 2) >> 1)) + .5) / 16.;
@@ -252,31 +261,114 @@ void main() {
   float side = uPitch * clamp(s.r * 1.12 + (b - .5) * .62, 0., 1.) * step(.012, s.r) * step(b * .34, s.r);
   vec2 d = abs(px - (vec2(at) + .5) * uPitch);
   vec2 a = clamp(.5 * side - d + .5, 0., min(1., side));
-  vec3 ink = mix(PAPER * (.5 + .5 * s.r), CRIMSON * (.62 + .5 * s.r), step(.5, s.g));
+  vec3 ruby = mix(CRIMSON * (.58 + .46 * s.r), PAPER, smoothstep(.86, 1.0, s.r) * .55);
+  // Two inks, never mixed: where blood thins out, fewer of the dots are red.
+  vec3 ink = mix(PAPER * (.5 + .5 * s.r), ruby, step(fract(b * 7.3 + .11), s.g - .004));
   o = vec4(mix(GROUND, ink, a.x * a.y), 1.);
 }`;
 
-  const GRAINS = `#version 300 es
+  // x, y, direction, ink and fade lead every struct, so grains, requests and cargo share one shader.
+  const SPECKS = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 at;
 layout(location = 1) in vec2 v;
 layout(location = 2) in vec2 mark;
-uniform vec2 uSize;
-uniform float uDot;
+uniform vec2 uSheet;
+uniform float uDot, uTrail;
 out vec2 vMark;
 void main() {
   float back = float(gl_InstanceID);
-  vec2 p = at - v * back * .035;
+  vec2 p = (at - v * back * uTrail) / uSheet;
   gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
-  gl_PointSize = uDot * (1. - back * .16);
+  gl_PointSize = uDot * (1. - back * .15);
   vMark = vec2(mark.x, clamp(mark.y, 0., 1.) * (1. - back * .3));
 }`;
   const DOT = `#version 300 es
 precision highp float;
 in vec2 vMark;
 out vec4 o;
-const vec3 PAPER = vec3(.93, .915, .88), CRIMSON = vec3(.90, .13, .245);
-void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y); }`;
+const vec3 PAPER = vec3(.96, .945, .91), OXBLOOD = vec3(.34, .018, .055), CRIMSON = vec3(.97, .05, .13);
+// A wet drop: a curved ruby surface with one sharp paper highlight.
+void main() {
+  vec2 c = gl_PointCoord * 2. - 1.;
+  float r2 = dot(c, c);
+  if (r2 > 1.) discard;
+  float z = sqrt(max(0., 1. - r2));
+  vec3 n = vec3(c.x, -c.y, z);
+  float lit = max(0., dot(n, normalize(vec3(-.5, .62, .6))));
+  float spec = pow(max(0., dot(n, normalize(vec3(-.42, .56, .71)))), 14.);
+  float edge = smoothstep(1., .68, r2);
+  vec3 fluid = mix(OXBLOOD, CRIMSON, .38 + .62 * lit);
+  fluid = mix(fluid, PAPER, smoothstep(.25, .9, spec) * .95);
+  vec3 neutral = PAPER * (.62 + .38 * lit);
+  vec3 col = vMark.x < .25 ? fluid : (vMark.x < .75 ? PAPER * (.52 + .48 * z) : neutral);
+  float a = vMark.y * edge;
+  o = vec4(col * a, a);
+}`;
+
+  // Liquid: every grain adds a soft blob to a height field, then the field is cut off, lit and inked.
+  // Red holds blood, green holds what a gate refused and drained.
+  const BLOB = `#version 300 es
+precision highp float;
+in vec2 vMark;
+out vec4 o;
+void main() {
+  vec2 c = gl_PointCoord * 2. - 1.;
+  float q = max(0., 1. - dot(c, c));
+  float d = q * q * .62 * vMark.y;
+  o = vec4(vMark.x < .5 ? vec2(d, 0.) : vec2(0., d), 0., 1.);
+}`;
+  const FILM = `#version 300 es
+precision highp float;
+uniform sampler2D uField;
+uniform vec2 uFull;
+out vec4 o;
+const vec3 PAPER = vec3(.97, .951, .912);
+float deep(vec2 uv) { vec2 s = texture(uField, uv).rg; return s.r + s.g; }
+void main() {
+  vec2 uv = gl_FragCoord.xy / uFull, e = 1. / vec2(textureSize(uField, 0));
+  vec2 s = texture(uField, uv).rg;
+  float d = s.r + s.g, wet = smoothstep(.2, .34, d);
+  if (wet <= 0.) discard;
+  vec2 slope = vec2(deep(uv - vec2(e.x, 0.)) - deep(uv + vec2(e.x, 0.)), deep(uv - vec2(0., e.y)) - deep(uv + vec2(0., e.y)));
+  vec3 n = normalize(vec3(slope * 2.6, .34 + .5 * d));
+  float sun = max(0., dot(n, normalize(vec3(-.5, .72, .48))));
+  float spec = smoothstep(.93, .995, dot(n, normalize(vec3(-.36, .58, .73))));
+  vec3 blood = mix(vec3(.42, .012, .045), vec3(1., .07, .15), .25 + .75 * sun);
+  vec3 pale = PAPER * (.42 + .5 * sun);
+  vec3 ink = mix(mix(pale, blood, smoothstep(.35, .65, s.r / max(d, .001))), PAPER, spec * .85);
+  o = vec4(ink, 1.) * wet;
+}`;
+
+  /** The liquid pass for one context: `draw(points, dpr)` where `points` draws the grains. */
+  function liquid(gl) {
+    const blob = link(gl, SPECKS, BLOB), film = link(gl, FULL, FILM);
+    const field = texture(gl, gl.LINEAR, gl.CLAMP_TO_EDGE), target = gl.createFramebuffer(), empty = gl.createVertexArray();
+    let wide = 0, tall = 0;
+    return (w, h, dpr, points) => {
+      const cut = dpr > 1.4 ? 2 : 1, fw = Math.ceil(w / cut), fh = Math.ceil(h / cut);
+      gl.bindTexture(gl.TEXTURE_2D, field);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      if (fw !== wide || fh !== tall) {
+        wide = fw; tall = fh;
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, fw, fh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, field, 0);
+      }
+      gl.viewport(0, 0, fw, fh);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.useProgram(blob.program);
+      points(blob.at, dpr / cut);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(film.program);
+      gl.uniform2f(film.at.uFull, w, h);
+      gl.bindVertexArray(empty);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+  }
 
   // ── helpers ───────────────────────────────────────────────────────────────
 
@@ -362,8 +454,8 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
   // ── the ship ──────────────────────────────────────────────────────────────
 
   const VIEWS = {
-    hero: { eye: [5.2, 2.7, 12.5], aim: [0.1, 1.5, 0], zoom: 1.34, shift: -0.45, left: 0.62, dot: 2.5 },
-    deploy: { eye: [4.6, 3.1, 11.5], aim: [0.1, 1.9, 0], zoom: 1.86, shift: 0, left: 0, dot: 2.5 },
+    hero: { eye: [5.2, 2.7, 12.5], aim: [0.1, 1.5, 0], zoom: 1.34, shift: -0.45, left: 0.62, dot: 2.5, bleed: 9 },
+    deploy: { eye: [4.6, 3.1, 11.5], aim: [0.1, 1.9, 0], zoom: 1.86, shift: 0, left: 0, dot: 2.5, bleed: 5 },
   };
 
   function shipExhibit(stage, canvas, wasm) {
@@ -456,6 +548,7 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
           gl.uniform3f(scene.at.uAim, ...c.aim);
           gl.uniform1f(scene.at.uZoom, c.zoom);
           gl.uniform1f(scene.at.uLeft, c.left);
+          gl.uniform1f(scene.at.uBleed, view.bleed);
           gl.uniform4fv(scene.at.uShip, ship());
           gl.drawArrays(gl.TRIANGLES, 0, 3);
           gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -537,7 +630,7 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
           if (mouth && !shut) continue;
           for (let i = 0; i < 4; i++) {
             const shade = mouth ? 1 : [0.85, 0.5, 0.3, 0.16][i] * ((i + j) % 2 ? 1 : 0.7);
-            out.push(x + ((i - 1.5) * pitch) / w, y, 0, 0, mouth ? 1 : 0, shade);
+            out.push(x + ((i - 1.5) * pitch) / w, y, 0, 0, mouth ? 1 : 0.5, shade);
           }
         }
       });
@@ -546,7 +639,7 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
 
     choose();
     const loop = run(stage, canvas, (gl) => {
-      const ink = link(gl, GRAINS, DOT);
+      const ink = link(gl, SPECKS, DOT), pour = liquid(gl);
       const make = () => {
         const vao = gl.createVertexArray(), buffer = gl.createBuffer();
         gl.bindVertexArray(vao);
@@ -559,7 +652,6 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
       gl.bufferData(gl.ARRAY_BUFFER, bytes * count, gl.DYNAMIC_DRAW);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      gl.clearColor(10 / 255, 10 / 255, 10 / 255, 1);
       let size = [1, 1, 1], dots = 0;
       dirty = true;
       return {
@@ -575,14 +667,21 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
             gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
             dirty = false;
           }
-          gl.viewport(0, 0, w, h);
-          gl.clear(gl.COLOR_BUFFER_BIT);
-          gl.useProgram(ink.program);
-          gl.bindVertexArray(moving.vao);
           gl.bindBuffer(gl.ARRAY_BUFFER, moving.buffer);
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, grains());
-          gl.uniform1f(ink.at.uDot, 3 * dpr);
-          gl.drawArraysInstanced(gl.POINTS, 0, count, 4);
+          gl.viewport(0, 0, w, h);
+          gl.clearColor(10 / 255, 10 / 255, 10 / 255, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          pour(w, h, dpr, (at, ratio) => {
+            gl.bindVertexArray(moving.vao);
+            gl.uniform2f(at.uSheet, 1, 1);
+            gl.uniform1f(at.uDot, 15 * ratio);
+            gl.uniform1f(at.uTrail, 0.03);
+            gl.drawArraysInstanced(gl.POINTS, 0, count, 2);
+          });
+          gl.useProgram(ink.program);
+          gl.uniform2f(ink.at.uSheet, 1, 1);
+          gl.uniform1f(ink.at.uTrail, 0);
           gl.bindVertexArray(fixed.vao);
           gl.uniform1f(ink.at.uDot, 4 * dpr);
           gl.drawArraysInstanced(gl.POINTS, 0, dots, 1);
@@ -594,22 +693,6 @@ void main() { o = vec4(mix(PAPER, CRIMSON, step(.5, vMark.x)) * vMark.y, vMark.y
 
   // ── diagram traffic ───────────────────────────────────────────────────────
 
-  // x, y, direction, ink and fade lead both structs, so requests and cargo share one shader.
-  const SPECKS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec2 at;
-layout(location = 1) in vec2 v;
-layout(location = 2) in vec2 mark;
-uniform vec2 uSheet;
-uniform float uDot, uTrail;
-out vec2 vMark;
-void main() {
-  float back = float(gl_InstanceID);
-  vec2 p = (at - v * back * uTrail) / uSheet;
-  gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
-  gl_PointSize = uDot;
-  vMark = vec2(mark.x, clamp(mark.y, 0., 1.) * (1. - back * .3));
-}`;
   // Dots around a box that light up as a request arrives.
   const GLOW = `#version 300 es
 precision highp float;
@@ -624,7 +707,46 @@ void main() {
   gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
   float heat = uHeat[int(v.x)];
   gl_PointSize = uDot * (.5 + .5 * heat);
-  vMark = vec2(0., clamp(heat * 1.1 - v.y, 0., .55));
+  vMark = vec2(fract(v.x), clamp(heat * 1.1 - v.y, 0., .55));
+}`;
+
+  // A box fills as requests reach it and drains again. The surface sways with what is in it.
+  const FILL_VERT = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 at;
+layout(location = 1) in vec2 v;    // box, its height
+layout(location = 2) in vec2 mark; // across in pixels, up from the floor
+uniform vec2 uSheet;
+uniform float uHeat[64];
+out vec3 vAt;
+flat out vec2 vHeat;
+void main() {
+  vec2 p = at / uSheet;
+  gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
+  vAt = vec3(mark, v.y);
+  vHeat = vec2(uHeat[int(v.x)], v.x);
+}`;
+  const FILL = `#version 300 es
+precision highp float;
+in vec3 vAt;
+flat in vec2 vHeat;
+uniform float uTime, uPitch;
+out vec4 o;
+void main() {
+  float heat = vHeat.x, x = vAt.x + vHeat.y * 40.;
+  float level = vAt.z * .92 * smoothstep(0., 1., heat);
+  level += (sin(x * .055 + uTime * 2.6) + .6 * sin(x * .12 - uTime * 3.7)) * 2.6 * smoothstep(0., .25, heat);
+  float under = level - vAt.y;
+  vec3 raised = vec3(19., 18., 17.) / 255.;
+  if (under <= 0. || heat < .02) { o = vec4(raised, 1.); return; }
+  // Lit along the surface, printed in dots below it, and dark enough to read the words on.
+  vec2 d = abs(fract(gl_FragCoord.xy / uPitch) - .5) * uPitch;
+  float side = uPitch * clamp(.95 - .35 * under / max(level, 1.), .3, 1.);
+  vec2 a = clamp(.5 * side - d + .5, 0., 1.);
+  vec3 blood = mix(vec3(.17, .012, .03), vec3(.47, .025, .07), a.x * a.y);
+  if (fract(vHeat.y) > .25) blood = mix(vec3(.13, .125, .12), vec3(.27, .26, .245), a.x * a.y);
+  blood = mix(blood, fract(vHeat.y) > .25 ? vec3(.80, .78, .74) : vec3(.98, .09, .17), smoothstep(3.2, 1., under));
+  o = vec4(mix(raised, blood, smoothstep(0., .8, under)), 1.);
 }`;
 
   function specks(gl, stride, data, usage) {
@@ -699,19 +821,29 @@ void main() {
       node.addEventListener("pointerleave", () => { for (const w of own) w.classList.remove("is-near"); });
     });
 
+    // A box that only refusals reach fills pale. Half a step on its number carries that to the shaders.
+    const pale = nodes.map((node) => { const into = lines.filter((l) => l.to === +node.dataset.node); return into.length > 0 && into.every((l) => l.ink) ? 0.5 : 0; });
     const halo = nodes.flatMap((node, k) => {
       const b = node.querySelector(".chart-box").getBBox(), out = [];
       for (let ring = 0; ring < 2; ring++) {
         const d = 4 + ring * 5, x0 = b.x - d, y0 = b.y - d, across = Math.round((b.width + 2 * d) / 5), down = Math.round((b.height + 2 * d) / 5);
-        const put = (i, j) => { if ((i + j + ring) % 2 === 0) out.push(x0 + (i * (b.width + 2 * d)) / across, y0 + (j * (b.height + 2 * d)) / down, k, ring * 0.55); };
+        const put = (i, j) => { if ((i + j + ring) % 2 === 0) out.push(x0 + (i * (b.width + 2 * d)) / across, y0 + (j * (b.height + 2 * d)) / down, k + pale[k], ring * 0.55); };
         for (let i = 0; i <= across; i++) { put(i, 0); put(i, down); }
         for (let j = 1; j < down; j++) { put(0, j); put(across, j); }
       }
       return out;
     });
 
+    const tanks = nodes.flatMap((node, k) => {
+      const b = node.querySelector(".chart-box").getBBox();
+      const corner = (i, j) => [b.x + i * b.width, b.y + b.height - j * b.height, k + pale[k], b.height, i * b.width, j * b.height];
+      return [[0, 0], [1, 0], [0, 1], [0, 1], [1, 0], [1, 1]].flatMap(([i, j]) => corner(i, j));
+    });
+
+    let time = 0;
     const loop = run(stage, canvas, (gl) => {
-      const ink = link(gl, SPECKS, DOT), glow = link(gl, GLOW, DOT);
+      const glow = link(gl, GLOW, DOT), fill = link(gl, FILL_VERT, FILL), pour = liquid(gl);
+      const tank = specks(gl, 24, new Float32Array(tanks), gl.STATIC_DRAW);
       const moving = specks(gl, moteBytes, moteBytes * count, gl.DYNAMIC_DRAW), fixed = specks(gl, 16, new Float32Array(halo), gl.STATIC_DRAW);
       blank(gl);
       let dpr = 1;
@@ -719,23 +851,33 @@ void main() {
         settle() {},
         resize(_w, _h, ratio) { dpr = ratio; },
         frame(dt) {
-          if (dt) travel(dt);
-          gl.viewport(0, 0, canvas.width, canvas.height);
+          if (dt) { travel(dt); time = (time + dt) % 1000; }
+          const w = canvas.width, h = canvas.height, heat = new Float32Array(wasm.memory.buffer, heatPtr, nodes.length);
+          gl.viewport(0, 0, w, h);
+          gl.clearColor(10 / 255, 10 / 255, 10 / 255, 1);
           gl.clear(gl.COLOR_BUFFER_BIT);
           gl.useProgram(glow.program);
-          gl.uniform2f(glow.at.uSheet, canvas.width / dpr, canvas.height / dpr);
+          gl.uniform2f(glow.at.uSheet, w / dpr, h / dpr);
           gl.uniform1f(glow.at.uDot, 3 * dpr);
-          gl.uniform1fv(glow.at.uHeat, new Float32Array(wasm.memory.buffer, heatPtr, nodes.length));
+          gl.uniform1fv(glow.at.uHeat, heat);
           gl.bindVertexArray(fixed.vao);
           gl.drawArrays(gl.POINTS, 0, halo.length / 4);
-          gl.useProgram(ink.program);
-          gl.uniform2f(ink.at.uSheet, canvas.width / dpr, canvas.height / dpr);
-          gl.uniform1f(ink.at.uDot, 2.5 * dpr);
-          gl.uniform1f(ink.at.uTrail, 0.03);
-          gl.bindVertexArray(moving.vao);
           gl.bindBuffer(gl.ARRAY_BUFFER, moving.buffer);
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(wasm.memory.buffer, motePtr, moteBytes * count));
-          gl.drawArraysInstanced(gl.POINTS, 0, count, 3);
+          pour(w, h, dpr, (at, ratio) => {
+            gl.bindVertexArray(moving.vao);
+            gl.uniform2f(at.uSheet, w / dpr, h / dpr);
+            gl.uniform1f(at.uDot, 13 * ratio);
+            gl.uniform1f(at.uTrail, 0.02);
+            gl.drawArraysInstanced(gl.POINTS, 0, count, 2);
+          });
+          gl.useProgram(fill.program);
+          gl.uniform2f(fill.at.uSheet, w / dpr, h / dpr);
+          gl.uniform1f(fill.at.uTime, time);
+          gl.uniform1f(fill.at.uPitch, Math.round(3 * dpr));
+          gl.uniform1fv(fill.at.uHeat, heat);
+          gl.bindVertexArray(tank.vao);
+          gl.drawArrays(gl.TRIANGLES, 0, tanks.length / 6);
         },
       };
     });
@@ -768,6 +910,7 @@ void main() {
         const x0 = Math.round(r.left - base.left), y0 = Math.round(r.bottom - base.top);
         for (let k = 0; k < Number(pile.dataset.dots); k++, i++) {
           const row = Math.floor(k / across), at = i * wide;
+          to[at + 4] = pile.closest(".pile-vessel") ? 0 : 0.5;
           to[at + 6] = x0 + (k % across) * PITCH + DOT_SIZE / 2;
           to[at + 7] = y0 - (row + 1) * PITCH + DOT_SIZE / 2;
           to[at + 9] = y0 - r.height;
@@ -802,9 +945,109 @@ void main() {
     });
   }
 
+  // ── the tanks ─────────────────────────────────────────────────────────────
+
+  const TANK_VERT = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 at;
+layout(location = 1) in vec2 v; // below the surface, alive (1) or not
+uniform vec2 uSheet;
+out vec2 vAt;
+void main() {
+  vec2 p = at / uSheet;
+  gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
+  vAt = v;
+}`;
+  const TANK = `#version 300 es
+precision highp float;
+in vec2 vAt;
+uniform float uPitch, uRatio;
+out vec4 o;
+void main() {
+  float under = vAt.x;
+  bool alive = vAt.y > .5;
+  vec2 d = abs(fract(gl_FragCoord.xy / uPitch) - .5) * uPitch;
+  float side = uPitch * mix(.92, .5, smoothstep(0., 190., under));
+  vec2 a = clamp(.5 * side - d + .5, 0., 1.);
+  vec3 deep = alive ? vec3(.36, .015, .05) : vec3(.115, .11, .105);
+  vec3 ink = alive ? vec3(.93, .06, .15) : vec3(.55, .535, .505);
+  vec3 color = mix(deep, ink, a.x * a.y);
+  color = mix(color, alive ? vec3(1., .16, .24) : vec3(.97, .951, .912), smoothstep(2.6, 1.2, under));
+  o = vec4(color, 1.) * clamp(under * uRatio + .5, 0., 1.);
+}`;
+
+  function tankExhibit(stage, canvas, wasm) {
+    const PER = 40;
+    const tanks = [...stage.querySelectorAll("[data-mb]")], glass = tanks.map((t) => t.querySelector(".tank-glass"));
+    const tankPtr = wasm.blood_alloc(12 * tanks.length, 16), columnPtr = wasm.blood_alloc(8 * PER * tanks.length, 16);
+    if (!tankPtr || !columnPtr) throw new Error("wasm allocator failed");
+    const levels = () => new Float32Array(wasm.memory.buffer, tankPtr, 3 * tanks.length);
+    const columns = () => new Float32Array(wasm.memory.buffer, columnPtr, 2 * PER * tanks.length);
+    levels().fill(0);
+    columns().fill(0);
+    let server = 1024, boxes = [], push = null;
+    const aim = () => {
+      const base = canvas.getBoundingClientRect(), to = levels();
+      boxes = glass.map((g) => { const r = g.getBoundingClientRect(); return { x: r.left - base.left + 1, w: r.width - 2, floor: r.bottom - base.top - 1, h: r.height - 1 }; });
+      tanks.forEach((t, i) => { to[i * 3 + 2] = (Number(t.dataset.mb) / server) * boxes[i].h; });
+    };
+    const step = (dt) => { const p = push; push = null; wasm.harbor_pour(tankPtr, tanks.length, columnPtr, PER * tanks.length, p ? p[0] : 0, p ? p[1] : 0, dt); };
+    stage.addEventListener("pointermove", (event) => {
+      const r = canvas.getBoundingClientRect(), x = event.clientX - r.left;
+      const i = boxes.findIndex((b) => x > b.x && x < b.x + b.w);
+      if (i >= 0) push = [i * PER + Math.min(PER - 1, Math.floor(((x - boxes[i].x) / boxes[i].w) * PER)), -Math.min(200, 12 * Math.hypot(event.movementX, event.movementY))];
+    }, { passive: true });
+
+    const vertices = new Float32Array(tanks.length * (PER * 2 + 2) * 4);
+    const loop = run(stage, canvas, (gl) => {
+      const tank = link(gl, TANK_VERT, TANK), sheet = specks(gl, 16, vertices.byteLength, gl.DYNAMIC_DRAW);
+      blank(gl);
+      let dpr = 1;
+      return {
+        settle() { for (let i = 0; i < 240; i++) step(1 / 60); },
+        resize(_w, _h, ratio) { dpr = ratio; aim(); },
+        frame(dt) {
+          if (dt) step(dt);
+          const level = levels(), column = columns();
+          let n = 0;
+          const put = (...v) => { vertices.set(v, n); n += 4; };
+          boxes.forEach((b, i) => {
+            for (let c = 0; c < PER; c++) {
+              // One pixel above the surface, so its edge can be smoothed.
+              const x = b.x + (c / (PER - 1)) * b.w, up = level[i * 3] + column[(i * PER + c) * 2];
+              if (c === 0) put(x, b.floor - up - 1, -1, i ? 0 : 1);
+              put(x, b.floor - up - 1, -1, i ? 0 : 1);
+              put(x, b.floor, up, i ? 0 : 1);
+              if (c === PER - 1) put(x, b.floor, up, i ? 0 : 1);
+            }
+          });
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.useProgram(tank.program);
+          gl.uniform2f(tank.at.uSheet, canvas.width / dpr, canvas.height / dpr);
+          gl.uniform1f(tank.at.uPitch, Math.round(3 * dpr));
+          gl.uniform1f(tank.at.uRatio, dpr);
+          gl.bindVertexArray(sheet.vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, sheet.buffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, n / 4);
+        },
+      };
+    });
+    const pick = document.getElementById("server-size");
+    if (!loop || !pick) return;
+    pick.hidden = false;
+    pick.addEventListener("change", (event) => {
+      server = Number(event.target.value) * 1024;
+      for (const t of tanks) t.querySelector("[data-left]").textContent = Math.floor(server - Number(t.dataset.mb)).toLocaleString("en-US");
+      aim();
+      if (calm.matches) loop.wake();
+    });
+  }
+
   // ── start ─────────────────────────────────────────────────────────────────
 
-  const EXHIBITS = { hero: shipExhibit, deploy: shipExhibit, gates: gateExhibit, traffic: trafficExhibit, hold: holdExhibit };
+  const EXHIBITS = { hero: shipExhibit, deploy: shipExhibit, gates: gateExhibit, traffic: trafficExhibit, hold: holdExhibit, tanks: tankExhibit };
 
   async function start() {
     const response = await fetch(document.body.dataset.harbor || "/wasm/harbor.wasm");

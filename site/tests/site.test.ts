@@ -51,7 +51,9 @@ describe("site output and landing page", () => {
       "assets/site.css",
       "assets/app.js",
       "assets/harbor.js",
+      "assets/artery.js",
       "wasm/harbor.wasm",
+      "wasm/artery.wasm",
       "stills/hero.webp",
       "stills/deploy.webp",
       "stills/gates.webp",
@@ -60,6 +62,7 @@ describe("site output and landing page", () => {
       "licenses/anton-OFL.txt",
       "licenses/blood-MIT.txt",
       "blood/harbor.blood.txt",
+      "blood/artery.blood.txt",
       "blood/policy.blood.txt",
       "favicon.svg",
       "wasm/vessel-sim.wasm",
@@ -145,6 +148,16 @@ describe("site output and landing page", () => {
     }
   });
 
+  test("the footprint section repeats the measured numbers and says where they come from", () => {
+    const html = read("index.html"), docs = readFileSync(join(DIST, "docs", "comparison.md"), "utf8");
+    const values = [...html.matchAll(/data-mb="([\d.]+)"/g)].map((m) => m[1]);
+    expect(values.length).toBe(4);
+    for (const mb of values) expect(docs).toMatch(new RegExp(`\\b${mb.replace(".", "\\.")} MB`));
+    expect(html).toContain("Not measured on the same machine");
+    // The no-script drawing is to scale too.
+    for (const mb of values) expect(html).toContain(`height="${mb}"/></svg>`);
+  });
+
   test("only pages with an exhibit load the exhibits, and each plate has a still image behind it", () => {
     for (const id of DOC_IDS) {
       const page = read(id === "index" ? "docs/index.html" : `docs/${id}.html`);
@@ -152,7 +165,7 @@ describe("site output and landing page", () => {
     }
     expect(read("docs/cli.html")).not.toContain("harbor.js");
     const html = read("index.html");
-    expect((html.match(/data-exhibit="/g) || []).length).toBe(3);
+    expect((html.match(/data-exhibit="/g) || []).length).toBe(4);
     expect((html.match(/class="plate-still"/g) || []).length).toBe(3);
   });
 

@@ -1,4 +1,4 @@
-// vessel.site.harbor - sea, ship, request-gate, diagram-traffic and memory-plot simulations for the WebGL2 exhibits on vesselops.dev.
+// vessel.site.harbor - sea, ship, request-gate, diagram-traffic, memory-plot and tank simulations for the WebGL2 exhibits on vesselops.dev.
 namespace vessel.site.harbor;
 
 // ── shared ────────────────────────────────────────────────────────────────────────────────────
@@ -529,6 +529,56 @@ pub fn stow(mut dots: [Dot], x: f32, y: f32, stir: f32, dt: f32) {
     }
 }
 
+// ── the tanks: a server's memory, filled by what a tool uses while idle ───────────────────────
+
+/// `level` and `goal` are heights in CSS pixels.
+@derive(Copy, Default)
+@repr(C)
+pub struct Tank { level: f32, speed: f32, goal: f32 }
+
+/// The surface of a tank, cut into equal columns: height above the level, and its speed.
+@derive(Copy, Default)
+@repr(C)
+pub struct Column { h: f32, v: f32 }
+
+/// One frame. Every tank owns `columns.len / tanks.len` columns. `force` pushes the surface at
+/// column `at`. A shallow tank can only make shallow waves, so the picture stays to scale.
+@export("harbor_pour")
+pub fn pour(mut tanks: [Tank], mut columns: [Column], at: u32, force: f32, dt: f32) -> u32 {
+    if tanks.len == 0u64 || columns.len % tanks.len != 0u64 { return 1u32 }
+    let per: u64 = columns.len / tanks.len
+    if per < 4u64 { return 1u32 }
+    let h: f32 = clamp(dt, 0.0f32, 0.05f32) / 4.0f32
+    if at.to_u64() < columns.len { columns[at.to_u64()].v += clamp(force, -260.0f32, 260.0f32) }
+    for _k: u64 in 0..4u64 {
+        for i: u64 in 0..tanks.len {
+            let t: Tank = tanks[i]
+            t.speed += ((t.goal - t.level) * 22.0f32 - t.speed * 7.5f32) * h
+            t.level = clamp(t.level + t.speed * h, 0.0f32, 4000.0f32)
+            tanks[i] = t
+            let first: u64 = i * per
+            // What pours in lands off centre and sets the surface swinging.
+            columns[first + per / 3u64].v -= t.speed * 9.0f32 * h
+            let mean: f32 = 0.0f32
+            for c: u64 in 0..per {
+                let here: f32 = columns[first + c].h
+                let l: f32 = if c == 0u64 { here } else { columns[first + c - 1u64].h }
+                let r: f32 = if c + 1u64 == per { here } else { columns[first + c + 1u64].h }
+                columns[first + c].v += ((l + r - 2.0f32 * here) * 1500.0f32 - here * 5.0f32 - columns[first + c].v * 0.9f32) * h
+                mean += here
+            }
+            mean = mean / per.to_f32()
+            let most: f32 = clamp(t.level * 0.35f32, 0.0f32, 9.0f32)
+            for c: u64 in 0..per {
+                let q: Column = columns[first + c]
+                q.h = clamp(q.h + q.v * h - mean, -most, most)
+                columns[first + c] = q
+            }
+        }
+    }
+    0u32
+}
+
 /// Keep-alive anchor: a cdylib rooted at a function closes only over what that function calls.
 @export("harbor_root")
 pub fn root(flag: u32) -> u32 {
@@ -552,6 +602,9 @@ pub fn root(flag: u32) -> u32 {
         let _ = send(mut motes, lines, 0u32, 0u32)
         let _ = travel(mut motes, lines, points, mut heat, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
         stow(mut dots, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let tanks: [Tank; 1] = [Tank.default()]
+        let columns: [Column; 1] = [Column.default()]
+        let _ = pour(mut tanks, mut columns, 0u32, 0.0f32, 0.0f32)
     }
     ROOT_TAG
 }
