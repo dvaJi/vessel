@@ -35,6 +35,7 @@
 | `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
+| `ui` | Serve the read-only [web page](ui.md) on `127.0.0.1` | no | role of the OS user, via the daemon |
 | `daemon` | Serve the control-plane Unix socket | yes | — |
 | `help` / `--help` / `-h` | Usage text | no | — |
 
@@ -208,9 +209,13 @@ Exports all audit events (`plan.create`, `apply`, `deploy`, `rollback`) newest-l
 
 Reads one JSON request line (bounded to 64 KiB) from stdin, connects to the daemon socket, prints the daemon's response line to stdout. It opens no database and needs only stdio + the socket. A bridge-level failure (cannot connect, oversized/empty frame) prints the standard error envelope and exits `2`; a daemon response (even `ok:false`) is printed as-is with exit `0`. Protocol details: [Daemon and RPC](daemon-rpc.md).
 
+### `vessel ui [--port N] [--socket PATH]`
+
+Serves a read-only web page on `127.0.0.1` (default port 7780) and prints `{"ok":true,"url":"..."}`. It opens no database. Linux/macOS only. See [Web page](ui.md).
+
 ### `vessel daemon [--socket PATH] [--state-dir DIR] [--provider memory|cloudflare] [--cloudflare-config PATH]`
 
-Serves the Unix-socket RPC endpoint (Linux/macOS only; Windows fails with `unsupported`) using the `--db` control database. It removes a stale socket path before listening, dispatches requests as peer-uid identities (with a 10 s bounded read per connection and a 64 KiB frame cap) and runs until killed. The provider selected at startup is used for `apply` requests. Under systemd, set a umask/group so the socket is reachable by the principal users (the socket is peer-uid authenticated, so access can be granted to the principal uids' group; see [Daemon and RPC](daemon-rpc.md) and [Deployment and releases](deployment.md)).
+Serves the Unix-socket RPC endpoint (Linux/macOS only; Windows fails with `unsupported`) using the `--db` control database. It removes a stale socket path before listening, dispatches requests as peer-uid identities (with a 10 s bounded read per connection and a 64 KiB request cap), runs deploys and rollbacks [in the background](daemon-rpc.md#jobs) and runs until killed. The provider selected at startup is used for `apply` requests. Under systemd, set a umask/group so the socket is reachable by the principal users (the socket is peer-uid authenticated, so access can be granted to the principal uids' group; see [Daemon and RPC](daemon-rpc.md) and [Deployment and releases](deployment.md)).
 
 ### `vessel help` / `--help` / `-h`
 
@@ -242,7 +247,8 @@ Prints usage text (no database touched).
 | `--idempotency-key KEY` | `deploy`, `rollback` | replay-safe key bound to payload hash |
 | `--request-id ID` | `deploy`, `rollback` | stored with the job for correlation |
 | `--role ROLE` / `--uid UID` | `principal add` | principal role and local uid |
-| `--socket PATH` | `rpc`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
+| `--port N` | `ui` | port on `127.0.0.1` (default `7780`) |
+| `--socket PATH` | `rpc`, `ui`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
 | `--json` | all | accepted no-op (output is always JSON) |
 
 Related: [Manifests and Compose](manifest.md) for input schemas, [Daemon and RPC](daemon-rpc.md) for the remote protocol, [Troubleshooting](troubleshooting.md) for error fixes.

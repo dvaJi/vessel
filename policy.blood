@@ -21,7 +21,7 @@ priv fn can_read(role: str, op: str) -> bool {
 
 pub fn allowed(role: str, op: str) -> bool {
     if role == ROLE_ADMINISTRATOR { return true }
-    if op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" {
+    if op == "whoami" || op == "placements.list" || op == "jobs.list" || op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" {
         return can_read(role, op)
     }
     if role == ROLE_DEPLOYMENT_AGENT {

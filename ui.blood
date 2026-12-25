@@ -1,0 +1,198 @@
+// vessel.ui - optional read-only web page on 127.0.0.1. It is a client of the daemon socket like `vessel rpc`:
+// it never opens the database, and the daemon decides what the OS user running it may see.
+namespace vessel.ui;
+
+pub const DEFAULT_PORT: i64 = 7780i64
+
+const R_INDEX: u32 = 0u32
+const R_CSS: u32 = 1u32
+const R_JS: u32 = 2u32
+const R_WHOAMI: u32 = 3u32
+const R_STATUS: u32 = 4u32
+const R_SERVERS: u32 = 5u32
+const R_PLACEMENTS: u32 = 6u32
+const R_ROUTES: u32 = 7u32
+const R_JOBS: u32 = 8u32
+const R_JOBS_BEFORE: u32 = 9u32
+const R_JOB: u32 = 10u32
+const R_HISTORY: u32 = 11u32
+const R_AUDIT: u32 = 12u32
+const R_AUDIT_BEFORE: u32 = 13u32
+
+const CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Started {
+    pub ok: bool,
+    pub url: str,
+}
+
+/// 32 random bytes as hex. Whoever has it acts as the OS user who started the page.
+pub fn new_token() -> str needs { std.sys.Random } fails { vessel.err.VError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        _ => fail vessel.err.VError.Execution { message: "no randomness from the operating system" },
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    for b in raw {
+        out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    out.to_str() ?? ""
+}
+
+/// Only names that mean this machine: a foreign name that resolves to 127.0.0.1 is refused.
+pub fn host_allowed(host: str, port: i64) -> bool {
+    host == "127.0.0.1:${port}" || host == "localhost:${port}"
+}
+
+/// Decides whether an API request may go to the daemon: None = yes, otherwise the refusal.
+priv fn refusal(req: http.Request, token: str, port: i64) -> Option<http.Response> {
+    if !vessel.ui.host_allowed(req.header("Host") ?? "", port) {
+        return Option.Some(http.Response.error_json(421u16, "bad_host", "open this page as 127.0.0.1 or localhost"))
+    }
+    // A proxy in front would let strangers look like this machine.
+    let proxied: bool = req.header("X-Forwarded-For").is_some() || req.header("Forwarded").is_some() || req.header("X-Real-IP").is_some() || req.header("Cf-Connecting-Ip").is_some()
+    if proxied {
+        return Option.Some(http.Response.error_json(403u16, "proxied", "this page does not answer through a proxy"))
+    }
+    let given: str = req.bearer() ?? ""
+    if !std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(token.clone())) {
+        return Option.Some(http.Response.error_json(401u16, "bad_token", "open the address that `vessel ui` printed"))
+    }
+    Option.None
+}
+
+/// Reads a numeric path part. Anything else is 0, which no row has.
+priv fn id_param(req: http.Request) -> i64 {
+    std.num.parse_i64(req.param(0u64) ?? "") ?? 0i64
+}
+
+/// The daemon operation and payload behind a page route. Only reads are listed here.
+priv fn read_op(req: http.Request) -> (str, str) {
+    let id: u32 = req.route_id()
+    if id == R_WHOAMI { return ("whoami", "") }
+    if id == R_STATUS { return ("status", "") }
+    if id == R_SERVERS { return ("servers.list", "") }
+    if id == R_PLACEMENTS { return ("placements.list", "") }
+    if id == R_ROUTES { return ("routes.list", "") }
+    if id == R_JOBS { return ("jobs.list", "") }
+    if id == R_JOBS_BEFORE { return ("jobs.list", std.json.encode(vessel.rpc.PageRequest { before_id: id_param(req) })) }
+    if id == R_JOB { return ("job.get", std.json.encode(vessel.rpc.JobIdRequest { id: id_param(req) })) }
+    if id == R_AUDIT { return ("audit.list", std.json.encode(vessel.rpc.PageRequest { limit: 50i64 })) }
+    if id == R_AUDIT_BEFORE { return ("audit.list", std.json.encode(vessel.rpc.PageRequest { limit: 50i64, before_id: id_param(req) })) }
+    if id == R_HISTORY {
+        let q = vessel.rpc.WorkloadQuery {
+            server: req.param(0u64) ?? "",
+            project: req.param(1u64) ?? "",
+            environment: req.param(2u64) ?? "",
+            workload: req.param(3u64) ?? "",
+        }
+        return ("history", std.json.encode(q))
+    }
+    ("", "")
+}
+
+priv fn http_status(code: str) -> u16 {
+    if code == "forbidden" { return 403u16 }
+    if code == "not_found" { return 404u16 }
+    if code == "bad_request" { return 400u16 }
+    502u16
+}
+
+priv fn ask_daemon(socket_path: str, op: str, payload: str) -> http.Response needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let line: str = std.json.encode(vessel.rpc.Request { id: "ui", op: op.clone(), payload: payload.clone() })
+    let reply: Result<str, vessel.err.VError> = try {
+        Result.Ok(vessel.daemon.exchange(socket_path, line)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let decoded: Result<vessel.rpc.Response, vessel.err.VError> = match reply {
+        Result.Ok(text) => vessel.model.decode_json<vessel.rpc.Response>(text.clone()),
+        Result.Err(e) => Result.Err(e.clone()),
+    }
+    match decoded {
+        Result.Ok(r) => {
+            if r.ok {
+                http.Response.text(200u16, r.result.clone()).with_content_type("application/json")
+            } else {
+                http.Response.error_json(http_status(r.error_code.clone()), r.error_code.clone(), r.error_message.clone())
+            }
+        }
+        Result.Err(e) => {
+            let info = vessel.err.detail(e.clone())
+            http.Response.error_json(502u16, "daemon_unreachable", info.message.clone())
+        }
+    }
+}
+
+priv fn guarded(move r: http.Response) -> http.Response {
+    r.with_header("Content-Security-Policy", CSP)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cross-Origin-Opener-Policy", "same-origin")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub layer Page(socket_path: str, token: str, port: i64): http.App needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", R_INDEX)?
+        b.add(.Get, "/app.css", R_CSS)?
+        b.add(.Get, "/app.js", R_JS)?
+        b.add(.Get, "/api/whoami", R_WHOAMI)?
+        b.add(.Get, "/api/status", R_STATUS)?
+        b.add(.Get, "/api/servers", R_SERVERS)?
+        b.add(.Get, "/api/placements", R_PLACEMENTS)?
+        b.add(.Get, "/api/routes", R_ROUTES)?
+        b.add(.Get, "/api/jobs", R_JOBS)?
+        b.add(.Get, "/api/jobs/before/{id}", R_JOBS_BEFORE)?
+        b.add(.Get, "/api/job/{id}", R_JOB)?
+        b.add(.Get, "/api/history/{server}/{project}/{environment}/{workload}", R_HISTORY)?
+        b.add(.Get, "/api/audit", R_AUDIT)?
+        b.add(.Get, "/api/audit/before/{id}", R_AUDIT_BEFORE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return guarded(answer) }
+        let id: u32 = req.route_id()
+        // The page itself holds nothing private, so it loads without the token.
+        if id == R_INDEX { return guarded(http.Response.text(200u16, vessel.ui.INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8")) }
+        if id == R_CSS { return guarded(http.Response.text(200u16, vessel.ui.APP_CSS.clone()).with_content_type("text/css; charset=utf-8")) }
+        if id == R_JS { return guarded(http.Response.text(200u16, vessel.ui.APP_JS.clone()).with_content_type("text/javascript; charset=utf-8")) }
+        if refusal(req, token, port) is .Some(answer) { return guarded(answer) }
+        let (op, payload) = read_op(req)
+        guarded(ask_daemon(socket_path.clone(), op, payload))
+    }
+}
+
+/// Serves the page until the process ends. Prints its address with a fresh token first.
+pub fn serve(socket_path: str, port: i64) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { vessel.err.VError } {
+    if !(std.os.target() is .Linux | .MacOs) {
+        fail vessel.err.VError.Unsupported { message: "ui requires Linux or macOS" }
+    }
+    if port < 1i64 || port > 65535i64 {
+        fail vessel.err.VError.BadRequest { message: "--port must be 1..65535" }
+    }
+    let token: str = vessel.ui.new_token()?
+    let listener: std.os.Fd = try {
+        http.listen(port.to_u16())?
+    } catch {
+        _ => fail vessel.err.VError.Execution { message: "cannot listen on 127.0.0.1:${port}; choose another --port" },
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    // The token sits behind '#', so browsers never send it in a request line or Referer.
+    let _ = vessel.cli.output(vessel.ui.Started { ok: true, url: "http://127.0.0.1:${port}/#token=${token}" })
+    let ran: bool = try {
+        provide { vessel.ui.Page(socket_path.clone(), token.clone(), port) } {
+            http.serve_on(listener, http.ServeOptions {}, { _ => .Continue })?
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if !ran {
+        fail vessel.err.VError.Execution { message: "the web page stopped unexpectedly" }
+    }
+    0u8
+}

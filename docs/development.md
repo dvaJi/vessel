@@ -9,7 +9,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 - **Blood 0.0.22** (pin; the syntax snapshot this code targets). Linux/macOS: `sh install.sh --version 0.0.22` from the upstream repository; Windows: `blood-0.0.22-windows-x86_64.zip` is published on the release page (Windows support remains experimental) and installs via the upstream `install.ps1 -Version 0.0.22`. The syntax/idioms are documented by `blood guide` / `blood guide std` / `blood show --docs <symbol>`.
 - **Clang 16+** (`$BLOOD_CC` overrides which compiler Blood uses) and `lld-link` on Windows; on Linux `clang` + `lld` packages are sufficient. Blood's Windows doctor also expects MSVC Build Tools + Windows SDK (linker libraries).
 - **Docker + Compose v2** and **curl** for live deploy/rollback checks.
-- The project is a single Blood package (`package.blood`, entry `vessel.main`) with dependencies on the Blood packages `sql` and `sql.sqlite` (which pulls in pure-Blood `bsqlite`).
+- The project is a single Blood package (`package.blood`, entry `vessel.main`) with dependencies on the Blood packages `http` (for `vessel ui`), `sql` and `sql.sqlite` (which pulls in pure-Blood `bsqlite`).
 
 ## Repository layout
 
@@ -19,6 +19,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `cli.blood` | Argument parser, JSON envelopes, one handler per command, `dispatch`/`run`/`run_rpc` |
 | `daemon.blood` | Unix-socket daemon loop, timeout-bounded frame reads, peer-uid identity, provider selection, `vessel rpc` stdio bridge |
 | `rpc.blood` | Request/response envelope, role-checked (before payload decode) op dispatch |
+| `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only page as a client of the daemon socket; its HTML, CSS and JS as raw strings |
 | `deploy.blood` | Deploy/rollback pipeline, readiness helper, idempotency, compensation, secret-value output redaction |
 | `plan.blood` | Plan creation (provider metadata) and apply (ordered route provisioning, compensation) |
 | `edge.blood` | Edge provider ops/outcome, deterministic memory provider, Cloudflare fixed-argv `curl` provider |
@@ -49,7 +50,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 45 tests; inner loop: blood test -k 'name'
+blood test                          # 55 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -83,7 +84,7 @@ Details in [Troubleshooting](troubleshooting.md#toolchain-and-packages).
 - `unwired_export` — a few store/edge helpers are exercised by tests as public API surface.
 - `large_copy_struct`, `while_push_grow`, `unmarked_copy`, `silent_try_discard` — advisories reported by the fetched `bsqlite` package itself (third-party source we do not modify).
 
-`blood lint` therefore reports `ok: 0 lint findings` on the whole workspace. To lint only project files during review: `blood lint main.blood cli.blood ...` (the root README lists the file set or use your shell glob on Linux). When you add code, prefer fixing new findings over extending the allow list; update the rationale here if you add an allowed rule.
+`blood lint` reports no findings in project files. It also prints a few advice lines about the fetched `http` and `tls` packages; it still exits 0, and we do not mute those rules because they are useful for our own code. To lint only project files during review: `blood lint main.blood cli.blood ...` (the root README lists the file set or use your shell glob on Linux). When you add code, prefer fixing new findings over extending the allow list; update the rationale here if you add an allowed rule.
 
 ## Testing strategy
 
@@ -183,7 +184,7 @@ The Cloudflare adapter is implemented in `edge.blood` (`cloudflare_op`, `cf_curl
 
 - [ ] `blood check` clean
 - [ ] `blood lint` → `ok: 0 lint findings`
-- [ ] `blood test` 45+/45+ (add tests for new behavior)
+- [ ] `blood test` 55+/55+ (add tests for new behavior)
 - [ ] Daemon/edge/secrets changes: run `scripts/e2e-linux.sh dist/vessel` (and `sudo scripts/e2e-sshd.sh dist/vessel` when touching identity/sshd paths)
 - [ ] Build succeeds (`blood build vessel.main -o dist/vessel`)
 - [ ] Docs updated and linked from [docs/index.md](index.md) (and this page's relevant section)

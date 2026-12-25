@@ -1,0 +1,252 @@
+// vessel.ui assets - the page of `vessel ui` as raw strings, so the binary needs no files beside it.
+// A raw string ends at a quote followed by a hash: write such selectors and colours with single quotes.
+namespace vessel.ui;
+
+pub const INDEX_HTML: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Vessel</title>
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+  <a class="brand" href='#/'>Vessel</a>
+  <nav id="nav" aria-label="Pages"></nav>
+  <span id="who"></span>
+</header>
+<p id="alert" role="alert" hidden></p>
+<main id="main"><p class="muted">Loading…</p></main>
+<footer>Read-only. States are what Vessel recorded at the last deploy; containers are not checked live.</footer>
+<noscript>This page needs JavaScript. The CLI shows the same data.</noscript>
+</body>
+</html>
+"#
+
+pub const APP_CSS: str = r#":root {
+  --bg: #f6f7f9; --card: #fff; --ink: #16202c; --muted: #5a6775; --line: #dde2e8;
+  --link: #0b5cad; --ok: #14703c; --bad: #b3261e; --busy: #8a5300;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10151b; --card: #182029; --ink: #e6ebf0; --muted: #9aa7b4; --line: #2a343f;
+    --link: #7ab8ff; --ok: #6fd198; --bad: #ff9a92; --busy: #f2bd66;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem; padding: .75rem 1.5rem; background: var(--card); border-bottom: 1px solid var(--line); }
+.brand { font-weight: 700; font-size: 1.1rem; color: var(--ink); text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; gap: 1rem; flex: 1; }
+nav a { color: var(--muted); text-decoration: none; padding: .15rem 0; border-bottom: 2px solid transparent; }
+nav a[aria-current] { color: var(--ink); border-color: var(--link); }
+#who, .muted, footer { color: var(--muted); }
+#who, footer { font-size: .85rem; }
+main, footer { max-width: 72rem; margin: 0 auto; padding: 1rem 1.5rem; }
+#alert { max-width: 69rem; margin: 1rem auto 0; padding: .6rem 1rem; border: 1px solid var(--bad); border-radius: 6px; color: var(--bad); background: var(--card); }
+a { color: var(--link); }
+h1 { font-size: 1.35rem; margin: .5rem 0 1rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.05rem; margin: 2rem 0 .5rem; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: .75rem; margin: 0; }
+.tiles div { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .7rem 1rem; }
+.tiles dt { color: var(--muted); font-size: .85rem; }
+.tiles dd { margin: 0; font-size: 1.5rem; font-weight: 600; }
+.scroll { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .5rem .9rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+th { font-size: .8rem; color: var(--muted); font-weight: 600; white-space: nowrap; }
+.state { white-space: nowrap; font-weight: 600; }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .busy { color: var(--busy); }
+code, pre { font: 13px/1.5 ui-monospace, monospace; }
+code { overflow-wrap: anywhere; }
+pre { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+button { font: inherit; margin-top: .75rem; padding: .35rem .9rem; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--ink); cursor: pointer; }
+"#
+
+pub const APP_JS: str = r#"const main = document.getElementById('main');
+const alertBox = document.getElementById('alert');
+const nav = document.getElementById('nav');
+const REFRESH_MS = 5000;
+
+// The token arrives behind the '#', which browsers keep to themselves. It moves to this tab's
+// storage and leaves the address bar, so it is not in the history or in a copied link.
+const given = location.hash.match(/^#token=([0-9a-f]+)$/);
+if (given) {
+  sessionStorage.setItem('vessel-token', given[1]);
+  history.replaceState(null, '', '#/');
+}
+const token = sessionStorage.getItem('vessel-token') || '';
+
+async function get(path) {
+  let res;
+  try {
+    res = await fetch('/api/' + path, { headers: { Authorization: 'Bearer ' + token } });
+  } catch {
+    throw new Error('vessel ui is not running any more.');
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    const e = body;
+    if (res.status === 401) throw new Error('This tab has no valid token. Open the address that vessel ui printed.');
+    throw new Error((e && e.message) || 'The request failed (' + res.status + ').');
+  }
+  return body;
+}
+
+// Everything from the daemon goes in as text, never as HTML.
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k in n) n[k] = v; else n.setAttribute(k, v);
+  }
+  n.append(...kids.flat().filter((k) => k !== null && k !== undefined));
+  return n;
+}
+const link = (text, ...parts) => el('a', { href: '#/' + parts.map(encodeURIComponent).join('/') }, text);
+const code = (text) => el('code', null, text);
+const TONE = {
+  done: 'ok', active: 'ok', deployed: 'ok', ok: 'ok',
+  failed: 'bad', interrupted: 'bad', denied: 'bad',
+  queued: 'busy', running: 'busy', pending: 'busy',
+};
+const state = (s) => el('span', { className: 'state ' + (TONE[s] || 'muted') }, s || '–');
+function when(ns) {
+  if (!ns) return '–';
+  const d = new Date(ns / 1e6);
+  return el('time', { dateTime: d.toISOString() }, d.toLocaleString());
+}
+function table(heads, rows, empty) {
+  if (!rows.length) return el('p', { className: 'muted' }, empty);
+  return el('div', { className: 'scroll' }, el('table', null,
+    el('thead', null, el('tr', null, heads.map((h) => el('th', { scope: 'col' }, h)))),
+    el('tbody', null, rows.map((r) => el('tr', null, r.map((c) => el('td', null, c)))))));
+}
+const title = (text) => el('h1', null, text);
+const section = (text) => el('h2', null, text);
+const JOB_HEADS = ['Job', 'Kind', 'Target', 'State', 'Stage', 'By', 'Started', 'Updated'];
+const jobRow = (j) => [link('#' + j.id, 'job', j.id), j.kind, j.target, state(j.state), j.stage, j.principal, when(j.created_at), when(j.updated_at)];
+
+// A list with a button for older rows. `load(before)` gives the rows older than that ID.
+async function paged(load, heads, row, empty) {
+  const box = el('div');
+  const rows = await load(0);
+  const more = el('button', { type: 'button' }, 'Show older');
+  const draw = () => box.replaceChildren(table(heads, rows.map(row), empty), ...(more.hidden ? [] : [more]));
+  more.hidden = rows.length < 50;
+  more.onclick = async () => {
+    more.disabled = true;
+    try {
+      const older = await load(rows[rows.length - 1].id);
+      rows.push(...older);
+      more.hidden = older.length < 50;
+      expanded = true;
+      draw();
+    } catch (e) { complain(e); }
+    more.disabled = false;
+  };
+  draw();
+  return box;
+}
+
+const pages = {
+  async ''() {
+    const [s, p, j] = await Promise.all([get('status'), get('placements'), get('jobs')]);
+    const tiles = [['Servers', s.servers], ['Workloads', s.placements], ['Releases', s.releases], ['Routes', s.routes], ['Jobs', s.jobs]];
+    return [title('Overview'),
+      el('dl', { className: 'tiles' }, tiles.map(([k, v]) => el('div', null, el('dt', null, k), el('dd', null, String(v))))),
+      section('Workloads'),
+      table(['Workload', 'Project', 'Environment', 'Server', 'Recorded state', 'Active release'], p.placements.map((x) => [
+        link(x.workload, 'workload', x.server, x.project, x.environment, x.workload),
+        x.project, x.environment, x.server, state(x.status), x.active_release ? '#' + x.active_release : '–',
+      ]), 'No workloads yet. Create them with vessel plan and vessel apply.'),
+      section('Latest jobs'),
+      table(JOB_HEADS, j.jobs.slice(0, 10).map(jobRow), 'No jobs yet.')];
+  },
+  async workload(server, project, environment, workload) {
+    const h = await get('history/' + [server, project, environment, workload].map(encodeURIComponent).join('/'));
+    return [title(workload), el('p', { className: 'muted' }, [project, environment, server].join(' / ')),
+      section('Releases'),
+      table(['Release', 'State', 'Image', 'Replaced', 'Created'], h.releases.map((r) => [
+        '#' + r.id, state(r.state), code(r.image), r.prev_release ? '#' + r.prev_release : '–', when(r.created_at),
+      ]), 'Nothing was deployed yet.')];
+  },
+  async jobs() {
+    return [title('Jobs'), await paged(async (b) => (await get(b ? 'jobs/before/' + b : 'jobs')).jobs, JOB_HEADS, jobRow, 'No jobs yet.')];
+  },
+  async job(id) {
+    const j = await get('job/' + encodeURIComponent(id));
+    let r = {};
+    try { r = JSON.parse(j.result); } catch { /* jobs of older versions have none */ }
+    return [title('Job #' + j.id + ': ' + j.kind), el('p', null, state(j.state), ' at stage ' + (j.stage || '–') + ' · ' + j.target),
+      table(['Release', 'Image', 'By', 'Role', 'Started', 'Updated'], [[r.release ? '#' + r.release : '–', code(r.image || '–'), j.principal, j.role, when(j.created_at), when(j.updated_at)]]),
+      r.error ? [section('Error'), el('p', { className: 'bad' }, r.error)] : null,
+      section('Output'), j.output ? el('pre', null, j.output) : el('p', { className: 'muted' }, 'No output yet.')].flat();
+  },
+  async routes() {
+    const r = await get('routes');
+    return [title('Routes'), table(['Host', 'Path', 'Exposure', 'Workload', 'Server', 'State'], r.routes.map((x) => [
+      x.host, x.path, x.exposure, link(x.workload, 'workload', x.server, x.project, x.environment, x.workload), x.server, state(x.state),
+    ]), 'No routes yet.')];
+  },
+  async servers() {
+    const r = await get('servers');
+    return [title('Servers'), table(['Server', 'SSH', 'Architecture', 'Generation'], r.servers.map((x) => [x.alias, code(x.ssh), x.arch, String(x.generation)]), 'No servers yet.')];
+  },
+  async audit() {
+    return [title('Audit'), await paged(async (b) => (await get(b ? 'audit/before/' + b : 'audit')).events,
+      ['Time', 'Principal', 'Role', 'Action', 'Target', 'Outcome', 'Detail'],
+      (e) => [when(e.at), e.principal, e.role, e.action, e.target, state(e.outcome), e.detail], 'Nothing recorded yet.')];
+  },
+};
+
+let me = null;
+let turn = 0;
+let loading = false; // a refresh must not overtake a page that is being opened
+let expanded = false;
+function complain(e) {
+  alertBox.textContent = e.message;
+  alertBox.hidden = false;
+}
+function here() {
+  return location.hash.replace(/^#\/?/, '').split('/').map(decodeURIComponent);
+}
+async function show(fresh) {
+  const mine = ++turn;
+  loading = true;
+  if (fresh) expanded = false;
+  const [name, ...args] = here();
+  const page = Object.hasOwn(pages, name) ? pages[name] : pages[''];
+  try {
+    if (!me) {
+      me = await get('whoami');
+      document.getElementById('who').textContent = me.name + ' (' + me.role + ')';
+    }
+    const links = [['Overview', ''], ['Jobs', 'jobs'], ['Routes', 'routes'], ['Servers', 'servers']];
+    if (me.role === 'administrator') links.push(['Audit', 'audit']);
+    if (fresh || !nav.children.length) {
+      nav.replaceChildren(...links.map(([t, p]) => el('a', { href: '#/' + p, ...(p === name ? { 'aria-current': 'page' } : {}) }, t)));
+    }
+    const parts = await page(...args);
+    if (mine !== turn) return; // another page was opened meanwhile
+    alertBox.hidden = true;
+    main.replaceChildren(...parts.filter(Boolean));
+    if (fresh) document.title = (main.querySelector('h1') || {}).textContent + ' · Vessel';
+  } catch (e) {
+    if (mine !== turn) return;
+    if (fresh) main.replaceChildren();
+    complain(e);
+  } finally {
+    if (mine === turn) loading = false;
+  }
+}
+addEventListener('hashchange', () => show(true));
+// Refresh only while somebody looks, and not over a list that was extended or text being selected.
+setInterval(() => {
+  if (token && !loading && !document.hidden && !expanded && !String(getSelection())) show(false);
+}, REFRESH_MS);
+show(true);
+"#

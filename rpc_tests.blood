@@ -49,9 +49,14 @@ fn runner_ok(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
     vessel.exec.RunResult { ok: true, exit_code: 0i64 }
 }
 
+/// Runs a submitted job before the reply is built, like a daemon whose queue is empty and instant.
+priv fn run_now(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    vessel.deploy.execute(work, run) ?? ()
+}
+
 priv fn call(ident: vessel.rpc.Identity, op: str, payload: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     let req = vessel.rpc.Request { id: "req-1", op: op.clone(), payload: payload.clone() }
-    vessel.rpc.handle(ident.clone(), req, state_dir.clone(), run, { op2 => vessel.edge.memory_provider(op2) })
+    vessel.rpc.handle(ident.clone(), req, state_dir.clone(), { work => run_now(work, run) }, { op2 => vessel.edge.memory_provider(op2) })
 }
 
 test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
@@ -128,12 +133,12 @@ test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
         assert r9.error_code == "bad_request"
 
         let bad_ver = vessel.rpc.Request { v: 2u64, id: "x", op: "status" }
-        let r10 = vessel.rpc.handle(obs.clone(), bad_ver, "/state", { spec => runner_ok(spec) }, { op2 => vessel.edge.memory_provider(op2) })
+        let r10 = vessel.rpc.handle(obs.clone(), bad_ver, "/state", { work => run_now(work, { spec => runner_ok(spec) }) }, { op2 => vessel.edge.memory_provider(op2) })
         assert !r10.ok
         assert r10.error_code == "bad_request"
 
         let status_req = vessel.rpc.Request { id: "s", op: "status" }
-        let r11 = vessel.rpc.handle(obs.clone(), status_req, "/state", { spec => runner_ok(spec) }, { op2 => vessel.edge.memory_provider(op2) })
+        let r11 = vessel.rpc.handle(obs.clone(), status_req, "/state", { work => run_now(work, { spec => runner_ok(spec) }) }, { op2 => vessel.edge.memory_provider(op2) })
         assert r11.ok
         let info: vessel.store.StatusInfo = result_of<vessel.store.StatusInfo>(r11.clone())?
         assert info.routes == 2i64
@@ -151,5 +156,111 @@ test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
 
         let parsed = vessel.rpc.parse_request("not-json")
         assert parsed.is_err()
+    }
+}
+
+/// Plan and apply `rpc_manifest`, so `api` and `admin` have placements.
+priv fn seed_placements() needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    let edge = identity("edge", "edge_operator")
+    let plan_payload = std.json.encode(vessel.plan.CreatePlanRequest { manifest: rpc_manifest(), inventory: rpc_inventory() })
+    let created: vessel.plan.CreatePlanResult = result_of<vessel.plan.CreatePlanResult>(call(edge.clone(), "plan.create", plan_payload, "/state", { spec => runner_ok(spec) }))?
+    let _ = call(edge.clone(), "apply", std.json.encode(vessel.plan.ApplyRequest { plan_id: created.plan_id }), "/state", { spec => runner_ok(spec) })
+}
+
+/// Like `call`, but nothing runs the submitted job: the daemon with a busy worker.
+priv fn call_queued(op: str, payload: str) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    let req = vessel.rpc.Request { id: "q", op: op.clone(), payload: payload.clone() }
+    vessel.rpc.handle(identity("ci", "production_ci"), req, "/state", { _ => () }, { op2 => vessel.edge.memory_provider(op2) })
+}
+
+priv fn api_deploy(key: str) -> str {
+    std.json.encode(vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "api", image: IMG, idempotency_key: key.clone() })
+}
+
+test "rpc deploy answers with a queued job and the same key returns that job" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        seed_placements()?
+        let job: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k1")))?
+        assert job.state == "queued"
+        let again: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k1")))?
+        assert again.id == job.id
+        assert vessel.store.stats()?.jobs == 1i64
+    }
+}
+
+test "recovery ends unfinished daemon jobs and flags only placements whose job had started" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        seed_placements()?
+        let live: vessel.store.JobRow = result_of<vessel.store.JobRow>(call(identity("ci", "production_ci"), "deploy", api_deploy("k0"), "/state", { spec => runner_ok(spec) }))?
+        assert live.state == "done"
+        let queued: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k1")))?
+        assert vessel.deploy.recover_interrupted()? == 1u64
+        assert vessel.store.get_placement("hel-1", "shop", "production", "api")?.map({ move p => p.status.clone() }) == Option.Some("deployed")
+        assert vessel.store.get_job(queued.id)?.map({ move j => j.state.clone() }) == Option.Some("failed")
+
+        let started: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k2")))?
+        vessel.store.set_job_progress(started.id, "running", "pull", started.result.clone(), "", 1i64)?
+        assert vessel.deploy.recover_interrupted()? == 1u64
+        match vessel.store.get_placement("hel-1", "shop", "production", "api")? {
+            Option.Some(p) => {
+                assert p.status == "interrupted"
+                assert p.active_release == 1i64
+            }
+            Option.None => assert false,
+        }
+        // The same key now reports the failure instead of a job that runs for ever.
+        let retry: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k2")))?
+        assert retry.state == "failed"
+        assert retry.result.contains("interrupted")
+        assert vessel.deploy.recover_interrupted()? == 0u64
+    }
+}
+
+test "recovery leaves local CLI jobs alone" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        seed_placements()?
+        let req = vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "api", image: IMG }
+        let prepared = vessel.deploy.prepare_deploy(req, vessel.deploy.LOCAL_PRINCIPAL.clone(), "administrator", "/state")?
+        assert vessel.deploy.recover_interrupted()? == 0u64
+        assert vessel.store.get_job(prepared.job.id)?.map({ move j => j.state.clone() }) == Option.Some("queued")
+    }
+}
+
+test "a queued deploy compensates to the release that is active when it runs" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        seed_placements()?
+        let req = vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "api", image: IMG }
+        let first = vessel.deploy.prepare_deploy(req.clone(), "ci", "production_ci", "/state")?
+        let second = vessel.deploy.prepare_deploy(req.clone(), "ci", "production_ci", "/state")?
+        match first.work.clone() { Option.Some(w) => vessel.deploy.execute(w, { spec => runner_ok(spec) })?, Option.None => assert false }
+        match second.work.clone() { Option.Some(w) => vessel.deploy.execute(w, { spec => runner_ok(spec) })?, Option.None => assert false }
+        assert vessel.store.get_release(2i64)?.map({ move r => r.prev_release }) == Option.Some(1i64)
+        assert vessel.store.get_release(1i64)?.map({ move r => r.state.clone() }) == Option.Some("superseded")
+    }
+}
+
+test "rpc listings page newest first, carry no output and refuse bad limits" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        seed_placements()?
+        let _ = call_queued("deploy", api_deploy("a"))
+        let _ = call_queued("deploy", api_deploy("b"))
+        let obs = identity("obs", "observer")
+        let page = call(obs.clone(), "jobs.list", r#"{"limit":1}"#, "/state", { spec => runner_ok(spec) })
+        assert !page.result.contains("\"output\"")
+        let newest: vessel.rpc.JobsResult = result_of<vessel.rpc.JobsResult>(page.clone())?
+        assert newest.jobs.len() == 1u64
+        assert newest.jobs[0].id == 2i64
+        let older: vessel.rpc.JobsResult = result_of<vessel.rpc.JobsResult>(call(obs.clone(), "jobs.list", r#"{"before_id":2}"#, "/state", { spec => runner_ok(spec) }))?
+        assert older.jobs.len() == 1u64
+        assert older.jobs[0].id == 1i64
+        assert call(obs.clone(), "jobs.list", r#"{"limit":9999}"#, "/state", { spec => runner_ok(spec) }).error_code == "bad_request"
+        let placed: vessel.rpc.PlacementsResult = result_of<vessel.rpc.PlacementsResult>(call(obs.clone(), "placements.list", "", "/state", { spec => runner_ok(spec) }))?
+        assert placed.placements.len() == 2u64
+        let me: vessel.rpc.Identity = result_of<vessel.rpc.Identity>(call(obs.clone(), "whoami", "", "/state", { spec => runner_ok(spec) }))?
+        assert me.role == "observer"
+        let admin = identity("root", "administrator")
+        let events: vessel.rpc.EventsResult = result_of<vessel.rpc.EventsResult>(call(admin, "audit.list", r#"{"limit":1}"#, "/state", { spec => runner_ok(spec) }))?
+        assert events.events.len() == 1u64
     }
 }

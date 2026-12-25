@@ -18,6 +18,8 @@ Start at the documentation index: **[docs/index.md](docs/index.md)**.
 | [CLI reference](docs/cli.md) | Every command/flag/default, JSON response shapes, exit codes, idempotency, dry-run, provider flags, `secrets sync`, `audit list` |
 | [Manifests and Compose](docs/manifest.md) | Inventory and manifest JSON schemas (incl. Cloudflare ids), validation rules, generated Compose, secrets layout, plan metadata/hashing |
 | [Daemon and RPC](docs/daemon-rpc.md) | Socket daemon, peer-uid identity, roles, protocol, all RPC ops (incl. `audit.list`), timeouts, `vessel rpc` bridge, systemd/sshd wiring |
+| [Web page](docs/ui.md) | `vessel ui`: what it shows, who may see it, remote hosts |
+| [Comparison](docs/comparison.md) | Vessel next to Gocker, Dokploy and Coolify, with sources |
 | [Deployment and releases](docs/deployment.md) | Host prerequisites, build/release workflows, Docker image, CI flow, host recipe, Cloudflare edge provider, secrets sync + Restic runbook, ingress/proxy choice, automation boundaries |
 | [Development guide](docs/development.md) | Layout, toolchain, build/test/lint commands, cross-platform lock caveat, testing strategy, e2e scripts, how to extend edge/ops |
 | [Troubleshooting](docs/troubleshooting.md) | Symptom → cause → fix tables for toolchain, CLI errors, validation, deploy/Docker, daemon/RPC, CI/lint |
@@ -33,7 +35,30 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 - **Docker Compose deploys:** deterministic Compose files (loopback-only ports, labels, secrets by file reference, project network), pull → up -d → readiness probe, idempotency keys, previous-release compensation, rollback with dry-run, job logs and release history via SQLite (`sql`/`sql.sqlite` over pure-Blood `bsqlite`). Job output scrubs referenced secret-file values before persistence.
 - **Agent identity & roles:** RPC principals resolved from Unix peer uid in the `principals` table; roles `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator` with environment and digest restrictions. RPC authorization is checked before payload parsing; audit events export via `vessel audit list` / RPC `audit.list` (administrator only).
 - **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 1`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
+- **Background jobs:** the daemon answers a deploy at once with a job ID and keeps answering while it runs; jobs cut off by a crash end as `failed` at the next start.
+- **Read-only web page:** `vessel ui` shows workloads, releases, jobs, routes and audit events on `127.0.0.1`, with the role of the OS user who runs it.
 - **Documentation & workflow:** full docs set with index, manual escape guide, troubleshooting, multi-stage `Dockerfile`, `Makefile`, and GitHub Actions CI/release workflows.
+
+![vessel ui: workloads with their recorded state and the latest jobs](docs/img/ui-overview.png)
+
+## How it compares
+
+Vessel is a pre-alpha MVP for agents and CI that deploy ready-made images. The others are finished panels for people.
+
+| | Vessel | Gocker 0.3 | Dokploy | Coolify |
+|---|---|---|---|---|
+| Web page | read-only | full panel | full panel | full panel |
+| Builds from Git, previews | no | yes | yes | yes |
+| Domains and certificates | Cloudflare Access and DNS | built in | Traefik | Traefik or Caddy |
+| Databases, ready-made apps | no | yes | yes | yes |
+| Update without a gap | no | yes, without volumes | with a Swarm health check | rolling, not for Compose |
+| Rollback | yes | yes | yes | yes |
+| Several servers | a daemon per host | one panel | one panel | one panel |
+| For assistants | JSON CLI and RPC | MCP, CLI, API | MCP, CLI, API | MCP, CLI, API |
+| Idle memory (PSS) | 7.5 MB | 42 MB | 354 MB | 649 MB |
+| Licence | MIT | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 |
+
+Memory: Vessel measured by us on a laptop, without `cloudflared`; the others are from [Gocker's benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md), which counts their built-in web servers and databases too. Full table with sources: [docs/comparison.md](docs/comparison.md).
 
 ## Quick start
 
@@ -49,7 +74,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood pkg lock && blood pkg fetch      # relock per platform (see note below)
 blood check
 blood lint
-blood test                             # 45 tests
+blood test                             # 55 tests
 blood build vessel.main -o ./vessel
 ```
 
@@ -95,7 +120,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 ## Current boundaries
 
 - **Cloudflare API:** the `curl` provider reconciles Access applications/policies and proxied CNAME DNS records only; cloudflared tunnel ingress mappings are expected to be pre-provisioned, and Cloudflare account/tunnel setup remains external. The default provider is still the deterministic `memory` provider.
-- **Ingress / proxy choice:** direct `cloudflared` → loopback ports is the intended ingress (no proxy). If a local proxy is ever needed, **Caddy** fits better than Traefik here (single static binary, loopback-only JSON admin API with atomic reload, no Docker socket/label dependency, deterministic config generated by Vessel, built-in health checks and upstream load balancing). Traefik, blue-green, zero-downtime switching, preview domains, a central controller and dashboards are not part of this MVP; deploy/rollback use Compose recreate with documented downtime and compensation.
+- **Ingress / proxy choice:** direct `cloudflared` → loopback ports is the intended ingress (no proxy). If a local proxy is ever needed, **Caddy** fits better than Traefik here (single static binary, loopback-only JSON admin API with atomic reload, no Docker socket/label dependency, deterministic config generated by Vessel, built-in health checks and upstream load balancing). Traefik, blue-green, zero-downtime switching, preview domains and a central controller are not part of this MVP; deploy/rollback use Compose recreate with documented downtime and compensation.
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (age/SOPS keys and decryption remain on the host); Vessel only references the resulting files under `/etc/vessel/secrets/<project>/<environment>/<NAME>`. Restic backups remain external, with a verified runbook in [Deployment and releases](docs/deployment.md#secrets-backups-and-restore).
 - **Fleet SSH** transport is implemented as fixed `ssh … vessel status` argv; unreachable hosts report `status: "unknown"`, `partial: true` (verified against an unreachable host only).
 - **Platforms:** Windows local CLI works (daemon/rpc socket modes need Linux/macOS); macOS untested.
@@ -106,10 +131,11 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | Path | Purpose |
 |---|---|
 | `main.blood`, `cli.blood` | Entry point, argument parser, per-command CLI handlers, JSON envelopes |
+| `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only web page as a client of the daemon socket |
 | `daemon.blood`, `rpc.blood` | Unix-socket daemon, peer-uid identity, RPC protocol/dispatch, `vessel rpc` bridge |
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, SOPS sync hook |
 | `store.blood`, `model.blood`, `policy.blood`, `errors.blood`, `fleet.blood` | SQLite store (schema versioning, durable pragma), schemas/validation, role matrix, errors, inventory/fleet |
-| `*_tests.blood` | 45 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
+| `*_tests.blood` | 55 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
 | `docs/` | Documentation set starting at [docs/index.md](docs/index.md) |
 | `.github/workflows/`, `Dockerfile`, `.dockerignore`, `Makefile`, `scripts/` | CI/release, container image, local tasks, Linux/sshd e2e scripts |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background design brief and technical evaluation |

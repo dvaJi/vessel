@@ -17,11 +17,12 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.exec` (`exec.blood`) | Process execution abstraction (`RunSpec` / `RunResult`), live runner over `std.sys.Process`, fixed-argv builders. | `live_run`, `compose_pull`, `compose_up`, `probe`, `ssh_status` |
 | `vessel.edge` (`edge.blood`) | Edge provider op/outcome types, the deterministic memory provider, and the Cloudflare fixed-argv `curl` provider (Access apps/policies, proxied DNS records). | `EdgeOp`, `EdgeOutcome`, `memory_provider`, `cloudflare_op`, `cf_curl_spec`, `failure` |
 | `vessel.plan` (`plan.blood`) | Plan creation (validation → hash → expiry → stored payload) and apply (ordered route provisioning with compensation). | `CreatePlanRequest`, `CreatePlanResult`, `ApplyRequest`, `ApplyResult` |
-| `vessel.deploy` (`deploy.blood`) | Deploy and rollback pipeline: release rows, Compose files, pull/up/readiness, compensation, idempotency, readiness helper, secret-value redaction of job output. | `DeployRequest`, `RollbackRequest`, `RollbackOutcome`, `JobResult`, `wait_ready`, `redact_secrets`, `output_for_job` |
+| `vessel.deploy` (`deploy.blood`) | Deploy and rollback pipeline, split into prepare (validate, record) and execute, and recovery of interrupted jobs: release rows, Compose files, pull/up/readiness, compensation, idempotency, readiness helper, secret-value redaction of job output. | `DeployRequest`, `RollbackRequest`, `RollbackOutcome`, `JobResult`, `wait_ready`, `redact_secrets`, `output_for_job` |
 | `vessel.secrets` (`secrets.blood`) | SOPS/age decrypt hook: unique manifest-secret task mapping and fixed-argv `sops --decrypt --output` sync with per-secret failures. | `SecretTask`, `SyncRequest`, `SyncResult`, `tasks`, `sops_argv`, `sync` |
 | `vessel.fleet` (`fleet.blood`) | Inventory file IO/edit helpers and fleet status fan-out via a transport callback. | `FleetStatus`, `FleetServerResult`, `add_server`, `add_zone`, `status` |
 | `vessel.rpc` (`rpc.blood`) | Framed request/response envelope, role-checked op dispatch, response encoding. | `Request`, `Response`, `Identity`, `handle` |
-| `vessel.daemon` (`daemon.blood`) | Unix-socket accept loop, peer-uid identity resolution, bounded frame reads with timeout, provider-selected connection handling, and the DB-free `vessel rpc` stdio bridge. | `serve`, `handle_conn`, `resolve_identity`, `read_line_within`, `rpc_bridge` |
+| `vessel.daemon` (`daemon.blood`) | Unix-socket accept loop, peer-uid identity resolution, bounded frame reads with timeout, provider-selected connection handling, the job worker with its own DB connection, and the DB-free `vessel rpc` stdio bridge. | `serve`, `handle_conn`, `resolve_identity`, `read_line_within`, `rpc_bridge` |
+| `vessel.ui` (`ui.blood`, `ui_assets.blood`) | Optional read-only page on `127.0.0.1`; a client of the daemon socket. See [Web page](ui.md). | `serve`, `Page`, `host_allowed` |
 | `vessel.err` (`errors.blood`) | Structured error enum and JSON error detail mapping. | `VError`, `ErrorInfo`, `detail` |
 
 ## Process modes
@@ -85,7 +86,7 @@ Rules enforced by the code today:
 
 - **Identity is never caller-supplied.** The daemon derives the principal from the Unix socket peer uid (`std.os.UnixPeer.uid` via `std.sys.Unix.peer`) and looks up its role in `principals`. Unknown uid → `forbidden`; unknown role → `forbidden`. RPC dispatch checks the role before decoding payloads for plan/apply/deploy/rollback.
 - **No shell interpolation.** Every process (`docker compose pull/up`, `curl` probe, `sops` decrypt, Cloudflare API `curl`, `ssh` fleet status) is built as an argv list and executed through `std.sys.Process` without a shell.
-- **Bounded frames, reads and output.** RPC frames are capped at 64 KiB; daemon connection reads poll non-blocking sockets with a 10 s timeout (`READ_TIMEOUT_NS`) so a stalled client cannot pin the loop; job output is clipped to 32 KiB and scrubbed of referenced secret values before persistence; each runner spec carries a timeout.
+- **Bounded frames, reads and output.** RPC requests are capped at 64 KiB and replies at 16 MiB; daemon connection reads poll non-blocking sockets with a 10 s timeout (`READ_TIMEOUT_NS`) so a stalled client cannot pin the loop; job output is clipped to 32 KiB and scrubbed of referenced secret values before persistence; each runner spec carries a timeout.
 - **Production images must be immutable digests** (`@sha256:`), and deployment agents are restricted to non-production environments.
 - **Secrets are references only.** The manifest holds secret *names*; generated Compose references files under `/etc/vessel/secrets/<project>/<environment>/<NAME>`. Vessel never stores values in the DB, plans, release history, argv or job output; during deploy/rollback it reads referenced secret files transiently only to replace their values (≥4 chars) with `***` in captured job output.
 - **Unmanaged state is preserved.** Plans reject route hosts owned by another placement; apply records provider ids and compensates owned changes; rollback/`access_only` records keep Access protection when a DNS step fails.
@@ -154,7 +155,7 @@ flowchart TD
     I -->|no| REL[(insert release row: pending)]
     REL --> C[render Compose + write release file]
     C --> J[(insert job: queued)]
-    J --> PULL["run docker compose pull"]
+    J -->|"daemon: reply with the job, worker runs it; CLI: run now"| PULL["run docker compose pull"]
     PULL -->|fail| FAIL[failed stage pull]
     PULL --> UP["run docker compose up -d"]
     UP -->|fail| FAIL
@@ -170,6 +171,7 @@ flowchart TD
 - Compose uses a fixed project `name: vessel-<project>-<environment>` so successive release files recreate the same containers/network/volumes.
 - Captured stdout/stderr is redacted against the workload's declared secret files under `/etc/vessel/secrets/<project>/<environment>/<NAME>` (values shorter than 4 chars are skipped; longer values become `***`) and clipped to 32 KiB before being stored on job rows or returned.
 - Job result JSON: `{"release": <id>, "image": "<image>", "error": ""}`.
+- Over RPC the reply comes as soon as the job is queued; see [Jobs](daemon-rpc.md#jobs).
 - Failure keeps the previous active release; the compensating `up -d` of the previous Compose file is recorded as `compensate: ...` in job output.
 
 ### 4. Rollback (`vessel rollback`)
@@ -195,7 +197,7 @@ flowchart TD
 
 - **Cloudflare API:** the `curl` provider implements Access apps/policies and proxied DNS records; cloudflared tunnel ingress mappings are expected to be pre-provisioned, and Cloudflare account/tunnel setup stays external. The deterministic `memory_provider` remains the default. No live Cloudflare API calls were made in development (fake-runner tests only).
 - **Fleet SSH transport** builds a fixed `ssh … vessel status` argv; it was verified live against a Hetzner host (`vessel fleet status` reported `online` with live DB counters), and unreachable-host `unknown`/`partial: true` behavior is unit-tested.
-- **Proxy / blue-green:** direct `cloudflared` → loopback ports is the intended ingress. If a local proxy is needed, **Caddy** is the better fit over Traefik (single static binary, loopback-only JSON admin API with atomic reload, no Docker socket/label dependency, simple deterministic config, built-in health checks and upstream load balancing). Traefik, blue-green switching, load-balanced replicas, preview domains, central controller and dashboards remain intentionally absent.
+- **Proxy / blue-green:** direct `cloudflared` → loopback ports is the intended ingress. If a local proxy is needed, **Caddy** is the better fit over Traefik (single static binary, loopback-only JSON admin API with atomic reload, no Docker socket/label dependency, simple deterministic config, built-in health checks and upstream load balancing). Traefik, blue-green switching, load-balanced replicas, preview domains, and a central controller remain intentionally absent.
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (SOPS/age keys and decryption stay on the host); Vessel only references resulting secret files and stores no values. Restic backups stay external; the runbook in [Deployment and releases](deployment.md#secrets-backups-and-restore) was validated with a backup → check → restore drill including SQLite `integrity_check`.
 - **Platform coverage:** Linux x86-64 (GitHub Actions CI + container, all 45 tests + both e2e scripts + Docker build), Linux ARM64 (GitHub Actions `ubuntu-24.04-arm`: 45 tests, `e2e-linux.sh`, release binary), Windows local CLI (tested with Blood 0.0.22; daemon socket mode is Linux/macOS-only and socket tests return early), macOS untested. A real Hetzner Ubuntu 24.04 host validated systemd daemon, forced-command principals, plan/apply, deploy/rollback, fleet status and audit export.
 

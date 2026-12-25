@@ -27,12 +27,15 @@ pub fn resolve_identity(fd: std.os.Fd) -> Result<vessel.rpc.Identity, vessel.err
 }
 
 pub const READ_TIMEOUT_NS: u64 = 10_000_000_000u64
+/// How long a client waits for a reply. Deploys answer at once, but `apply` talks to the edge provider first.
+pub const REPLY_TIMEOUT_NS: u64 = 180_000_000_000u64
 pub const READ_POLL_STEP_MS: i64 = 10i64
 
-/// Reads one newline-terminated frame (<= MAX_FRAME_BYTES) from a non-blocking socket,
+/// Reads one newline-terminated frame (<= max_bytes) from a non-blocking socket,
 /// polling until `timeout_ns` elapses since `start`.
-priv fn read_loop(fd: std.os.Fd, timeout_ns: u64, start: u64) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
+priv fn read_loop(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64, start: u64) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let seen: u64 = 0u64
     loop {
         let recv_res: Result<u64, std.sys.IoError> = try {
             Result.Ok(std.sys.Net.recv(fd, mut rx)?)
@@ -41,11 +44,17 @@ priv fn read_loop(fd: std.os.Fd, timeout_ns: u64, start: u64) -> Result<str, ves
         }
         match recv_res {
             Result.Ok(n) => {
-                if rx.len() > vessel.rpc.MAX_FRAME_BYTES {
+                if rx.len() > max_bytes {
                     return Result.Err(vessel.err.VError.BadRequest { message: "frame too large" })
                 }
-                let text: str = rx.to_str() ?? ""
-                if text.contains("\n") || n == 0u64 {
+                // Look for the newline in the new bytes only; scanning everything each time would be quadratic.
+                let ended: bool = n == 0u64
+                for i in seen..rx.len() {
+                    if rx.byte(i) == '\n' { ended = true }
+                }
+                seen = rx.len()
+                if ended {
+                    let text: str = rx.to_str() ?? ""
                     let parts: Vec<str> = text.split("\n")
                     let first: str = parts.get_cloned(0u64) ?? ""
                     if first.len() == 0u64 {
@@ -71,6 +80,11 @@ priv fn read_loop(fd: std.os.Fd, timeout_ns: u64, start: u64) -> Result<str, ves
 
 /// Reads one frame from `fd` with a bounded total wait; the socket is left blocking again on exit.
 pub fn read_line_within(fd: std.os.Fd, timeout_ns: u64) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
+    vessel.daemon.read_frame(fd, vessel.rpc.MAX_FRAME_BYTES, timeout_ns)
+}
+
+/// Like `read_line_within`, with the frame limit given by the caller.
+pub fn read_frame(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64) -> Result<str, vessel.err.VError> needs { std.sys.Net, std.sys.Clock } {
     let setup_ok: bool = try {
         std.sys.Net.set_nonblocking(fd, true)?
         true
@@ -81,7 +95,7 @@ pub fn read_line_within(fd: std.os.Fd, timeout_ns: u64) -> Result<str, vessel.er
         return Result.Err(vessel.err.VError.Storage { message: "socket setup failed" })
     }
     let start: u64 = std.sys.Clock.now()
-    let outcome: Result<str, vessel.err.VError> = vessel.daemon.read_loop(fd, timeout_ns, start)
+    let outcome: Result<str, vessel.err.VError> = vessel.daemon.read_loop(fd, max_bytes, timeout_ns, start)
     let restore_ok: bool = try {
         std.sys.Net.set_nonblocking(fd, false)?
         true
@@ -124,7 +138,7 @@ pub fn write_error(fd: std.os.Fd, id: str, e: vessel.err.VError) -> Result<(), v
     vessel.daemon.write_line(fd, vessel.rpc.encode_response(resp))
 }
 
-pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_config: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_config: str, submit: (vessel.deploy.JobWork) -> ()) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
     let line_res: Result<str, vessel.err.VError> = vessel.daemon.read_line(fd)
     match line_res {
         Result.Err(e) => {
@@ -149,7 +163,7 @@ pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_conf
                                     ident,
                                     req,
                                     state_dir.clone(),
-                                    { spec => vessel.exec.live_run(spec) },
+                                    submit,
                                     { op => vessel.edge.cloudflare_op(op, cloudflare_config.clone(), { spec => vessel.exec.live_run(spec) }) },
                                 )
                             } else if provider.len() == 0u64 || provider == "memory" {
@@ -157,7 +171,7 @@ pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_conf
                                     ident,
                                     req,
                                     state_dir.clone(),
-                                    { spec => vessel.exec.live_run(spec) },
+                                    submit,
                                     { op => vessel.edge.memory_provider(op) },
                                 )
                             } else {
@@ -175,10 +189,54 @@ pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_conf
     ()
 }
 
-pub fn serve(socket_path: str, state_dir: str, provider: str, cloudflare_config: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } fails { vessel.err.VError } {
+/// Runs queued jobs one after the other until the queue closes. The worker has its own database
+/// connection, so the accept loop keeps answering while an image is pulled.
+priv fn work_loop(db_path: str, queue: std.sync.Channel<vessel.deploy.JobWork>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let open: bool = true
+    while open {
+        let next: Option<vessel.deploy.JobWork> = try { Option.Some(queue.recv()?) } catch { _ => Option.None }
+        match next {
+            Option.None => open = false,
+            Option.Some(work) => {
+                let ran: bool = try {
+                    provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                        vessel.store.make_durable()?
+                        vessel.deploy.execute(work, { spec => vessel.exec.live_run(spec) })?
+                    }
+                    true
+                } catch {
+                    _ => false,
+                }
+                // Without a database there is nowhere to record it; startup recovery ends the job later.
+                let _ = ran
+            }
+        }
+    }
+}
+
+priv fn accept_loop(listener: std.os.Fd, state_dir: str, provider: str, cloudflare_config: str, queue: std.sync.Channel<vessel.deploy.JobWork>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let stop: bool = false
+    while !stop {
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Unix.accept(listener)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match accepted {
+            Result.Ok(fd) => {
+                vessel.daemon.handle_conn(fd, state_dir.clone(), provider.clone(), cloudflare_config.clone(), { work => let _ = queue.try_send(work.clone()) })
+                std.sys.Net.close_quiet(move fd)
+            }
+            Result.Err(_) => (),
+        }
+    }
+}
+
+pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, cloudflare_config: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.tasks.Tasks } fails { vessel.err.VError } {
     if !(std.os.target() is .Linux | .MacOs) {
         fail vessel.err.VError.Unsupported { message: "daemon socket mode requires Linux or macOS" }
     }
+    let _ = vessel.deploy.recover_interrupted()?
     let exists: bool = try {
         std.sys.Fs.exists(socket_path.clone())?
     } catch {
@@ -201,23 +259,39 @@ pub fn serve(socket_path: str, state_dir: str, provider: str, cloudflare_config:
         Result.Ok(fd) => fd,
         Result.Err(_) => fail vessel.err.VError.Storage { message: "cannot listen on '${socket_path}'" },
     }
-    let stop: bool = false
-    while !stop {
-        let accepted: Result<std.os.Fd, std.sys.IoError> = try {
-            Result.Ok(std.sys.Unix.accept(listener)?)
-        } catch {
-            e => Result.Err(e),
-        }
-        match accepted {
-            Result.Ok(fd) => {
-                vessel.daemon.handle_conn(fd, state_dir.clone(), provider.clone(), cloudflare_config.clone())
-                std.sys.Net.close_quiet(move fd)
-            }
-            Result.Err(_) => (),
-        }
+    let queue: std.sync.Channel<vessel.deploy.JobWork> = std.sync.Channel.new<vessel.deploy.JobWork>(0u64)
+    defer queue.release()
+    scope {
+        let worker = fork { vessel.daemon.work_loop(db_path.clone(), queue) }
+        vessel.daemon.accept_loop(listener, state_dir, provider, cloudflare_config, queue)
+        queue.close()
+        worker.join_ok()
     }
     std.sys.Net.close_quiet(move listener)
     0u8
+}
+
+/// Sends one request line to the daemon socket and returns its reply line.
+pub fn exchange(socket_path: str, line: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Unix.connect(socket_path.clone())?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let fd: std.os.Fd = match conn_res {
+        Result.Ok(f) => f,
+        Result.Err(_) => fail vessel.err.VError.Storage { message: "cannot connect to daemon socket '${socket_path}'" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    match vessel.daemon.write_line(fd, line.clone()) {
+        Result.Ok(_) => (),
+        Result.Err(e) => fail e,
+    }
+    let resp_res: Result<str, vessel.err.VError> = vessel.daemon.read_frame(fd, vessel.rpc.MAX_REPLY_BYTES, vessel.daemon.REPLY_TIMEOUT_NS)
+    match resp_res {
+        Result.Ok(t) => t,
+        Result.Err(e) => fail e,
+    }
 }
 
 pub fn rpc_bridge(socket_path: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
@@ -252,25 +326,7 @@ pub fn rpc_bridge(socket_path: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, s
     if line.trim().len() == 0u64 {
         fail vessel.err.VError.BadRequest { message: "empty request on stdin" }
     }
-    let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
-        Result.Ok(std.sys.Unix.connect(socket_path.clone())?)
-    } catch {
-        e => Result.Err(e),
-    }
-    let fd: std.os.Fd = match conn_res {
-        Result.Ok(f) => f,
-        Result.Err(_) => fail vessel.err.VError.Storage { message: "cannot connect to daemon socket '${socket_path}'" },
-    }
-    defer std.sys.Net.close_quiet(move fd)
-    match vessel.daemon.write_line(fd, line.clone()) {
-        Result.Ok(_) => (),
-        Result.Err(e) => fail e,
-    }
-    let resp_res: Result<str, vessel.err.VError> = vessel.daemon.read_line(fd)
-    let resp_text: str = match resp_res {
-        Result.Ok(t) => t,
-        Result.Err(e) => fail e,
-    }
+    let resp_text: str = vessel.daemon.exchange(socket_path, line)?
     let ok_write: bool = try {
         std.sys.Stdio.write_out("${resp_text}\n")?
         true

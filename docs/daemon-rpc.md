@@ -73,7 +73,10 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 
 | `op` | Payload struct (JSON inside `payload`) | `result` | Notes |
 |---|---|---|---|
+| `whoami` | ignored | `Identity {name, role}` | any principal |
 | `status` | ignored | `StatusInfo`: `schema_version, servers, placements, releases, routes, jobs, plans` | observer+ |
+| `placements.list` | ignored | `{"placements":[PlacementRow...]}` | observer+; `status` is `planned`, `deployed` or `interrupted` |
+| `jobs.list` | optional `PageRequest {limit=50, before_id=0}` | `{"jobs":[JobSummaryRow...]}` | observer+; newest first, without `output`; `limit` up to 200 |
 | `servers.list` | ignored | `{"servers":[ServerRow...]}` (`alias, ssh, arch, generation`) | observer+ |
 | `routes.list` | optional `RoutesFilter {server="", project=""}` (empty payload = no filter) | `{"routes":[RouteRow...]}` | observer+ |
 | `job.get` | `JobIdRequest {id: i64}` | `JobRow` | observer+ |
@@ -81,9 +84,9 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `history` | `WorkloadQuery` | `{"workload":"...","releases":[ReleaseRow...]}` | observer+ |
 | `plan.create` | `CreatePlanRequest {manifest: Manifest, inventory: Inventory, server="", ttl_s=3600}` | `CreatePlanResult {plan_id, hash, generation, expires_at, actions}` | role and environment checked in `plan.create`; payload embeds manifest + inventory so keep it under 64 KiB |
 | `apply` | `ApplyRequest {plan_id: i64}` | `ApplyResult {plan_id, server, generation, routes}` | role checked before payload decode; uses the edge provider selected when the daemon started |
-| `deploy` | `DeployRequest {server, project="", environment="production", workload, image, idempotency_key="", request_id=""}` | `JobRow` | policy + pipeline; production requires digest; job `failed` still returns `ok:true` with the job row |
-| `rollback` | `RollbackRequest {server, project="", environment="production", workload, to_release, dry_run=false, idempotency_key="", request_id=""}` | `RollbackOutcome` | policy + pipeline; role checked before payload decode |
-| `audit.list` | ignored | `{"events":[EventRow...]}` | administrator only (`observer`/others get `forbidden`); mirrors `vessel audit list` |
+| `deploy` | `DeployRequest {server, project="", environment="production", workload, image, idempotency_key="", request_id=""}` | `JobRow` | policy + production digest check, then `state: "queued"`; poll `job.get` ([Jobs](#jobs)) |
+| `rollback` | `RollbackRequest {server, project="", environment="production", workload, to_release, dry_run=false, idempotency_key="", request_id=""}` | `RollbackOutcome` | role checked before payload decode; `state: "queued"` with `job_id`, or the plan for `dry_run` |
+| `audit.list` | optional `PageRequest {limit=0, before_id=0}` | `{"events":[EventRow...]}` | administrator only. Without payload: everything, oldest first. With `limit` (up to 200) or `before_id`: newest first |
 | any other | — | — | `bad_request`: `unknown op '<op>'` |
 
 Request/response examples:
@@ -101,7 +104,14 @@ printf '{"v":1,"id":"r3","op":"deploy","payload":"{\\"server\\":\\"hel-1\\",\\"p
 
 - `vessel daemon` reads socket chunks until `\n` or EOF; if accumulated bytes exceed 64 KiB → response `bad_request`/`frame too large`; empty line → `bad_request`/`empty frame`; invalid JSON → `bad_request`/`invalid JSON input` with `id: ""`. Reads use a non-blocking poll loop with a 10 s per-connection deadline (`READ_TIMEOUT_NS`, 10 ms steps): a stalled client receives `execution`/`connection read timed out` and the socket is restored to blocking before the connection closes.
 - `vessel rpc` reads stdin the same way before connecting: oversized/empty/malformed stdin fails with the standard CLI error envelope and exit code `2`. Connection failures → envelope `storage`/`cannot connect to daemon socket '<path>'`, exit `2`. A daemon-level response (including `ok:false`) is printed verbatim with exit `0`; inspect `ok`/`error_code` in the JSON.
-- The daemon handles one connection at a time; keep the socket local (Unix only) and permission-restricted to approved principals via the directory/group/umask setup below. A client that sends nothing is bounded by the 10 s read timeout; a slow client can still delay the next connection by up to that timeout.
+- The daemon answers one connection at a time; keep the socket local (Unix only) and permission-restricted to approved principals via the directory/group/umask setup below. Deploys and rollbacks do not hold it up (see [Jobs](#jobs)); `apply` does while it talks to the edge provider, and a stalled client can delay the next one by up to the 10 s read timeout.
+- `vessel rpc` waits up to 180 s for the reply and accepts replies up to 16 MiB; the 64 KiB limit applies to requests.
+
+### Jobs
+
+`deploy` and `rollback` validate the request, record a job and answer at once with `state: "queued"`. One worker then runs the jobs in order. **Poll `job.get` until `state` is `done` or `failed`;** an `ok: true` reply only means that the job was accepted. `dry_run` rollbacks and repeated idempotency keys answer directly.
+
+When the daemon starts, it ends jobs that an earlier run left `queued` or `running` as `failed` with the error `interrupted: ...`. They are not run again, because nobody knows how far they got. If such a job had started, its placement gets the status `interrupted` until the next job for it succeeds: check the container, then deploy again with a new idempotency key. Jobs of the local CLI (principal `operator`, a reserved name) are left alone, because one may be running at that moment.
 
 ## Host wiring
 
@@ -140,6 +150,6 @@ The design intent (see also [Deployment and releases](deployment.md)):
 
 - The socket transport is local-only and trusts filesystem permissions for access; identity is the peer uid. There is no TLS or caller-pid timestamping on the socket.
 - The daemon defaults to the deterministic `memory` edge provider; `--provider cloudflare --cloudflare-config PATH` switches RPC `apply` to the fixed-argv `curl` adapter (Access apps/policies + proxied DNS records; tunnel ingress mappings are pre-provisioned). The adapter is covered by fake-runner unit tests only; no live Cloudflare API flow has been exercised ([Deployment and releases](deployment.md#cloudflare-edge-provider)).
-- Sequential connection handling keeps the MVP simple; reads are timeout-bounded (10 s), but connection handling is still serial. Concurrency/locking hardening is deferred (jobs are serialized by design for a placement; the DB itself is single-writer via `sql.sqlite`).
+- One worker runs all jobs of a host in order, with its own database connection. A deploy from the local CLI does not go through that queue, so avoid deploying the same workload from both at once.
 
 Troubleshooting RPC errors: see [Troubleshooting](troubleshooting.md#daemon-and-rpc).

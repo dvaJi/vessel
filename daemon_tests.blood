@@ -49,7 +49,7 @@ test "daemon handle_conn resolves peer uid and answers status over a socketpair"
         let line: str = "${req}\n"
         let bytes: Vec<u8> = std.bytes.of_str(line)
         std.sys.Net.send(a, bytes)?
-        vessel.daemon.handle_conn(b, "/state", "memory", "")
+        vessel.daemon.handle_conn(b, "/state", "memory", "", { _ => () })
         let resp = vessel.daemon.read_line_within(a, 1_000_000_000u64)
         match resp {
             Result.Ok(text) => {
@@ -78,7 +78,7 @@ test "daemon handle_conn returns bad_request for malformed frames" {
         let bad: str = "not-json\n"
         let bytes: Vec<u8> = std.bytes.of_str(bad)
         std.sys.Net.send(a, bytes)?
-        vessel.daemon.handle_conn(b, "/state", "memory", "")
+        vessel.daemon.handle_conn(b, "/state", "memory", "", { _ => () })
         let resp = vessel.daemon.read_line_within(a, 1_000_000_000u64)
         match resp {
             Result.Ok(text) => {
@@ -90,6 +90,20 @@ test "daemon handle_conn returns bad_request for malformed frames" {
                     Result.Err(_) => assert false,
                 }
             }
+            Result.Err(_) => assert false,
+        }
+    }
+}
+
+test "daemon answers the first line at once when more bytes follow it" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(a, std.bytes.of_str("first\nrest"))?
+        match vessel.daemon.read_line_within(b, 200_000_000u64) {
+            Result.Ok(text) => assert text == "first",
             Result.Err(_) => assert false,
         }
     }

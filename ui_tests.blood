@@ -1,0 +1,39 @@
+// Tests for vessel.ui: token, host and proxy checks, and routing. No daemon runs, so an allowed request answers 502.
+namespace vessel.tests.ui;
+
+const TOKEN: str = "00aa"
+const HOST: str = "Host: 127.0.0.1:7780"
+
+priv fn ask(path: str, headers: str) -> http.Response needs { http.App } {
+    http.call(.Get, path, headers)
+}
+
+test "the ui page loads without a token but its data does not" {
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, vessel.ui.Page("/nonexistent/vessel.sock", TOKEN, 7780i64) } {
+        let page = ask("/", HOST)
+        assert page.status == 200u16
+        assert (page.header("Content-Security-Policy") ?? "").contains("default-src 'none'")
+        assert ask("/app.js", HOST).status == 200u16
+        assert ask("/app.css", HOST).status == 200u16
+        assert ask("/api/status", HOST).status == 401u16
+        assert ask("/api/status", "${HOST}\r\nAuthorization: Bearer 00ab").status == 401u16
+        assert ask("/api/status", "${HOST}\r\nAuthorization: Bearer 00aa").status == 502u16
+        assert ask("/api/nothing", HOST).status == 404u16
+    }
+}
+
+test "the ui refuses foreign host names, proxies and writes" {
+    provide { std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, vessel.ui.Page("/nonexistent/vessel.sock", TOKEN, 7780i64) } {
+        let auth: str = "Authorization: Bearer 00aa"
+        assert ask("/api/status", "Host: evil.example:7780\r\n${auth}").status == 421u16
+        assert ask("/api/status", "Host: 127.0.0.1:80\r\n${auth}").status == 421u16
+        assert ask("/api/status", "${HOST}\r\n${auth}\r\nX-Forwarded-For: 203.0.113.9").status == 403u16
+        assert http.call(.Post, "/api/status", "${HOST}\r\n${auth}").status == 405u16
+    }
+}
+
+test "ui tokens are 64 hex characters" {
+    provide { std.sys.Random.Fixed } {
+        assert vessel.ui.new_token()?.len() == 64u64
+    }
+}
