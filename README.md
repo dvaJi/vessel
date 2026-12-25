@@ -62,12 +62,12 @@ Memory: Vessel measured by us on a laptop, without `cloudflared`; the others are
 
 ## Quick start
 
-Prerequisites: **Blood 0.0.22** (pinned), Clang 16+ (`lld` on Linux, `lld-link`/MSVC tools on Windows), `curl`, Docker + Compose plugin for live deployments.
+Prerequisites: **Blood 0.0.23** (pinned), Clang 16+ (`lld` on Linux, `lld-link`/MSVC tools on Windows), `curl`, Docker + Compose plugin for live deployments.
 
 ```sh
 # 1. Install the pinned Blood toolchain (Linux/macOS)
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.22
+sh install.sh --version 0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
 
 # 2. Build and verify (Linux/macOS; Windows: see docs/development.md)
@@ -97,9 +97,9 @@ See [CLI reference](docs/cli.md) for every command, [Manifests and Compose](docs
 
 ## Build, release and container
 
-- **CI** (`.github/workflows/ci.yml`): installs Blood 0.0.22 on `ubuntu-24.04`, relocks/fetches, runs `blood check`, `blood lint`, `blood test`, builds `vessel`, runs both Linux e2e scripts (daemon socket/RPC/audit/secrets sync and sshd forced-command identity path), and builds/smoke-tests the Docker image.
+- **CI** (`.github/workflows/ci.yml`): installs Blood 0.0.23 on `ubuntu-24.04`, relocks/fetches, runs `blood check`, `blood lint`, `blood test`, builds `vessel`, runs both Linux e2e scripts (daemon socket/RPC/audit/secrets sync and sshd forced-command identity path), and builds/smoke-tests the Docker image.
 - **Release** (`.github/workflows/release.yml`, triggered by tags `v*`): builds and tests Linux x86-64 and ARM64 binaries, packages `vessel-linux-x64.tar.gz` / `vessel-linux-arm64.tar.gz` with `SHA256SUMS.txt`, creates a GitHub release, and pushes the multi-arch (`linux/amd64,linux/arm64`) image to `ghcr.io/<lowercase-owner>/vessel:<tag>` + `:latest`.
-- **Dockerfile:** multi-stage, pinned Blood 0.0.22 archive with SHA-256 verification, Clang build stage, minimal Ubuntu 24.04 runtime (`vessel` entrypoint, non-root `vessel` user, `curl` for readiness probes). See [Deployment and releases](docs/deployment.md#docker-image).
+- **Dockerfile:** multi-stage, pinned Blood 0.0.23 archive with SHA-256 verification, Clang build stage, minimal Ubuntu 24.04 runtime (`vessel` entrypoint, non-root `vessel` user, `curl` for readiness probes). See [Deployment and releases](docs/deployment.md#docker-image).
 - **Makefile:** `make lock check lint test build verify docker` for Linux/macOS convenience.
 
 The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passed on `ubuntu-24.04` (Blood 0.0.22, 45/45 tests, both e2e scripts, Docker build/smoke); the release matrix built and tested Linux x86-64 and ARM64 binaries and pushed the multi-arch GHCR image. The v0.0.1 publish job hit a `download-artifact` filter bug (fixed in `45810a2` by selecting `vessel-linux-*`), so the v0.0.1 release assets were published manually from that run's artifacts; future tags run the fixed workflow end-to-end. See [Deployment and releases](docs/deployment.md#github-actions-workflows) for details and manual steps.
@@ -124,7 +124,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (age/SOPS keys and decryption remain on the host); Vessel only references the resulting files under `/etc/vessel/secrets/<project>/<environment>/<NAME>`. Restic backups remain external, with a verified runbook in [Deployment and releases](docs/deployment.md#secrets-backups-and-restore).
 - **Fleet SSH** transport is implemented as fixed `ssh … vessel status` argv; unreachable hosts report `status: "unknown"`, `partial: true` (verified against an unreachable host only).
 - **Platforms:** Windows local CLI works (daemon/rpc socket modes need Linux/macOS); macOS untested.
-- **Pre-alpha caveat:** Blood 0.0.22 is pre-alpha; package locks are sensitive to platform and compiler version, so `package.lock` is platform-specific. The repository carries the Windows-generated lock; on Linux run `blood pkg lock && blood pkg fetch` first (CI/Dockerfile do this). Details in [Troubleshooting](docs/troubleshooting.md#toolchain-and-packages).
+- **Pre-alpha caveat:** Blood 0.0.23 is pre-alpha; package locks are sensitive to platform and compiler version, so `package.lock` is platform-specific. The repository carries the Windows-generated lock; on Linux run `blood pkg lock && blood pkg fetch` first (CI/Dockerfile do this). Details in [Troubleshooting](docs/troubleshooting.md#toolchain-and-packages).
 
 ## Repository map
 
