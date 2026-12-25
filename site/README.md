@@ -1,6 +1,6 @@
 # vesselops.dev
 
-Source for the Vessel website: a Bun-built static site with three WebGL2 exhibits and a plan console, all driven by Blood compiled to WebAssembly. Its visual language follows [blood-lang.org](https://blood-lang.org).
+Source for the Vessel website: a Bun-built static site with WebGL2 exhibits, diagrams that carry live traffic and a plan console, all driven by Blood compiled to WebAssembly. Its visual language follows [blood-lang.org](https://blood-lang.org).
 
 ## Build and preview
 
@@ -34,8 +34,8 @@ bun test                # generator outputs, links, assets, both Blood WASM modu
 | `robots.txt`, `sitemap.xml`, `404.html` | Discoverability and fallback page |
 | `blood/sim.blood.txt`, `blood/package.blood.txt` | Readable copy of the Blood WASM simulator source |
 | `wasm/vessel-sim.wasm` | Blood 0.0.22 wasm32 module (5,815 bytes, zero host imports) |
-| `wasm/harbor.wasm` | Sea, ship and request-gate simulations (Blood 0.0.22, zero host imports) |
-| `assets/site.css`, `assets/app.js`, `assets/harbor.js` | Visual system, client runtime, WebGL2 exhibits (home page only). Linked with a content hash |
+| `wasm/harbor.wasm` | Sea, ship, request-gate, diagram-traffic and memory-plot simulations (Blood 0.0.22, zero host imports) |
+| `assets/site.css`, `assets/app.js`, `assets/harbor.js` | Visual system, client runtime, WebGL2 exhibits (home page and docs pages with a figure). Linked with a content hash |
 | `stills/` | Images shown without WebGL2, WebAssembly or script |
 | `licenses/` | Font licences and credits |
 | `fonts/` | Self-hosted OpenMono and Anton (WOFF2 subsets) |
@@ -63,6 +63,17 @@ bun test wasm/sim.test.ts
 ```
 
 The binary is committed so the site builds with Bun alone in CI. The wasm tests cover the export list, zero imports, validation parity with `vessel.model`, FNV-1a reference vectors (`""`, `"a"`, `"abc"`), lifecycle transitions and the root tag.
+
+## Diagrams and figures in the docs
+
+The markdown is the only source; nothing here needs a second copy of a diagram or a number.
+
+- `src/diagram.ts` reads the Mermaid flowcharts, lays them out and writes SVG at build time. It supports `flowchart TD|LR`, one level of `subgraph`, `[box]`, `[(store)]`, `{choice}`, `-->`, `-->|label|` and `-. label .->`, and stops the build on anything else. `LR` is drawn top-down to fit the column. Mermaid itself is not used: it is megabytes of script and needs inline styles, which the CSP forbids.
+- `src/comparison.ts` turns the two tables of `docs/comparison.md` into the marked feature table and the memory plot (one dot per 0.5 MB). A cell's words are always kept.
+- `src/gates.ts` is the role exhibit, shared by the home page and `docs/daemon-rpc.html`.
+- `harbor.js` adds the motion: requests on the lines, boxes that light up on arrival, dots that drop into place. Without WebGL2, script or with reduced motion the drawings stay as they are.
+
+A new or edited diagram also needs its box and arrow counts updated in `tests/site.test.ts`.
 
 ## WebGL2 exhibits
 

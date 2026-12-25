@@ -1,6 +1,8 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { dotsFor, markOf } from "../src/comparison";
+import { ADVANCE, layoutChart, parseChart, wrap, type Box } from "../src/diagram";
 import { rewriteHtmlLinks } from "../src/docs";
 
 const SITE = resolve(import.meta.dir, "..");
@@ -143,7 +145,11 @@ describe("site output and landing page", () => {
     }
   });
 
-  test("only the home page loads the exhibits, and each one has a still image behind it", () => {
+  test("only pages with an exhibit load the exhibits, and each plate has a still image behind it", () => {
+    for (const id of DOC_IDS) {
+      const page = read(id === "index" ? "docs/index.html" : `docs/${id}.html`);
+      expect(page.includes("harbor.js"), id).toBe(page.includes("data-exhibit="));
+    }
     expect(read("docs/cli.html")).not.toContain("harbor.js");
     const html = read("index.html");
     expect((html.match(/data-exhibit="/g) || []).length).toBe(3);
@@ -395,5 +401,98 @@ describe("public assets and deployment config", () => {
     expect(blood).toContain("@export(\"vessel_sim_hash\")");
     expect(blood).toContain("@export(\"vessel_sim_step\")");
     expect(blood).toContain("namespace vessel.site.sim");
+  });
+});
+
+describe("diagrams", () => {
+  const sources = ["docs/architecture.md", "docs/daemon-rpc.md", "Vessel-Architecture.md", "Vessel-Design-Review.md"];
+  const charts = sources.flatMap((file) => [...readFileSync(join(ROOT, file), "utf8").matchAll(/```mermaid\r?\n([\s\S]*?)```/g)].map((m, i) => ({ name: `${file} #${i + 1}`, source: m[1] })));
+
+  test("every Mermaid block in the docs is drawn, none is left as source", () => {
+    let blocks = 0, figures = 0;
+    for (const page of walk(join(DIST, "docs")).filter((f) => f.endsWith(".html"))) {
+      const html = readFileSync(page, "utf8");
+      expect(html).not.toContain("language-mermaid");
+      expect(html).not.toMatch(/ style="|<style/);
+      figures += (html.match(/<figure class="chart"/g) ?? []).length;
+    }
+    for (const page of walk(join(DIST)).filter((f) => f.endsWith(".md") && !f.endsWith("llms-full.txt"))) blocks += (readFileSync(page, "utf8").match(/^```mermaid/gm) ?? []).length;
+    expect(charts.length).toBeGreaterThanOrEqual(9);
+    expect(figures).toBe(blocks);
+    expect(figures).toBe(charts.length);
+  });
+
+  test("the reader keeps every box and arrow", () => {
+    const sizes = charts.map((c) => { const g = parseChart(c.source); return [g.nodes.size, g.edges.length, g.groups.length]; });
+    expect(sizes).toEqual([[10, 9, 2], [14, 13, 3], [9, 8, 0], [16, 17, 0], [6, 6, 0], [13, 12, 0], [12, 12, 0], [10, 9, 0], [23, 21, 4]]);
+    const g = parseChart('flowchart LR\n A["a | b"] --> B[(x (y))] -->|"p, q"| C{ok?}\n C -. "see" .-> A');
+    expect([...g.nodes.values()].map((n) => [n.text, n.shape])).toEqual([["a | b", "box"], ["x (y)", "store"], ["ok?", "choice"]]);
+    expect(g.edges.map((e) => [e.from, e.to, e.label, e.dotted])).toEqual([["A", "B", "", false], ["B", "C", "p, q", false], ["C", "A", "see", true]]);
+    expect(() => parseChart("flowchart TD\n A ==> B")).toThrow();
+    expect(() => parseChart("sequenceDiagram\n A->>B: hi")).toThrow();
+  });
+
+  test("boxes fit their text and the column, and never overlap", () => {
+    for (const { name, source } of charts) {
+      const l = layoutChart(parseChart(source));
+      const all = [...l.boxes, ...l.labels];
+      const words = (s: string) => s.replace(/\s+/g, "");
+      for (const b of l.boxes) expect(words(b.lines.join("")), name).toBe(words(parseChart(source).nodes.get(b.id)!.text));
+      for (const b of all) {
+        expect(Math.max(...b.lines.map((t) => t.length)) * ADVANCE, `${name}: ${b.id}`).toBeLessThanOrEqual(b.w);
+        expect(b.x, `${name}: ${b.id}`).toBeGreaterThanOrEqual(0);
+        expect(b.x + b.w, `${name}: ${b.id}`).toBeLessThanOrEqual(l.width);
+        expect(b.y + b.h).toBeLessThanOrEqual(l.height);
+      }
+      const apart = (a: Box, b: Box) => a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+      all.forEach((a, i) => all.slice(i + 1).forEach((b) => expect(apart(a, b), `${name}: ${a.id} over ${b.id}`).toBe(true)));
+    }
+  });
+
+  test("lines end on their own boxes and cross no other box", () => {
+    for (const { name, source } of charts) {
+      const l = layoutChart(parseChart(source));
+      const box = new Map(l.boxes.map((b) => [b.id, b]));
+      const near = (b: Box, [x, y]: [number, number]) => x >= b.x && x <= b.x + b.w && Math.min(Math.abs(y - b.y), Math.abs(y - b.y - b.h)) <= 1.5;
+      for (const { edge, points } of l.wires) {
+        const what = `${name}: ${edge.from} to ${edge.to}`;
+        expect(near(box.get(edge.from)!, points[0]), what).toBe(true);
+        expect(near(box.get(edge.to)!, points.at(-1)!), what).toBe(true);
+        for (const b of l.boxes) points.slice(1).forEach((q, i) => {
+          for (let t = 0.02; t < 1; t += 0.02) {
+            const x = points[i][0] + (q[0] - points[i][0]) * t, y = points[i][1] + (q[1] - points[i][1]) * t;
+            if (x > b.x + 1 && x < b.x + b.w - 1 && y > b.y + 1.5 && y < b.y + b.h - 1.5) throw new Error(`${what} crosses ${b.id}`);
+          }
+        });
+      }
+    }
+  });
+
+  test("long words break after punctuation", () => {
+    expect(wrap("/var/lib/vessel/state/releases", 16)).toEqual(["/var/lib/vessel/", "state/releases"]);
+    expect(wrap("one\ntwo three", 20)).toEqual(["one", "two three"]);
+  });
+});
+
+describe("comparison page", () => {
+  test("marks never overstate a cell", () => {
+    expect(["yes", "yes (automatic for GitHub)", "yes, while the image is still there", "no", "no, images only", "not checked", "full panel"].map(markOf)).toEqual(["yes", "yes", "partly", "no", "no", "unknown", null]);
+  });
+
+  test("the feature table keeps every word and the plot counts the documented numbers", () => {
+    const html = read("docs/comparison.html"), source = readFileSync(join(ROOT, "docs/comparison.md"), "utf8");
+    const plain = (s: string) => s.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+    const section = source.slice(source.indexOf("## What each one does"), source.indexOf('"Not checked" means'));
+    const wanted = section.split("\n").filter((l) => /^\| [^-|]/.test(l)).map((l) => l.slice(1, -1).split("|").map((c) => c.trim().replace(/`/g, "")));
+    const table = html.slice(html.indexOf('<table class="versus-table">'), html.indexOf("</table>"));
+    const got = [...table.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].slice(1).map((r) => [...r[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)].map((c) => plain(c[1])));
+    expect(got).toEqual(wanted);
+    expect([...html.matchAll(/data-dots="(\d+)"/g)].map((m) => Number(m[1]))).toEqual([7.5, 42, 354, 649].map(dotsFor));
+    expect(html).toContain("Different machines and scripts");
+  });
+
+  test("the index draws its reading paths and the role table has its gates", () => {
+    expect((read("docs/index.html").match(/class="route"/g) ?? []).length).toBe(4);
+    expect(read("docs/daemon-rpc.html")).toContain('data-exhibit="gates"');
   });
 });

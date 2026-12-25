@@ -1,6 +1,9 @@
 // vessel.site.docs - documentation metadata extraction, markdown rendering, TOC and page layout.
 
-import { ARROW_SVG, UP_RIGHT_SVG, esc, pageShell, slugify } from "./shared";
+import { compareTables } from "./comparison";
+import { renderChart } from "./diagram";
+import { gatesExhibit } from "./gates";
+import { ARROW_SVG, UP_RIGHT_SVG, asset, esc, pageShell, slugify } from "./shared";
 
 export interface DocEntry {
   id: string;
@@ -156,11 +159,44 @@ function stripLeadingH1(markdown: string): string {
   return markdown;
 }
 
+function unescapeHtml(html: string): string {
+  return html.replace(/&(amp|lt|gt|quot|#39);/g, (_m, name: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[name]!);
+}
+
+/** Draw the Mermaid blocks. A figure is named after the section it is in. */
+function drawCharts(html: string, title: string): string {
+  return html.replace(/<pre><code class="language-mermaid">([\s\S]*?)<\/code><\/pre>/g, (_m, code: string, at: number) => {
+    const section = [...html.slice(0, at).matchAll(/<h[234][^>]*>([\s\S]*?)<a class="heading-anchor"/g)].at(-1)?.[1];
+    return renderChart(unescapeHtml(code), plainText(section ?? title));
+  });
+}
+
+/** Put `extra` after the first `</table>` that follows a heading. A missing heading fails the build. */
+function afterTable(html: string, heading: string, extra: string): string {
+  const start = html.indexOf(`id="${heading}"`), end = html.indexOf("</table>", start);
+  if (start < 0 || end < 0) throw new Error(`No table under #${heading}`);
+  return `${html.slice(0, end + 8)}\n${extra}${html.slice(end + 8)}`;
+}
+
+/** The reading paths of the index: each list item becomes a route with its pages as stops. */
+function drawRoutes(html: string): string {
+  const start = html.indexOf('id="reading-paths"'), open = html.indexOf("<ul>", start), close = html.indexOf("</ul>", open);
+  if (start < 0 || open < 0 || close < 0) throw new Error("No list under #reading-paths");
+  const list = html.slice(open + 4, close).replace(/<li><strong>([\s\S]*?)<\/strong>\s*((?:<a [^>]*>[^<]*<\/a>(?:\s*→\s*)?)+)\.?\s*([\s\S]*?)<\/li>/g, (_m, who: string, stops: string, note: string) =>
+    `<li><strong>${who.replace(/:$/, "")}</strong><span class="route">${stops.trim().replace(/\s*→\s*/g, '<span class="hop"> → </span>')}</span>${note ? `<span class="route-note">${note}</span>` : ""}</li>`);
+  if ((list.match(/class="route"/g) ?? []).length !== (list.match(/<li>/g) ?? []).length) throw new Error("A reading path has a new shape");
+  return `${html.slice(0, open)}<ul class="routes">${list}${html.slice(close)}`;
+}
+
 export function renderMarkdownDoc(entry: DocEntry, ids: Set<string>): RenderedDoc {
   const body = dropDuplicateIntro(stripLeadingH1(stripNav(entry.markdown)), entry.description);
   const rendered = Bun.markdown.html(body, { tables: true });
   const linked = rewriteHtmlLinks(rendered, ids);
-  const { html, toc } = addHeadingIdsAndToc(linked);
+  const { html: plain, toc } = addHeadingIdsAndToc(linked);
+  let html = drawCharts(plain, entry.title);
+  if (entry.id === "comparison") html = compareTables(html);
+  if (entry.id === "index") html = drawRoutes(html);
+  if (entry.id === "daemon-rpc") html = afterTable(html, "roles-and-capabilities", `<div class="doc-exhibit">${gatesExhibit()}</div>`);
   return { entry, html, toc };
 }
 
@@ -246,5 +282,6 @@ export function renderDocsPage(all: DocEntry[], rendered: RenderedDoc): string {
     current: "docs",
     bodyClass: "page-docs",
     content,
+    scripts: content.includes("data-exhibit=") ? `<script src="${asset("/assets/harbor.js")}" defer></script>` : "",
   });
 }
