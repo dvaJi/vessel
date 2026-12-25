@@ -9,7 +9,7 @@ export const REPO_URL = "https://github.com/dvaJi/vessel";
 export const RELEASE_TAG = "v0.0.1";
 export const RELEASE_URL = `${REPO_URL}/releases/tag/${RELEASE_TAG}`;
 export const GHCR_IMAGE = "ghcr.io/dvaji/vessel";
-export const BLOOD_VERSION = "0.0.22";
+export const BLOOD_VERSION = "0.0.23";
 export const LICENSE = "MIT";
 export const COPYRIGHT = "Francisco Pizarro";
 

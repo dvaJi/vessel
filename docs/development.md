@@ -6,7 +6,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 
 ## Toolchain
 
-- **Blood 0.0.22** (pin; the syntax snapshot this code targets). Linux/macOS: `sh install.sh --version 0.0.22` from the upstream repository; Windows: `blood-0.0.22-windows-x86_64.zip` is published on the release page (Windows support remains experimental) and installs via the upstream `install.ps1 -Version 0.0.22`. The syntax/idioms are documented by `blood guide` / `blood guide std` / `blood show --docs <symbol>`.
+- **Blood 0.0.23** (pin; the syntax snapshot this code targets). Linux/macOS: `sh install.sh --version 0.0.23` from the upstream repository; Windows: `blood-0.0.23-windows-x86_64.zip` is published on the release page (Windows support remains experimental) and installs via the upstream `install.ps1 -Version 0.0.23`. The syntax/idioms are documented by `blood guide` / `blood guide std` / `blood show --docs <symbol>`.
 - **Clang 16+** (`$BLOOD_CC` overrides which compiler Blood uses) and `lld-link` on Windows; on Linux `clang` + `lld` packages are sufficient. Blood's Windows doctor also expects MSVC Build Tools + Windows SDK (linker libraries).
 - **Docker + Compose v2** and **curl** for live deploy/rollback checks.
 - The project is a single Blood package (`package.blood`, entry `vessel.main`) with dependencies on the Blood packages `http` (for `vessel ui`), `sql` and `sql.sqlite` (which pulls in pure-Blood `bsqlite`).
@@ -68,10 +68,10 @@ blood build vessel.main -o dist\vessel.exe
 
 Blood's pre-alpha package locks are sensitive to platform and compiler release (`package hash mismatch before parse: bsqlite` / "missing or invalid package provenance receipt"). A lock generated on one OS or Blood version can be refused on another. Therefore:
 
-- The repository's `package.lock` is generated on Windows with Blood 0.0.22 (so `blood test` works there directly).
+- The repository's `package.lock` is generated on Windows with Blood 0.0.23 (so `blood test` works there directly).
 - On Linux (including the Dockerfile build and CI workflows), run `blood pkg lock && blood pkg fetch` first. The Dockerfile and workflows do exactly this.
 - Do not copy a lock between platforms; equivalent dependencies must be re-locked per platform/toolchain. Check `git diff package.lock` after relocking if hashes differ.
-- If `blood lint --fix` edits files under `.blood/pkgs/<hash>/`, the dependency mount no longer matches its receipt; remove that `.blood/pkgs/<hash>` directory (make files writable first) and run `blood pkg fetch` again.
+- If `blood lint --fix` edits files of a fetched dependency, the package mount no longer matches its receipt; remove the directory the error names (make files writable first) and run `blood pkg fetch` again.
 
 Details in [Troubleshooting](troubleshooting.md#toolchain-and-packages).
 
@@ -119,6 +119,7 @@ Cross-platform checks done so far:
 - **Restic drill:** in an Ubuntu 24.04 container with `restic` + `python3`: backup of sample volume + SQLite DB, `restic check`, restore after deleting originals, SHA-256 match, `PRAGMA integrity_check=ok`, `meta.schema_version=1` (see [Deployment and releases](deployment.md#secrets-backups-and-restore)).
 - **Docker image:** the CI `docker` job built the Dockerfile and smoke-tested `vessel help`; the release workflow built and pushed the multi-arch image (`linux/amd64`, `linux/arm64`) to GHCR and anonymous manifest fetch confirmed both platforms. Earlier local verification: 140 MB runtime image running as non-root `vessel`, plus build-stage check/lint/tests (31 tests before the hardening additions).
 - **Linux arm64 (GitHub Actions `ubuntu-24.04-arm`, Blood 0.0.22):** check/lint, **45/45 tests**, `scripts/e2e-linux.sh`, release binary build/packaging passed; earlier QEMU container runs verified 31 tests, check/lint and build.
+- **Windows x64 (Blood 0.0.23):** relock, check ok, 0 lint findings, **55/55 tests**.
 - **Windows x64 (Blood 0.0.22):** check ok, 0 lint findings, **45/45 tests** (Linux-only socket tests compile and return early); native `vessel.exe` built and `vessel fleet status` verified against a live Hetzner host; the earlier CLI workflow (inventory/plan/apply/routes/deploy/rollback/errors) was verified against Docker Desktop.
 - **Real host (Hetzner Cloud `cpx12`, Ubuntu 24.04, released v0.0.1 Linux binary):** systemd daemon as `vessel:vessel` (`UMask=0007`, socket `0770`), sshd forced-command principals (`administrator`, `deployment_agent`, `observer`), RPC `plan.create` → `apply` → deploy `nginx:alpine` → deploy `nginx:1.27-alpine` → rollback to release 1 (readiness ok, HTTP 200 on `127.0.0.1:18080`, `vessel.*` labels), route/audit exports, and local `fleet status` reporting `online` with live counters.
 - **Cloudflare provider:** fake-runner unit tests only; live Cloudflare API testing is still pending credentials/test-zone details.
@@ -131,7 +132,7 @@ docker run --rm vessel-linux-test blood test
 docker run --rm vessel-linux-test blood lint
 ```
 
-The build stage relocks for Linux, fetches dependencies and has Clang + Blood 0.0.22.
+The build stage relocks for Linux, fetches dependencies and has Clang + Blood 0.0.23.
 
 ## How to extend
 

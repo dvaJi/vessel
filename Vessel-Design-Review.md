@@ -2,7 +2,7 @@
 
 Response to `Vessel-Architecture.md` · 23 December 2026 · Review before implementation
 
-Evaluated against Blood **v0.0.19** (the version whose syntax the skill snapshot matches; historical evaluation snapshot — the current Vessel pin is Blood 0.0.22, see [README](README.md)). No production, DNS, Cloudflare policy or live infrastructure was touched. No Cloudflare account or credentials were used; Cloudflare-side claims below are marked **documented** (per the brief's references) and were not exercised live.
+Evaluated against Blood **v0.0.19** (the version whose syntax the skill snapshot matches; historical evaluation snapshot — the current Vessel pin is Blood 0.0.23, see [README](README.md)). No production, DNS, Cloudflare policy or live infrastructure was touched. No Cloudflare account or credentials were used; Cloudflare-side claims below are marked **documented** (per the brief's references) and were not exercised live.
 
 ## 1. Bottom line
 

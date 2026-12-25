@@ -12,7 +12,7 @@ fi
 os="$(uname -s 2>/dev/null || echo unknown)"
 if [ "$os" != "Linux" ]; then
   echo "vessel install: prebuilt releases are Linux only (x86-64 and arm64). This host reports '$os'." >&2
-  echo "vessel install: build from source with Blood 0.0.22 instead: https://github.com/dvaJi/vessel" >&2
+  echo "vessel install: build from source with Blood 0.0.23 instead: https://github.com/dvaJi/vessel" >&2
   exit 1
 fi
 
