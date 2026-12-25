@@ -103,7 +103,7 @@ The SQLite schema is created idempotently by `vessel.store.init_schema()`, which
 | `servers` | `alias` (PK), `ssh`, `arch`, `generation` | Server-level expected generation, bumped on every applied plan |
 | `workloads` | `(server, project, environment, name)` PK, `spec` (JSON), `generation` | Accepted desired workload specs |
 | `placements` | `(server, project, environment, workload)` PK, `desired_generation`, `active_release`, `status`, `updated_at` | Explicit placement created by `apply`; deploy requires one |
-| `releases` | `id` PK, placement columns, `image`, `config_hash`, `compose_path`, `state`, `created_at`, `prev_release`, `listen_port`, `upstream_port`, `secrets_at` | `secrets_at` is when its secrets were last read. States: `pending`, `active`, `superseded`, `failed` |
+| `releases` | `id` PK, placement columns, `image`, `config_hash`, `compose_path`, `state`, `created_at`, `prev_release`, `listen_port`, `upstream_port`, `secrets` | `secrets` holds the encrypted values an active release started with, for bringing it back when a deploy fails. States: `pending`, `active`, `superseded`, `failed` |
 | `settings` | `(server, project, environment, workload, name)` PK, `secret`, `value`, `deleted`, `updated_at`, `updated_by` | Variables, and secrets as `age` text. An empty `workload` means the whole environment. A removed one keeps its row without a value |
 | `routes` | `id` PK, `host` UNIQUE, `path`, `exposure`, owner columns, `zone`, `access_app_id`, `dns_record_id`, `state`, `updated_at` | States: `active`, `access_only`, `rolled_back` |
 | `plans` | `id` PK, `server`, `generation`, `manifest_hash`, `payload` (JSON), `state`, `created_at`, `expires_at` | States: `pending`, `applied`, `failed`, `expired` |

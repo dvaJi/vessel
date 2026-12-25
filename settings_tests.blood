@@ -187,3 +187,48 @@ test "agents set values outside production only, and a secret cannot become a va
         assert vessel.settings.list(vessel.settings.ListRequest { server: "hel-1", project: "shop" }, "observer")?.settings.len() == 0u64
     }
 }
+
+test "a failed deploy brings the old release back with the secrets it had" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        setup()?
+        let _ = put("KEY", "first-key", true, "", "production", "administrator")?
+        let calls: Vec<str> = []
+        assert deploy("api", mut calls, "")?.state == "done"
+        // The new value is wrong, and the new release does not come up with it.
+        let _ = put("KEY", "wrong-key", true, "", "production", "administrator")?
+        let second: Vec<str> = []
+        assert deploy("api", mut second, "inspect")?.stage == "readiness"
+        assert call_with(second.clone(), "releases/2/compose.yaml up").contains("VESSEL_SECRET_KEY=wrong-key;")
+        assert call_with(second.clone(), "releases/1/compose.yaml up").contains("VESSEL_SECRET_KEY=first-key;")
+        // The old value runs again, so the change still waits.
+        let waits = vessel.settings.redeploy_needed("hel-1", "shop", "production")?
+        assert waits.len() == 1u64 && waits[0].release == 1i64 && waits[0].names == ["KEY"]
+        // The same after it was removed.
+        let _ = vessel.settings.unset(vessel.settings.UnsetRequest { server: "hel-1", project: "shop", names: ["KEY"] }, "ann", "administrator")?
+        let third: Vec<str> = []
+        assert deploy("api", mut third, "inspect")?.stage == "readiness"
+        assert call_with(third.clone(), "releases/1/compose.yaml up").contains("VESSEL_SECRET_KEY=first-key;")
+        // Once another release serves, nothing keeps the old value.
+        let last: Vec<str> = []
+        assert deploy("api", mut last, "")?.state == "done"
+        assert vessel.store.release_secrets(1i64)? == ""
+        assert vessel.settings.redeploy_needed("hel-1", "shop", "production")?.len() == 0u64
+    }
+}
+
+test "a rollback to a release that does not know a secret asks for a new deploy" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        setup()?
+        let _ = put("TOKEN", "in-the-open", false, "", "production", "administrator")?
+        let calls: Vec<str> = []
+        assert deploy("api", mut calls, "")?.state == "done"
+        let _ = put("KEY", "first-key", true, "", "production", "administrator")?
+        let _ = put("TOKEN", "now-secret", true, "", "production", "administrator")?
+        assert deploy("api", mut calls, "")?.state == "done"
+        assert vessel.settings.redeploy_needed("hel-1", "shop", "production")?.len() == 0u64
+        let req = vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "api", to_release: 1i64 }
+        assert vessel.deploy.rollback(req, "op", "administrator", { spec => fake(mut calls, "", spec) })?.state == "done"
+        let waits = vessel.settings.redeploy_needed("hel-1", "shop", "production")?
+        assert waits.len() == 1u64 && waits[0].names.contains("KEY") && waits[0].names.contains("TOKEN") && waits[0].names.len() == 2u64
+    }
+}

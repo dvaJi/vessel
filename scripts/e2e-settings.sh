@@ -23,8 +23,9 @@ fail() { echo "e2e-settings: FAIL: $*" >&2; [ ! -f "$TMP/out" ] || cat "$TMP/out
 ok() { echo "ok: $*"; }
 deploy() { "${V[@]}" deploy web "${AT[@]}" --image "$IMAGE" > "$TMP/out"; }
 rollback() { "${V[@]}" rollback web "${AT[@]}" --to "$1" > "$TMP/out"; }
-# Fails unless the page shows exactly this, also when it goes over several lines.
-shows() { curl -fsS "http://127.0.0.1:$PORT/?env=true" > "$TMP/page"; python3 -I -c 'import sys; sys.exit(sys.argv[2] not in open(sys.argv[1]).read())' "$TMP/page" "$1" || fail "the container does not have: ${1%%=*} ($2)"; }
+# Fails unless the page shows exactly this, also when it goes over several lines. Waits for an app that
+# was just brought back.
+shows() { curl -fsS --retry 10 --retry-delay 1 --retry-all-errors "http://127.0.0.1:$PORT/?env=true" > "$TMP/page"; python3 -I -c 'import sys; sys.exit(sys.argv[2] not in open(sys.argv[1]).read())' "$TMP/page" "$1" || fail "the container does not have: ${1%%=*} ($2)"; }
 file_is() { docker cp "vessel-e2eset-staging-web:/run/secrets/$1" - | python3 -I -c 'import sys,tarfile; t=tarfile.open(fileobj=sys.stdin.buffer,mode="r|"); m=t.next(); sys.exit(t.extractfile(m).read().decode()!=sys.argv[1])' "$2" || fail "/run/secrets/$1 is not what was set"; }
 rpc() { printf '{"v":1,"id":"x","op":"%s","payload":%s}\n' "$1" "$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$2")" | "$BIN" rpc --socket "$SOCK"; }
 
@@ -67,7 +68,19 @@ rollback 1 || fail "rollback"
 shows "LEVEL=own" "variable after a rollback"; shows "DB_URL=hunter2-new" "secret after a rollback"
 ok "a rollback restores variables and keeps today's secrets"
 
+# Without the proxy the old container is gone when the new one fails, so it has to be made again.
+# On port 81 the app starts but does not answer where it should.
+printf 'hunter2-wrong' | "${V[@]}" secrets set DB_URL "${AT[@]}" >/dev/null
+"${V[@]}" vars set WHOAMI_PORT_NUMBER=81 "${AT[@]}" >/dev/null
+if deploy; then fail "a deploy that does not answer must fail"; fi
+grep -q '"stage":"readiness"' "$TMP/out" || fail "expected the stage 'readiness'"
+shows "DB_URL=hunter2-new" "the old secret after a deploy with a wrong one failed"
 "${V[@]}" secrets unset DB_URL "${AT[@]}" >/dev/null
+if deploy; then fail "a deploy that does not answer must fail"; fi
+shows "DB_URL=hunter2-new" "the old secret after a deploy without it failed"
+"${V[@]}" vars unset WHOAMI_PORT_NUMBER "${AT[@]}" >/dev/null
+ok "a failed deploy brings the old release back with the secrets it had"
+
 if rollback 2; then fail "a release must not start without a secret it needs"; fi
 grep -q '"stage":"secrets"' "$TMP/out" || fail "expected the stage 'secrets'"
 shows "LEVEL=own" "a refused rollback must not touch what serves"

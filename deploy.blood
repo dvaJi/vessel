@@ -412,18 +412,16 @@ priv fn up(rel: vessel.store.ReleaseRow, secrets: Vec<vessel.settings.NamedValue
 }
 
 /// Brings back the release that served before. One with its own container may still be running, and then
-/// it stays exactly as it is.
-priv fn up_again(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+/// it stays exactly as it is. It gets the secrets it had, not today's: a wrong new one may be why the
+/// deploy failed.
+priv fn up_again(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db } {
     let keep: bool = rel.listen_port > 0i64
-    let at: i64 = vessel.store.now_ns()
-    let opened: Result<Vec<vessel.settings.NamedValue>, vessel.err.VError> = try { Result.Ok(vessel.settings.unlock(rel.clone(), run)?) } catch { e => Result.Err(e) }
+    let opened: Result<Vec<vessel.settings.NamedValue>, vessel.err.VError> = try { Result.Ok(vessel.settings.unlock(vessel.settings.started_with(rel.id)?, run)?) } catch { e => Result.Err(e) }
     let secrets: Vec<vessel.settings.NamedValue> = match opened {
         Result.Ok(v) => v.clone(),
         Result.Err(e) => return vessel.exec.RunResult { error: vessel.err.detail(e.clone()).message },
     }
-    let res: vessel.exec.RunResult = vessel.deploy.up(rel.clone(), secrets, keep, run)
-    if res.ok && !keep { vessel.store.set_release_secrets_at(rel.id, at)? }
-    res
+    vessel.deploy.up(rel.clone(), secrets, keep, run)
 }
 
 /// Stops and removes the container of `rel`, unless `rel` is what serves now. The answer can change
@@ -462,8 +460,11 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
     let proxy_moved: bool = false
     // Before anything starts or stops, so that a missing key or secret changes nothing.
     let secrets: Vec<vessel.settings.NamedValue> = []
-    let secrets_at: i64 = vessel.store.now_ns()
-    let opened: Result<Vec<vessel.settings.NamedValue>, vessel.err.VError> = try { Result.Ok(vessel.settings.unlock(next.clone(), run)?) } catch { e => Result.Err(e) }
+    let sealed: Vec<vessel.settings.NamedValue> = []
+    let opened: Result<Vec<vessel.settings.NamedValue>, vessel.err.VError> = try {
+        sealed = vessel.settings.needed_now(next.clone())?
+        Result.Ok(vessel.settings.unlock(sealed.clone(), run)?)
+    } catch { e => Result.Err(e) }
     match opened {
         Result.Ok(v) => secrets = v.clone(),
         Result.Err(e) => {
@@ -581,7 +582,7 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
         match old.clone() {
             Option.Some(o) => {
                 if old_stopped {
-                    log.push_str("compensate: ${vessel.deploy.step_line(vessel.deploy.up_again(o.clone(), run)?)}\n")
+                    log.push_str("compensate: ${vessel.deploy.step_line(vessel.deploy.up_again(o.clone(), run))}\n")
                 } else {
                     log.push_str("release ${o.id} kept serving\n")
                 }
@@ -592,8 +593,7 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
     }
 
     let previous: i64 = match old.clone() { Option.Some(o) => o.id, Option.None => 0i64 }
-    vessel.store.set_release_secrets_at(next.id, secrets_at)?
-    vessel.store.activate_release(next.clone(), previous, vessel.store.now_ns())?
+    vessel.store.activate_release(next.clone(), previous, if sealed.len() > 0u64 { std.json.encode(sealed) } else { "" }, vessel.store.now_ns())?
     vessel.proxy.unlock(owner.clone())
     match old {
         Option.Some(o) => {
@@ -825,7 +825,7 @@ priv fn put_back(id: i64, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.
             let _ = vessel.deploy.remove_idle(next.clone(), owner.clone(), run)?
             if next.listen_port == 0i64 { loaded = vessel.proxy.load(Option.None, run)?.ok }
             match old {
-                Option.Some(o) => vessel.deploy.up_again(o.clone(), run)?.ok && loaded,
+                Option.Some(o) => vessel.deploy.up_again(o.clone(), run).ok && loaded,
                 Option.None => loaded,
             }
         }

@@ -218,7 +218,7 @@ CREATE TABLE IF NOT EXISTS releases(
     prev_release INTEGER NOT NULL DEFAULT 0,
     listen_port INTEGER NOT NULL DEFAULT 0,
     upstream_port INTEGER NOT NULL DEFAULT 0,
-    secrets_at INTEGER NOT NULL DEFAULT 0
+    secrets TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS settings(
     server TEXT NOT NULL,
@@ -321,7 +321,7 @@ priv fn bound(s: str, params: [sql.Val]) -> sql.Query {
     b.finish()
 }
 
-/// Version 2 adds the two port columns to `releases`, version 3 `secrets_at` and the table `settings`.
+/// Version 2 adds the two port columns to `releases`, version 3 `secrets` and the table `settings`.
 /// CREATE TABLE above already gives them to a new database, so a step looks for its column instead of
 /// trusting the recorded version.
 priv fn migrate() needs { sql.Db } fails { vessel.err.VError } {
@@ -331,16 +331,16 @@ priv fn migrate() needs { sql.Db } fails { vessel.err.VError } {
     } catch {
         _ => false,
     }
-    let has_secrets_at: bool = try {
-        let _ = sql.scalar<i64>("SELECT count(secrets_at) FROM releases", [])?
+    let has_secrets: bool = try {
+        let _ = sql.scalar<i64>("SELECT count(secrets) FROM releases", [])?
         true
     } catch {
         _ => false,
     }
     try {
         sql.tx_write({ mut tx =>
-            if !has_secrets_at {
-                let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN secrets_at INTEGER NOT NULL DEFAULT 0", []))?
+            if !has_secrets {
+                let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN secrets TEXT NOT NULL DEFAULT ''", []))?
             }
             if !has_ports {
                 let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN listen_port INTEGER NOT NULL DEFAULT 0", []))?
@@ -616,18 +616,10 @@ pub fn put_settings(server: str, project: str, environment: str, rows: Vec<Setti
     }
 }
 
-/// When the secrets that a release runs with were read; 0 when it never started with any.
-pub fn release_secrets_at(id: i64) -> i64 needs { sql.Db } fails { vessel.err.VError } {
+/// The encrypted secrets that an active release started with, as JSON; "" for any other release.
+pub fn release_secrets(id: i64) -> str needs { sql.Db } fails { vessel.err.VError } {
     try {
-        sql.scalar<i64>("SELECT secrets_at FROM releases WHERE id = ?", [sql.int(id)])?
-    } catch {
-        e => fail vessel.store.storage_error(e),
-    }
-}
-
-pub fn set_release_secrets_at(id: i64, at: i64) needs { sql.Db } fails { vessel.err.VError } {
-    try {
-        let _ = sql.exec("UPDATE releases SET secrets_at = ? WHERE id = ?", [sql.int(at), sql.int(id)])?
+        sql.scalar<str>("SELECT COALESCE((SELECT secrets FROM releases WHERE id = ?), '')", [sql.int(id)])?
     } catch {
         e => fail vessel.store.storage_error(e),
     }
@@ -635,13 +627,15 @@ pub fn set_release_secrets_at(id: i64, at: i64) needs { sql.Db } fails { vessel.
 
 /// Makes `next` the active release of its placement in one commit. The proxy follows this row, so
 /// there must be no moment at which it names a release that is half activated.
-pub fn activate_release(next: vessel.store.ReleaseRow, previous: i64, at: i64) needs { sql.Db } fails { vessel.err.VError } {
+/// `secrets` is what it started with. A later deploy that fails needs them to bring it back, so they stay
+/// exactly as long as the release is active.
+pub fn activate_release(next: vessel.store.ReleaseRow, previous: i64, secrets: str, at: i64) needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.tx_write({ mut tx =>
             if previous > 0i64 && previous != next.id {
-                let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'superseded' WHERE id = ?", [sql.int(previous)]))?
+                let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'superseded', secrets = '' WHERE id = ?", [sql.int(previous)]))?
             }
-            let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'active' WHERE id = ?", [sql.int(next.id)]))?
+            let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'active', secrets = ? WHERE id = ?", [sql.text(secrets.clone()), sql.int(next.id)]))?
             let _ = tx.exec(vessel.store.bound(
                 "UPDATE placements SET active_release = ?, status = 'deployed', updated_at = ? WHERE server = ? AND project = ? AND environment = ? AND workload = ?",
                 [sql.int(next.id), sql.int(at), sql.text(next.server.clone()), sql.text(next.project.clone()), sql.text(next.environment.clone()), sql.text(next.workload.clone())],

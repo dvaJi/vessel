@@ -163,7 +163,8 @@ An environment, such as `shop` in `production` on one server, has variables and 
 | Who can read it back | every role | nobody: there is no command for it |
 | Where it is | database and Compose files, in the open | database, encrypted with [age](https://age-encryption.org) |
 | In the container | environment variable | environment variable, or the file `/run/secrets/<NAME>` when the manifest lists the name under `secrets` |
-| After a rollback | the value the old release had | today's value, because the old one may no longer be valid |
+| After `vessel rollback` | the value the old release had | today's value, because the old one may no longer be valid |
+| After a failed deploy | the value the old release had | the value the old release had |
 
 ```sh
 sudo apt install age
@@ -180,6 +181,8 @@ A change does not touch what runs. `vars list` and every change show under `rede
 **Back up the key.** The first secret of a server creates `<state-dir>/keys/age.key`, readable for its owner only. Each server has its own. Without it the secrets are lost and no release that needs one can start. Keep a copy away from the server, for example in your password manager. A backup of `/var/lib/vessel` holds the database and the key together, so whoever can open that backup can read the secrets.
 
 A deploy or rollback decrypts first. If a secret or the key is missing, the job fails at the stage `secrets` and what serves is not touched.
+
+If the new release fails later, the old one comes back with the secrets it had, so a wrong new password does not break both. For this, Vessel keeps the encrypted values a release started with until another release takes its place. `vessel secrets unset` therefore removes the last copy only with the next successful deploy of every workload that used it.
 
 ### Who can read what
 

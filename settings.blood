@@ -344,8 +344,21 @@ pub fn effective(rows: Vec<vessel.store.SettingRow>, workload: str) -> Vec<vesse
     out
 }
 
-/// Active releases that miss a change. A rollback brings back a release's own variables, so those count
-/// from when it was made; secrets are read again at every start.
+priv fn value_of(values: Vec<vessel.settings.NamedValue>, name: str) -> str {
+    for v in values { if v.name == name { return v.value.clone() } }
+    ""
+}
+
+/// The encrypted secrets that an active release started with.
+pub fn started_with(release: i64) -> Vec<vessel.settings.NamedValue> needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.release_secrets(release)?
+    if text.len() == 0u64 { return [] }
+    match vessel.model.decode_json<Vec<vessel.settings.NamedValue>>(text) { Result.Ok(v) => v, Result.Err(e) => fail e }
+}
+
+/// Active releases that miss a change. Variables count from when the release was made, because a rollback
+/// brings back its own. Secrets are compared with what it started with: an old release may not even ask
+/// for a newer one.
 pub fn redeploy_needed(server: str, project: str, environment: str) -> Vec<vessel.settings.Redeploy> needs { sql.Db } fails { vessel.err.VError } {
     let rows: Vec<vessel.store.SettingRow> = vessel.store.list_settings(server.clone(), project.clone(), environment.clone())?
     let out: Vec<vessel.settings.Redeploy> = []
@@ -353,13 +366,16 @@ pub fn redeploy_needed(server: str, project: str, environment: str) -> Vec<vesse
         if p.project == project && p.environment == environment && p.active_release > 0i64 {
             match vessel.store.get_release(p.active_release)? {
                 Option.Some(rel) => {
-                    let secrets_at: i64 = vessel.store.release_secrets_at(rel.id)?
                     let names: Vec<str> = []
+                    let live: Vec<vessel.settings.NamedValue> = []
+                    for r in vessel.settings.effective(rows.clone(), p.workload.clone()) { if r.secret == 1i64 { live.push(NamedValue { name: r.name.clone(), value: r.value.clone() }) } }
+                    let had: Vec<vessel.settings.NamedValue> = vessel.settings.started_with(rel.id)?
+                    for s in live { if vessel.settings.value_of(had.clone(), s.name.clone()) != s.value { names.push(s.name.clone()) } }
+                    for s in had { if vessel.settings.value_of(live.clone(), s.name.clone()) == "" { names.push(s.name.clone()) } }
                     for r in rows {
                         let own: bool = r.workload == p.workload
                         let hidden: bool = !own && match vessel.settings.find(rows.clone(), p.workload.clone(), r.name.clone()) { Option.Some(o) => o.deleted == 0i64, Option.None => false }
-                        let since: i64 = if r.secret == 1i64 { secrets_at } else { rel.created_at }
-                        if (own || r.workload.len() == 0u64) && !hidden && r.updated_at > since && !names.contains(r.name.clone()) { names.push(r.name.clone()) }
+                        if r.secret == 0i64 && (own || r.workload.len() == 0u64) && !hidden && r.updated_at > rel.created_at && !names.contains(r.name.clone()) { names.push(r.name.clone()) }
                     }
                     if names.len() > 0u64 { out.push(Redeploy { workload: p.workload.clone(), release: rel.id, names }) }
                 }
@@ -385,20 +401,30 @@ priv fn needed_by(compose_path: str) -> Vec<str> needs { std.sys.Fs } fails { ve
     names
 }
 
-/// Decrypts what a release needs, with today's values. Fails before anything was started or stopped.
-pub fn unlock(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<vessel.settings.NamedValue> needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+/// Today's encrypted values of the secrets that a release needs.
+pub fn needed_now(rel: vessel.store.ReleaseRow) -> Vec<vessel.settings.NamedValue> needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
     let names: Vec<str> = vessel.settings.needed_by(rel.compose_path.clone())?
     let out: Vec<vessel.settings.NamedValue> = []
     if names.len() == 0u64 { return out }
-    let key: str = vessel.store.get_meta(vessel.settings.KEY_PATH.clone())?
     let rows: Vec<vessel.store.SettingRow> = vessel.settings.effective(vessel.store.list_settings(rel.server.clone(), rel.project.clone(), rel.environment.clone())?, rel.workload.clone())
     for name in names {
         let sealed: str = ""
         for r in rows { if r.name == name && r.secret == 1i64 { sealed = r.value.clone() } }
         if sealed.len() == 0u64 { fail vessel.err.VError.Conflict { message: "release ${rel.id} needs the secret '${name}', which was removed; set it again or deploy a new release" } }
-        let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["age", "-d", "-i", key.clone()], stdin: sealed, timeout_ns: 15_000_000_000u64 })
-        if !res.ok { fail vessel.err.VError.Execution { message: "cannot decrypt '${name}' with '${key}': ${vessel.err.detail(vessel.settings.age_failed("age", res)).message}" } }
-        out.push(NamedValue { name: name.clone(), value: res.stdout.clone() })
+        out.push(NamedValue { name: name.clone(), value: sealed })
+    }
+    out
+}
+
+/// Decrypts secrets for a start.
+pub fn unlock(sealed: Vec<vessel.settings.NamedValue>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<vessel.settings.NamedValue> needs { sql.Db } fails { vessel.err.VError } {
+    let out: Vec<vessel.settings.NamedValue> = []
+    if sealed.len() == 0u64 { return out }
+    let key: str = vessel.store.get_meta(vessel.settings.KEY_PATH.clone())?
+    for s in sealed {
+        let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["age", "-d", "-i", key.clone()], stdin: s.value.clone(), timeout_ns: 15_000_000_000u64 })
+        if !res.ok { fail vessel.err.VError.Execution { message: "cannot decrypt '${s.name}' with '${key}': ${vessel.err.detail(vessel.settings.age_failed("age", res)).message}" } }
+        out.push(NamedValue { name: s.name.clone(), value: res.stdout.clone() })
     }
     out
 }
