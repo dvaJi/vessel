@@ -35,6 +35,7 @@
 | `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
+| `ui` | Serve the read-only [web page](ui.md) on `127.0.0.1` | no | role of the OS user, via the daemon |
 | `daemon` | Serve the control-plane Unix socket | yes | — |
 | `help` / `--help` / `-h` | Usage text | no | — |
 

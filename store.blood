@@ -145,6 +145,15 @@ priv fn storage_error(e: sql.Error) -> vessel.err.VError {
     vessel.err.VError.Storage { message: std.text.show(e) }
 }
 
+/// Makes every commit reach the disk. SQLite keeps this per connection, so each new one needs it.
+pub fn make_durable() needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.exec_script("PRAGMA synchronous = FULL;")?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
 pub fn init_schema() needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.exec_script(r#"
@@ -248,11 +257,11 @@ CREATE TABLE IF NOT EXISTS meta(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
-PRAGMA synchronous = FULL;
 "#)?
     } catch {
         e => fail vessel.store.storage_error(e),
     }
+    vessel.store.make_durable()?
     let current: i64 = vessel.store.schema_version()?
     if current > vessel.store.SCHEMA_VERSION {
         fail vessel.err.VError.Unsupported { message: "control database schema version ${current} is newer than this binary supports (${vessel.store.SCHEMA_VERSION})" }

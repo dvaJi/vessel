@@ -29,7 +29,7 @@ The MVP implements the proposal in [Vessel-Architecture.md](../Vessel-Architectu
 ## Documentation conventions
 
 - Docs describe the MVP **as implemented** in this repository (`blood 0.0.22`, package `vessel`). Behavior that is simulated, untested or deferred is called out explicitly (see the boundary sections in [Architecture](architecture.md) and [Deployment](deployment.md)).
-- Every command path is verified by `blood test` (54 tests) and — where noted in [Development](development.md) — by Linux container checks, the `scripts/e2e-linux.sh` / `scripts/e2e-sshd.sh` integration scripts, live Docker checks and a Restic backup/restore drill. Cloudflare API behavior is covered by fake-runner tests only (no live API calls).
+- Every command path is verified by `blood test` (55 tests) and — where noted in [Development](development.md) — by Linux container checks, the `scripts/e2e-linux.sh` / `scripts/e2e-sshd.sh` integration scripts, live Docker checks and a Restic backup/restore drill. Cloudflare API behavior is covered by fake-runner tests only (no live API calls).
 - Links are relative; each document carries the navigation bar below so the set stays connected.
 
 > **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

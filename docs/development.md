@@ -50,7 +50,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 54 tests; inner loop: blood test -k 'name'
+blood test                          # 55 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -184,7 +184,7 @@ The Cloudflare adapter is implemented in `edge.blood` (`cloudflare_op`, `cf_curl
 
 - [ ] `blood check` clean
 - [ ] `blood lint` → `ok: 0 lint findings`
-- [ ] `blood test` 54+/54+ (add tests for new behavior)
+- [ ] `blood test` 55+/55+ (add tests for new behavior)
 - [ ] Daemon/edge/secrets changes: run `scripts/e2e-linux.sh dist/vessel` (and `sudo scripts/e2e-sshd.sh dist/vessel` when touching identity/sshd paths)
 - [ ] Build succeeds (`blood build vessel.main -o dist/vessel`)
 - [ ] Docs updated and linked from [docs/index.md](index.md) (and this page's relevant section)

@@ -200,6 +200,7 @@ priv fn work_loop(db_path: str, queue: std.sync.Channel<vessel.deploy.JobWork>) 
             Option.Some(work) => {
                 let ran: bool = try {
                     provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                        vessel.store.make_durable()?
                         vessel.deploy.execute(work, { spec => vessel.exec.live_run(spec) })?
                     }
                     true

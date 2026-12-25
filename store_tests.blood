@@ -154,3 +154,14 @@ test "store schema version, durability pragma and newer-schema refusal" {
         assert blocked
     }
 }
+
+test "a second connection is durable only after make_durable" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Open("/v.db", .{}) } { vessel.store.init_schema()? }
+        provide { sql.sqlite.Open("/v.db", .{}) } {
+            assert vessel.store.synchronous_mode()? != 2i64
+            vessel.store.make_durable()?
+            assert vessel.store.synchronous_mode()? == 2i64
+        }
+    }
+}
