@@ -697,9 +697,6 @@ void main() {
       const own = wires.filter((w) => w.dataset.from === id || w.dataset.to === id);
       node.addEventListener("pointerenter", () => { for (const w of own) w.classList.add("is-near"); });
       node.addEventListener("pointerleave", () => { for (const w of own) w.classList.remove("is-near"); });
-      if (!wires.some((w) => w.dataset.from === id)) return;
-      node.classList.add("can-send");
-      node.addEventListener("click", () => { wasm.harbor_send(motePtr, count, linePtr, lines.length, turn++ % packets, +id); });
     });
 
     const halo = nodes.flatMap((node, k) => {
@@ -742,7 +739,14 @@ void main() {
         },
       };
     });
-    if (loop) stage.querySelector(".chart-hint").hidden = false;
+    if (!loop) return;
+    stage.querySelector(".chart-hint").hidden = false;
+    for (const node of nodes) {
+      const id = node.dataset.node;
+      if (!wires.some((w) => w.dataset.from === id)) continue;
+      node.classList.add("can-send");
+      node.addEventListener("click", () => { wasm.harbor_send(motePtr, count, linePtr, lines.length, turn++ % packets, +id); });
+    }
   }
 
   // ── the memory plot ───────────────────────────────────────────────────────

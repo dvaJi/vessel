@@ -476,7 +476,7 @@ describe("diagrams", () => {
 
 describe("comparison page", () => {
   test("marks never overstate a cell", () => {
-    expect(["yes", "yes (automatic for GitHub)", "yes, while the image is still there", "no", "no, images only", "not checked", "full panel"].map(markOf)).toEqual(["yes", "yes", "partly", "no", "no", "unknown", null]);
+    expect(["yes", "yes (automatic for GitHub)", "yes, while the image is still there", "no", "no, images only", "not checked", "read-only, optional", "full panel", "one daemon per host"].map(markOf)).toEqual(["yes", "yes", "partly", "no", "no", "unknown", "partly", "yes", null]);
   });
 
   test("the feature table keeps every word and the plot counts the documented numbers", () => {

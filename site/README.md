@@ -1,6 +1,6 @@
 # vesselops.dev
 
-Source for the Vessel website: a Bun-built static site with WebGL2 exhibits, diagrams that carry live traffic and a plan console, all driven by Blood compiled to WebAssembly. Its visual language follows [blood-lang.org](https://blood-lang.org).
+Source for the Vessel website: a Bun-built static site with WebGL2 exhibits, diagrams with simulated traffic and a plan console, all driven by Blood compiled to WebAssembly. Its visual language follows [blood-lang.org](https://blood-lang.org).
 
 ## Build and preview
 

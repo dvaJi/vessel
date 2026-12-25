@@ -14,7 +14,7 @@ const MARK_NAMES: Record<Mark, string> = { yes: "yes", partly: "yes, with limits
 export function markOf(cell: string): Mark | null {
   if (/^not checked$/.test(cell)) return "unknown";
   if (/^no\b/.test(cell)) return "no";
-  if (/^yes( \(|$)/.test(cell)) return "yes";
+  if (/^(yes( \(|$)|full panel$)/.test(cell)) return "yes";
   if (/^(yes, |rolling; not |read-only, )/.test(cell)) return "partly";
   return null;
 }
