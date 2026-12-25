@@ -202,6 +202,8 @@ By default a deploy replaces the container: Compose stops the old one and starts
 [Unit]
 Description=Vessel proxy
 After=network.target
+# Never give up: every app behind the proxy depends on it.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/vessel proxy run --state-dir /var/lib/vessel/state
@@ -219,6 +221,7 @@ WantedBy=multi-user.target
 ```
 
 ```bash
+sudo install -d -o vessel -g vessel -m 0750 /var/lib/vessel/state   # the unit needs it to exist
 sudo systemctl enable --now vessel-proxy
 sudo -u vessel vessel --db /var/lib/vessel/vessel.db proxy enable --state-dir /var/lib/vessel/state
 sudo -u vessel vessel --db /var/lib/vessel/vessel.db proxy status
@@ -243,7 +246,7 @@ If a step before 4 fails, the new container is removed and the old one was never
 - **The first deploy after `proxy enable` has one short gap** for each app. The old container still holds the stable port, so it must stop before the proxy can listen there. The same goes for a rollback to a release from before the proxy.
 - Requests that take longer than the 10 seconds, and WebSockets to the old release, end when its container stops. Clients have to connect again.
 - The promise is for traffic through the route. Other containers find the app by its name on the Docker network and can reach either copy during the update.
-- The proxy does not need the daemon or Docker. It starts with the routes in `<state-dir>/proxy/routes.json`. If it stops, every app behind it is unreachable until it runs again, so let systemd restart it.
+- The proxy does not need the daemon or Docker. It starts with the routes in `<state-dir>/proxy/routes.json`. If it stops, every app behind it is unreachable until it runs again, so let systemd restart it. A port that is not free at its start only affects that app: the proxy serves the others and tries that port again every second. `systemctl status vessel-proxy` shows which port.
 - **Restarting the proxy cuts open connections**, for example to use a new version of it. After you replace the `vessel` binary the old proxy keeps running, and it only has to restart when the proxy itself changed.
 - It listens on `127.0.0.1` only and does no HTTPS. It is written for `cloudflared` in front of it, not for the open internet. It speaks HTTP/1.1, WebSocket included, but not HTTP/2, so gRPC does not work through it.
 - It is commanded through `<state-dir>/proxy/control.sock`, which only its own user and root can open. It passes every byte of a request on unchanged, forwarding headers included.
@@ -267,7 +270,7 @@ The proxy is Vessel's own, written in Blood like the rest. It can be small becau
 | Processor time per request | 20 µs | 124 µs |
 | Time added to one request (median) | about 0.03 ms | about 0.12 ms |
 
-Caddy does far more, and is proven on the open internet, which this proxy is not. `scripts/e2e-relay.py` tests the proxy with 35 checks of unusual clients and apps, and `scripts/e2e-gapless.sh` tests whole deploys under constant traffic.
+Caddy does far more, and is proven on the open internet, which this proxy is not. `scripts/e2e-relay.py` tests the proxy with 43 checks of unusual clients and apps, and `scripts/e2e-gapless.sh` tests whole deploys under constant traffic.
 
 ## Current automation boundaries
 

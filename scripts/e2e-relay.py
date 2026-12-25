@@ -50,6 +50,7 @@ class App:
             say = lambda b, extra=b"": c.sendall(b"HTTP/1.1 200 OK\r\n" + extra + b"Content-Length: %d\r\n\r\n" % len(b) + b)
             if path == "/early": c.sendall(b"HTTP/1.1 413 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
             if b"expect: 100-continue" in low: c.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            if path == "/hasty": time.sleep(0.3); c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"); time.sleep(1); return
             n, h = 0, hashlib.sha256()
             if b"content-length:" in low:
                 left = int(low.split(b"content-length:")[1].split(b"\r\n")[0])
@@ -77,6 +78,9 @@ class App:
             elif path == "/empty": return
             elif path == "/cut": c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"); return
             elif path == "/garbage": c.sendall(b"nonsense\r\n\r\n"); return
+            elif path == "/extra": say(b"first"); time.sleep(0.05); c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nstolen")
+            elif path == "/extra-now": c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirstHTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nstolen")
+            elif path == "/die": return
             elif path == "/304": c.sendall(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n")
             elif path == "/slow": time.sleep(1.5); say(self.name.encode())
             elif path.startswith("/big"):
@@ -171,6 +175,26 @@ try:
     for bad in (b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", b"\x16\x03\x01\r\n\r\n", b"GET / HTTP/1.1\r\nHost: x\r\nX: " + b"y" * 70000):
         n = len(a.seen); r = Client().send(bad).answer(); check("a doubtful request stops here", r[0] in (400, 431) and len(a.seen) == n, r)
 
+    # The app answers without reading: what it did not take must not end up in front of the next request.
+    def hasty(kb):
+        c = Client(); c.s.settimeout(3); body = b"GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n" * (kb * 1024 // 36)
+        t = threading.Thread(target=lambda: quiet(lambda: c.get("/hasty", "POST", f"Content-Length: {len(body)}\r\n").send(body))); t.start()
+        try:
+            c.answer(); time.sleep(1.2); t.join(2); c.get("/after"); r = c.answer()
+            return r[0] is None or r[1].split()[1:2] == [b"0"], r
+        except OSError: return True, None
+    def quiet(f):
+        try: f()
+        except OSError: pass
+    n = len(a.seen)
+    with cf.ThreadPoolExecutor(16) as ex: r = list(ex.map(hasty, range(256, 256 + 128 * 48, 128)))
+    check("bytes an app did not read never reach another request", all(x[0] for x in r) and not any(b"/smuggled" in h for h in a.seen[n:]), [h[:60] for h in a.seen[n:] if b"/smuggled" in h][:3])
+    for path in ("/extra", "/extra-now"):
+        c = Client(); c.get(path); r1 = c.answer(); time.sleep(0.2); c.get("/"); r2 = c.answer()
+        check(f"bytes an app adds are never an answer: {path}", r1[1] == b"first" and r2[1].startswith(b"A"), (r1, r2))
+    c = Client(); c.get("/"); c.answer(); n = len(a.seen); c.get("/die", "POST", "Content-Length: 2\r\n").send(b"ab"); r = c.answer(); time.sleep(0.3)
+    check("a request that failed on a used connection is not sent twice", r[0] == 502 and len(a.seen) == n + 1, r)
+
     data = random.Random(1).randbytes(24 << 20); c = Client(); base = rss(proxy)
     def up(): c.get("/slow-read", "POST", f"Content-Length: {len(data)}\r\n").send(data)
     t = threading.Thread(target=up); t.start(); r = c.answer(); t.join()
@@ -211,6 +235,14 @@ try:
     check("a second proxy refuses to start", second.returncode == 2 and "already runs" in second.stdout, second.stdout)
     proxy.kill(); proxy.wait(); routes_ok = open(DIR + "/routes.json").read(); proxy = start(limit=64)
     check("comes back with its routes after a crash", Client().get("/").answer()[0] == 200, routes_ok)
+    proxy.kill(); proxy.wait(); routes_in = {"version": 1, "routes": [{"listen": LISTEN, "upstream": A, "target": "t"}, {"listen": DEAD, "upstream": B, "target": "t"}]}
+    open(DIR + "/routes.json", "w").write(json.dumps(routes_in)); taken = socket.socket(); taken.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); taken.bind(("127.0.0.1", DEAD)); taken.listen()
+    proxy = start(limit=64); r = control("/status")
+    check("a busy port at the start does not stop the other apps", Client().get("/").answer()[0] == 200 and str(DEAD) in r[1]["message"], r)
+    r = routes((LISTEN, B), (DEAD, B)); check("and does not block their updates", r[0] == 200 and Client().get("/").answer()[1].startswith(b"B"), r)
+    r = routes((LISTEN, B), (DEAD, A)); check("but its own update is refused", r[0] == 409, r)
+    routes((LISTEN, A), (DEAD, B)); taken.close(); time.sleep(2.2)
+    r = Client(DEAD).get("/").answer(); check("the port is taken once it is free", r[1].startswith(b"B") and control("/status")[1]["message"] == "", r); routes((LISTEN, A))
     held = [socket.create_connection(("127.0.0.1", LISTEN), 5) for _ in range(120)]; c0 = cpu(proxy); time.sleep(1.5); spin = cpu(proxy) - c0
     [h.close() for h in held]; time.sleep(1.5); r = Client().get("/").answer()
     check("out of descriptors: waits, does not spin, recovers", spin < 40 and r[0] == 200, (spin, r))

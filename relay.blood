@@ -258,6 +258,8 @@ struct Conn {
     keep: bool = true,
     app_keep: bool = true,
     answered: bool = false,
+    /// The app stopped reading before the whole request was passed on.
+    lost: bool = false,
     client_ended: bool = false,
     client_watched: bool = true,
     app_watched: bool = false,
@@ -282,6 +284,9 @@ struct Relay {
     listeners: Vec<vessel.relay.Listener> = [],
     conns: Vec<vessel.relay.Conn> = [],
     free: Vec<u64> = [],
+    /// Routes whose port was not free when the proxy started. They are tried again every second.
+    missing: Vec<vessel.relay.Route> = [],
+    retry_at_ms: u64 = 0u64,
     stop: bool = false,
 }
 
@@ -443,6 +448,7 @@ priv fn take_request(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sy
                 if stale { vessel.relay.drop_app(mut r, i) }
                 r.conns[i].busy = true
                 r.conns[i].answered = false
+                r.conns[i].lost = false
                 r.conns[i].request = body
                 r.conns[i].response = Framing.Head
                 r.conns[i].head_only = head_only
@@ -503,7 +509,8 @@ priv fn take_response(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.s
 
 priv fn end_exchange(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net } {
     // An answer before the whole request arrived leaves the rest of it in the way.
-    let whole: bool = r.conns[i].request is Framing.Done
+    // What still waits in `to_app` counts too: the next request would be sent behind it.
+    let whole: bool = r.conns[i].request is Framing.Done && r.conns[i].to_app.len() == 0u64 && !r.conns[i].lost
     r.conns[i].busy = false
     r.conns[i].request = Framing.Head
     r.conns[i].since_ms = now
@@ -547,7 +554,7 @@ priv fn settle(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll
     if app >= 0i32 && !r.conns[i].dialing && r.conns[i].to_app.len() > 0u64 {
         // An app may answer and close without reading the whole request; its answer still counts, so a
         // failed write only stops the writing.
-        if !vessel.relay.flush_raw(app, mut r.conns[i].to_app) { r.conns[i].to_app.clear() }
+        if !vessel.relay.flush_raw(app, mut r.conns[i].to_app) { r.conns[i].to_app.clear(); r.conns[i].lost = true }
     }
     if r.conns[i].client_ended && r.conns[i].request is Framing.Tunnel && app >= 0i32 && r.conns[i].to_app.len() == 0u64 {
         let f = std.os.from_raw(app)
@@ -676,12 +683,16 @@ priv fn wanted(dir: str) -> Result<Vec<vessel.relay.Route>, str> needs { std.sys
 
 /// Makes the listeners match `routes.json`. New ports are opened first; if one is not free, nothing changes
 /// and the text says which. Returns "" when it worked.
-priv fn apply_routes(mut r: vessel.relay.Relay) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+///
+/// `partly` is for the start: one busy port must not take the other apps down, so it goes to `missing`. A route
+/// that is missing already does not stop later changes to others either.
+priv fn apply_routes(mut r: vessel.relay.Relay, partly: bool) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let want: Vec<vessel.relay.Route> = match vessel.relay.wanted(r.dir.clone()) {
         Result.Ok(v) => v.clone(),
         Result.Err(why) => return why.clone(),
     }
     let opened: Vec<vessel.relay.Listener> = []
+    let missing: Vec<vessel.relay.Route> = []
     for x in want {
         if vessel.relay.upstream_of(r, x.listen) == 0i64 {
             let fd: i32 = try {
@@ -695,6 +706,7 @@ priv fn apply_routes(mut r: vessel.relay.Relay) -> str needs { std.sys.Poll, std
             }
             if fd < 0i32 || !vessel.relay.watch(mut r, fd, vessel.relay.token(K_LISTENER, 0u64, x.listen.to_u64()), true, false, false) {
                 vessel.relay.close_raw(fd)
+                if partly || r.missing.contains(x) { missing.push(x.clone()); continue }
                 for o in opened { vessel.relay.unwatch(mut r, o.fd); vessel.relay.close_raw(o.fd) }
                 return "cannot listen on 127.0.0.1:${x.listen}"
             }
@@ -718,6 +730,7 @@ priv fn apply_routes(mut r: vessel.relay.Relay) -> str needs { std.sys.Poll, std
     }
     for o in opened { kept.push(o.clone()) }
     r.listeners = kept
+    r.missing = missing
     // Whoever takes over a released port must get the next request, so idle connections to it end now.
     for i in 0..r.conns.len() {
         if r.conns[i].open && !r.conns[i].busy && gone.contains(r.conns[i].listen) { vessel.relay.drop_conn(mut r, i) }
@@ -725,14 +738,20 @@ priv fn apply_routes(mut r: vessel.relay.Relay) -> str needs { std.sys.Poll, std
     ""
 }
 
+priv fn missing_text(r: vessel.relay.Relay) -> str {
+    let text: str = ""
+    for x in r.missing { text = "${text}${if text.len() > 0u64 { ", " } else { "cannot listen yet on " }}127.0.0.1:${x.listen}" }
+    text
+}
+
 priv fn answer_control(mut r: vessel.relay.Relay, i: u64, path: str) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    let problem: str = if path == "/reload" { vessel.relay.apply_routes(mut r) } else if path == "/status" { "" } else { "unknown command" }
+    let problem: str = if path == "/reload" { vessel.relay.apply_routes(mut r, false) } else if path == "/status" { "" } else { "unknown command" }
     let routes: Vec<vessel.relay.Route> = []
     for l in r.listeners { routes.push(Route { listen: l.port, upstream: l.upstream, target: l.target.clone() }) }
     let open: i64 = 0i64
     for c in r.conns { if c.open && !c.control { open = open + 1i64 } }
     let ok: bool = problem.len() == 0u64
-    let body: str = std.json.encode(Reply { ok, message: problem, routes, connections: open })
+    let body: str = std.json.encode(Reply { ok, message: if ok { vessel.relay.missing_text(r) } else { problem }, routes, connections: open })
     let line: str = if ok { "200 OK" } else { "409 Conflict" }
     r.conns[i].from_client.clear()
     r.conns[i].to_client.push_str("HTTP/1.1 ${line}\r\nContent-Type: application/json\r\nContent-Length: ${body.len() + 1u64}\r\nConnection: close\r\n\r\n${body}\n")
@@ -755,6 +774,10 @@ priv fn tick(mut r: vessel.relay.Relay, now: u64) needs { std.sys.Poll, std.sys.
                 vessel.relay.drop_conn(mut r, i)
             }
         }
+    }
+    if r.missing.len() > 0u64 && now >= r.retry_at_ms {
+        r.retry_at_ms = now + 1000u64
+        let _ = vessel.relay.apply_routes(mut r, true)
     }
     for j in 0..r.listeners.len() {
         if r.listeners[j].paused {
@@ -816,9 +839,9 @@ pub fn serve(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, s
     let r: vessel.relay.Relay = Relay { dir: dir.clone(), poll: move poll, control }
     let watched: bool = vessel.relay.watch(mut r, control, vessel.relay.token(K_CONTROL, 0u64, 0u64), true, false, false)
     if !watched { fail vessel.err.VError.Execution { message: "cannot watch '${sock}'" } }
-    let problem: str = vessel.relay.apply_routes(mut r)
+    let problem: str = vessel.relay.apply_routes(mut r, true)
     if problem.len() > 0u64 { fail vessel.err.VError.Execution { message: problem } }
-    let _ = vessel.cli.output(Reply { ok: true, message: "proxy ready" })
+    let _ = vessel.cli.output(Reply { ok: true, message: if r.missing.len() > 0u64 { "proxy ready; ${vessel.relay.missing_text(r)}" } else { "proxy ready" } })
 
     let events: Vec<std.sys.PollEvent> = []
     let last_tick: u64 = vessel.relay.now_ms()

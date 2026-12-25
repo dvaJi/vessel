@@ -50,7 +50,12 @@ test "requests: framing, unknown methods and refusals" {
         _ => assert false,
     }
     assert vessel.relay.read_request(raw("GET / HTTP/1.1\r\nHost: x\r\n").view_of()) is vessel.relay.Asked.Wait
-    for bad in ["GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", "nonsense\r\n\r\n"] {
+    for bad in ["GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", "nonsense\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: xchunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5 5\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nX: a\r\n Content-Length: 5\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nX: a\nContent-Length: 5\r\n\r\n",
+        "PROPFIND / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"] {
         assert vessel.relay.read_request(raw(bad).view_of()) is vessel.relay.Asked.Bad { .. }
     }
 }
@@ -69,6 +74,14 @@ test "responses: when they end and whether the connection can be used again" {
         match vessel.relay.read_response(raw(text).view_of(), head_only) {
             .Head { len, body, keep, .. } => assert len == text.len() && body == framing && keep == reuse,
             _ => assert false,
+        }
+    }
+    // Two lengths in one answer: whatever it is taken for, nobody else may use that connection.
+    for odd in ["HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"] {
+        match vessel.relay.read_response(raw(odd).view_of(), false) {
+            .Head { keep, .. } => assert !keep,
+            .Bad => (),
+            .Wait => assert false,
         }
     }
     assert vessel.relay.read_response(raw("SSH-2.0-x\r\n\r\n").view_of(), false) is vessel.relay.Answered.Bad

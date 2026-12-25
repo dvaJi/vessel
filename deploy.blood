@@ -524,10 +524,15 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
 
     if stage.len() > 0u64 {
         log.push_str("failed at ${stage}: ${message}\n")
+        // Traffic goes back before the new container goes away. The other way round when that container
+        // publishes the stable port itself, because the proxy needs the port.
+        if proxy_moved && beside {
+            log.push_str("proxy: restore: ${vessel.deploy.step_line(vessel.proxy.load(Option.None, run)?)}\n")
+        }
         if beside || old_proxied {
             log.push_str(vessel.deploy.remove_idle(next.clone(), owner.clone(), run)?)
         }
-        if proxy_moved {
+        if proxy_moved && !beside {
             log.push_str("proxy: restore: ${vessel.deploy.step_line(vessel.proxy.load(Option.None, run)?)}\n")
         }
         match old.clone() {
@@ -769,8 +774,12 @@ priv fn put_back(id: i64, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.
             false
         } else {
             defer vessel.proxy.unlock(owner.clone())
+            // The same order as after a failure in `roll_out`. This writes `routes.json` even when the proxy
+            // does not run, so that it starts with the right routes.
+            vessel.proxy.lock(owner.clone())?
+            let loaded: bool = next.listen_port > 0i64 && vessel.proxy.load(Option.None, run)?.ok
             let _ = vessel.deploy.remove_idle(next.clone(), owner.clone(), run)?
-            let loaded: bool = vessel.proxy.load(Option.None, run)?.ok
+            if next.listen_port == 0i64 { loaded = vessel.proxy.load(Option.None, run)?.ok }
             match old {
                 Option.Some(o) => run(vessel.exec.compose_up(o.compose_path.clone())).ok && loaded,
                 Option.None => loaded,

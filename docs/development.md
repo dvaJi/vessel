@@ -38,6 +38,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `.github/workflows/ci.yml`, `release.yml` | CI and tagged-release automation |
 | `Makefile` | Optional convenience targets for Linux/macOS |
 | `scripts/e2e-linux.sh`, `scripts/e2e-sshd.sh` | Linux integration checks: daemon socket/RPC/audit/secrets sync; sshd forced-command identity path (run as root) |
+| `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |
 | `README.md` | Landing page and quick start |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background proposal and evaluation |
@@ -186,6 +187,7 @@ The Cloudflare adapter is implemented in `edge.blood` (`cloudflare_op`, `cf_curl
 - [ ] `blood lint` → `ok: 0 lint findings`
 - [ ] `blood test` 55+/55+ (add tests for new behavior)
 - [ ] Daemon/edge/secrets changes: run `scripts/e2e-linux.sh dist/vessel` (and `sudo scripts/e2e-sshd.sh dist/vessel` when touching identity/sshd paths)
+- [ ] Proxy or deploy changes: run `python3 scripts/e2e-relay.py dist/vessel` and `scripts/e2e-gapless.sh dist/vessel`
 - [ ] Build succeeds (`blood build vessel.main -o dist/vessel`)
 - [ ] Docs updated and linked from [docs/index.md](index.md) (and this page's relevant section)
 - [ ] Cross-platform note considered if dependencies/lock changed

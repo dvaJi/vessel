@@ -129,6 +129,8 @@ test "a failure before the switch or at it leaves the old container alone" {
             assert active("api")? == 1i64
             assert routes().contains("20001") && !routes().contains("2000${id}")
             assert ran(calls, "rm --stop --force api-r${id}") == (i > 0u64)
+            // Traffic is back on the old release before the new container goes.
+            if stages[i] == "switch" { assert at(calls, "/reload")? < at(calls, "rm --stop --force api-r${id}")? }
         }
     }
 }
@@ -233,7 +235,7 @@ test "after a crash the active release serves and the other container goes" {
         assert vessel.store.try_lease(vessel.proxy.LEASE_KEY.clone(), "daemon-${cut.job_id}", vessel.store.now_ns(), vessel.store.now_ns() + 1_000_000_000i64)?
         let calls: Vec<str> = []
         assert vessel.deploy.recover_interrupted({ spec => fake(mut calls, "", spec) })? == 1u64
-        assert ran(calls, "rm --stop --force api-r2")
+        assert at(calls, "/reload")? < at(calls, "rm --stop --force api-r2")?
         assert !ran(calls, "rm --stop --force api-r1")
         assert routes().contains("20001")
         assert vessel.store.get_placement("hel-1", "shop", "production", "api")?.map({ move p => p.status.clone() }) == Option.Some("deployed")
@@ -255,6 +257,25 @@ test "after a crash the active release serves and the other container goes" {
         assert !ran(after, "rm --stop --force api-r3")
         assert vessel.store.get_job(drained.job_id)?.map({ move j => j.state.clone() }) == Option.Some("done")
         assert vessel.store.get_release(drained.release)?.map({ move r => r.state.clone() }) == Option.Some("active")
+    }
+}
+
+test "after a crash the routes on disk are right even when the proxy does not run" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        apply(manifest("", "/health"))?
+        enable()?
+        let first: Vec<str> = []
+        assert deploy("api", mut first, "")?.state == "done"
+        let cut = cut_off("ci")?
+        // The daemon died after it wrote the new route and before the commit.
+        std.sys.write_text("/state/proxy/routes.json", routes().replace("20001", "20002"))?
+        let calls: Vec<str> = []
+        assert vessel.deploy.recover_interrupted({ spec => fake(mut calls, "--unix-socket", spec) })? == 1u64
+        assert routes().contains("20001") && !routes().contains("20002")
+        assert !ran(calls, "rm --stop --force api-r1")
+        assert active("api")? == 1i64
+        assert vessel.store.get_placement("hel-1", "shop", "production", "api")?.map({ move p => p.status.clone() }) == Option.Some("interrupted")
+        assert vessel.store.get_job(cut.job_id)?.map({ move j => j.state.clone() }) == Option.Some("failed")
     }
 }
 
