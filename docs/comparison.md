@@ -1,0 +1,51 @@
+# Vessel, Gocker, Dokploy and Coolify
+
+As of 24 December 2026. **Choose one of the other three if you want a finished panel.** Vessel is a pre-alpha MVP with far fewer features. It is meant for agents and CI that deploy ready-made images, with small roles, digests and an audit trail.
+
+## What each one does
+
+| | Vessel | Gocker 0.3 | Dokploy | Coolify |
+|---|---|---|---|---|
+| Made for | agents, CI and terminals | people, in a web panel | people and teams, in a web panel | people and teams, in a web panel |
+| Web page | read-only, optional | full panel | full panel | full panel |
+| Builds from Git | no, images only | yes | yes | yes |
+| Preview for pull requests | no | yes | yes (automatic for GitHub) | yes |
+| Update without a gap | no, Compose recreate | yes, for apps without volumes | yes, with a Swarm health check | rolling; not for Compose, and not guaranteed |
+| Goes back when a deploy fails | yes, if a readiness check is set or Docker reports an error | yes | not checked | not checked |
+| Rollback to an older release | yes | yes | yes | yes, while the image is still there |
+| Digest required in production | yes | not checked | not checked | not checked |
+| Plan, then apply, for routes | yes | not checked | not checked | not checked |
+| Domains and certificates | Cloudflare Access and DNS; tunnel set up by hand | built-in proxy, automatic | Traefik, automatic | Traefik or Caddy, automatic |
+| Databases and ready-made apps | no | yes | yes | yes |
+| Database backups to S3 | no, Restic runbook | yes | yes | yes |
+| Several servers | one daemon per host, no central panel | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
+| Who may do what | 5 fixed roles, by OS user | people, roles, API keys | owner, admin, member; custom roles are Enterprise | teams with roles |
+| For assistants | JSON CLI and JSON RPC over SSH | MCP server, CLI, API | MCP server, CLI, API | MCP server, CLI, API |
+| Runs on | Linux (macOS untested; Windows CLI only) | Linux, macOS, Windows, FreeBSD | Linux | Linux |
+| Licence | MIT | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 |
+
+"Not checked" means we did not find it in the pages we read, not that it is missing.
+
+## Idle memory
+
+| Idle, no apps | Vessel | Gocker 0.3 | Dokploy 0.31.13 | Coolify 4.7.13 |
+|---|---:|---:|---:|---:|
+| Memory of its own processes (PSS) | **7.5 MB** (+ 2.3 MB while `vessel ui` runs) | 42 MB | 354 MB | 649 MB |
+| Containers for itself | 0 | 0 | 3 | 6 |
+
+**These numbers do not come from the same machine or script.** We measured Vessel on a laptop with Ubuntu 24.04 on 24 December 2026: this version's daemon, a small database, 15 seconds of rest, then 8 samples in 40 seconds. The other numbers are from [Gocker's own benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md) on fresh GitHub runners after ten minutes of rest; we did not repeat them.
+
+It is also not a like-for-like comparison. The others include a web server for your apps, and Dokploy and Coolify a database server and more. Vessel leaves that work to `cloudflared`, which needs memory of its own that is not counted here.
+
+## Sources
+
+- Vessel: this repository, and [Architecture](architecture.md#boundaries-of-the-mvp).
+- Gocker: [README](https://github.com/boracomet/gocker), [how it is built](https://github.com/boracomet/gocker/blob/main/docs/ARCHITECTURE.md), [benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md).
+- Dokploy: [overview](https://docs.dokploy.com/docs/core), [previews](https://docs.dokploy.com/docs/core/applications/preview-deployments), [zero downtime](https://docs.dokploy.com/docs/core/applications/zero-downtime), [backups](https://docs.dokploy.com/docs/core/databases/backups), [remote servers](https://docs.dokploy.com/docs/core/remote-servers), [README](https://github.com/Dokploy/dokploy).
+- Coolify: [README](https://github.com/coollabsio/coolify), [rolling updates](https://coolify.io/docs/applications/deployments/rolling-updates), [rollbacks](https://coolify.io/docs/applications/deployments/rollbacks), [domains](https://coolify.io/docs/knowledge-base/domains), [databases](https://coolify.io/docs/databases), [API](https://coolify.io/docs/api/overview), [MCP](https://coolify.io/docs/mcp/what-is-mcp).
+
+Something wrong or out of date? Please open an issue.
+
+---
+
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

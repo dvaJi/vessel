@@ -218,7 +218,7 @@ If/when a proxy is added: keep it strictly behind `cloudflared`, bind its admin 
 | SSH fleet status | Fixed argv implemented and unit-tested; live run only against a non-existent host |
 | Traefik / blue-green / zero-downtime | Not included; direct cloudflared→loopback is the intended ingress. If a local proxy is needed, Caddy is recommended over Traefik ([Ingress and proxy choice](#ingress-and-proxy-choice)); deploy/rollback use Compose recreate with documented downtime and compensation |
 | SOPS/age decryption, Restic backups | `vessel secrets sync` wrapper implemented and e2e-tested with a stand-in `sops`; Restic recipe drilled in a container; SOPS/age/restic binaries and keys remain operator-managed |
-| Hardening | Schema version (`meta.schema_version=1`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; connection handling is still serial |
+| Hardening | Schema version (`meta.schema_version=1`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; jobs run on a background worker and are recovered after a crash; connections are answered one at a time |
 | Windows daemon/rpc | Unsupported (Unix sockets unavailable in Blood on Windows); local CLI works |
 | macOS | Untested (release archive exists upstream) |
 | Release pipeline | Workflows authored and Dockerfile built/tested locally; GitHub Actions run itself was not triggered from here |
