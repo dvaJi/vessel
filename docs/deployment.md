@@ -250,7 +250,7 @@ If a step before 4 fails, the new container is removed and the old one was never
 - **Restarting the proxy cuts open connections**, for example to use a new version of it. After you replace the `vessel` binary the old proxy keeps running, and it only has to restart when the proxy itself changed.
 - It listens on `127.0.0.1` only and does no HTTPS. It is written for `cloudflared` in front of it, not for the open internet. It speaks HTTP/1.1, WebSocket included, but not HTTP/2, so gRPC does not work through it.
 - It is commanded through `<state-dir>/proxy/control.sock`, which only its own user and root can open. It passes every byte of a request on unchanged, forwarding headers included.
-- It takes about 4 MB of memory.
+- It takes about 5 MB of memory.
 - Every app on a server needs its own `host_port`, also across projects and environments. A deploy that wants a port another app serves is refused.
 - Ports 20000–29999 on loopback are for releases. Do not use them for other services.
 - If the daemon dies during an update, its next start puts traffic back on the active release and removes the other container.
@@ -261,13 +261,13 @@ If a step before 4 fails, the new container is removed and the old one was never
 
 `cloudflared` maps hostnames to loopback ports, and Cloudflare Access sits in front of `access` routes. The proxy is optional and only moves traffic between two releases of one app. Without it there is one process less, and updates have a gap.
 
-The proxy is Vessel's own, written in Blood like the rest. It can be small because it needs no HTTPS, no hostnames and no configuration language. We first built this with Caddy and compared both on one laptop on 25 December 2026, with the same app behind them, 32 connections and a very short answer:
+The proxy is Vessel's own, written in Blood like the rest. It can be small because it needs no HTTPS, no hostnames and no configuration language. We first built this with Caddy and compared both on one laptop on 25 December 2026, with the same app behind them, 32 connections and a very short answer. The load came from the same laptop, so read this as an estimate:
 
 | | Vessel proxy | Caddy 2.11.9 |
 |---|---:|---:|
-| Memory after the load (PSS) | 4.2 MB | 36 MB |
-| Requests per second | about 42,000 | about 18,000 |
-| Processor time per request | 20 µs | 124 µs |
+| Memory after the load (PSS) | 4.7 MB | 36 MB |
+| Requests per second | about 41,000 | about 17,000 |
+| Processor time per request | 20 µs | 125 µs |
 | Time added to one request (median) | about 0.03 ms | about 0.12 ms |
 
 Caddy does far more, and is proven on the open internet, which this proxy is not. `scripts/e2e-relay.py` tests the proxy with 43 checks of unusual clients and apps, and `scripts/e2e-gapless.sh` tests whole deploys under constant traffic.

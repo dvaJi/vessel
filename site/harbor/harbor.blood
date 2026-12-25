@@ -1,4 +1,4 @@
-// vessel.site.harbor - sea, ship, request-gate, diagram-traffic, memory-plot and tank simulations for the WebGL2 exhibits on vesselops.dev.
+// vessel.site.harbor - sea, ship, request-gate, diagram-traffic, memory-plot, tank and request-stream simulations for the WebGL2 exhibits on vesselops.dev.
 namespace vessel.site.harbor;
 
 // ── shared ────────────────────────────────────────────────────────────────────────────────────
@@ -579,6 +579,71 @@ pub fn pour(mut tanks: [Tank], mut columns: [Column], at: u32, force: f32, dt: f
     0u32
 }
 
+// ── the rush: requests through a proxy, one streak each ───────────────────────────────────────
+
+/// A pipe of `width` by `height` CSS pixels with the proxy in its middle. `rate` is streaks per second.
+@derive(Copy, Default)
+@repr(C)
+pub struct Pipe { width: f32, height: f32, rate: f32, speed: f32, due: f32, made: f32, passed: f32 }
+
+/// `home` is its place across the pipe, from -1 to 1. `heat` is 1 as it leaves the proxy.
+@derive(Copy, Default)
+@repr(C)
+pub struct Streak { x: f32, y: f32, vy: f32, home: f32, heat: f32, live: f32 }
+
+/// One frame. Every pipe owns `streaks.len / pipes.len` streaks. (`x`, `y`) pushes those of pipe `at` aside.
+@export("harbor_rush")
+pub fn rush(mut pipes: [Pipe], mut streaks: [Streak], at: u32, x: f32, y: f32, dt: f32) -> u32 {
+    if pipes.len == 0u64 || streaks.len % pipes.len != 0u64 || streaks.len == 0u64 { return 1u32 }
+    let per: u64 = streaks.len / pipes.len
+    let h: f32 = clamp(dt, 0.0f32, 0.05f32)
+    for i: u64 in 0..pipes.len {
+        let p: Pipe = pipes[i]
+        let half: f32 = p.height * 0.5f32
+        let gate: f32 = p.width * 0.5f32
+        p.due += p.rate * h
+        while p.due >= 1.0f32 {
+            p.due -= 1.0f32
+            let n: u64 = p.made.to_u64()
+            // Uneven, as real requests are; the count per second stays exact.
+            let s: Streak = Streak.default()
+            s.x = -20.0f32 - chance(n, 3u64) * p.speed * 0.12f32
+            s.home = chance(n, 11u64) * 1.7f32 - 0.85f32
+            s.y = half + s.home * half
+            s.live = 1.0f32
+            streaks[i * per + n % per] = s
+            p.made = if p.made >= 1000000.0f32 { (n % per + 1u64).to_f32() } else { p.made + 1.0f32 }
+        }
+        for k: u64 in 0..per {
+            let s: Streak = streaks[i * per + k]
+            if s.live > 0.0f32 {
+                let was: f32 = s.x
+                s.x += p.speed * h
+                if was < gate && s.x >= gate {
+                    s.heat = 1.0f32
+                    p.passed += 1.0f32
+                }
+                s.heat = toward(s.heat, 0.0f32, 3.2f32, h)
+                // The pipe narrows to the proxy and opens again behind it.
+                let off: f32 = clamp(std.f32.abs(s.x - gate) / (p.width * 0.2f32), 0.0f32, 1.0f32)
+                let open: f32 = 0.22f32 + 0.78f32 * off * off * (3.0f32 - 2.0f32 * off)
+                s.vy += ((half + s.home * half * open - s.y) * 160.0f32 - s.vy * 18.0f32) * h
+                if at.to_u64() == i {
+                    let dx: f32 = s.x - x
+                    let dy: f32 = s.y - y
+                    let d2: f32 = dx * dx + dy * dy
+                    if d2 < 1600.0f32 { s.vy += (if dy < 0.0f32 { -1.0f32 } else { 1.0f32 }) * (1600.0f32 - d2) * 3.0f32 * h }
+                }
+                s.y = clamp(s.y + s.vy * h, 3.0f32, p.height - 3.0f32)
+                if s.x > p.width + 40.0f32 { s.live = 0.0f32 }
+                streaks[i * per + k] = s
+            }
+        }
+        pipes[i] = p
+    }
+    0u32
+}
+
 /// Keep-alive anchor: a cdylib rooted at a function closes only over what that function calls.
 @export("harbor_root")
 pub fn root(flag: u32) -> u32 {
@@ -605,6 +670,9 @@ pub fn root(flag: u32) -> u32 {
         let tanks: [Tank; 1] = [Tank.default()]
         let columns: [Column; 1] = [Column.default()]
         let _ = pour(mut tanks, mut columns, 0u32, 0.0f32, 0.0f32)
+        let pipes: [Pipe; 1] = [Pipe.default()]
+        let streaks: [Streak; 1] = [Streak.default()]
+        let _ = rush(mut pipes, mut streaks, 0u32, 0.0f32, 0.0f32, 0.0f32)
     }
     ROOT_TAG
 }

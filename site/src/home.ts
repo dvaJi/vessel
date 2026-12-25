@@ -2,7 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { idleMemory } from "./comparison";
+import { idleMemory, proxyFigures } from "./comparison";
 import { gatesExhibit, plate, tryLine } from "./gates";
 import { ARROW_SVG, BLOOD_VERSION, GHCR_IMAGE, RELEASE_TAG, RELEASE_URL, REPO_URL, SITE_URL, UP_RIGHT_SVG, asset, esc, lockup, pageShell, stamp } from "./shared";
 
@@ -198,7 +198,7 @@ function trustBoundary(): string {
       </li>
       <li>
         <div class="rail-tag">Actuator</div>
-        <div class="rail-body"><h3>vessel daemon on your host</h3><p>Fixed-argv Docker Compose, curl probes, and Cloudflare API calls. SQLite with WAL, <code>synchronous=FULL</code>, and schema version 1.</p></div>
+        <div class="rail-body"><h3>vessel daemon on your host</h3><p>Fixed-argv Docker Compose, curl probes, and Cloudflare API calls. SQLite with WAL, <code>synchronous=FULL</code>, and schema version 2.</p></div>
       </li>
     </ol>
     <ul class="invariants">
@@ -239,6 +239,33 @@ function footprint(): string {
 </section>`;
 }
 
+/** Requests through two proxies, one streak each, slowed down 1,000 times. harbor.js runs it. */
+function speed(): string {
+  const { other, rows } = proxyFigures(), names = ["Vessel proxy", other];
+  const find = (start: string) => rows.find((r) => r.label.startsWith(start)) ?? (() => { throw new Error(`No proxy figure: ${start}`); })();
+  const rps = find("Requests per second"), most = Math.max(...rps.values);
+  const bar = (value: number, of: number, i: number) => `<svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="rush-bar${i === 0 ? " is-vessel" : ""}" width="${((value / of) * 100).toFixed(1)}" height="10"/></svg>`;
+  const pipes = rps.values.map((v, i) => `<div class="pipe${i === 0 ? " pipe-vessel" : ""}" data-rps="${v}"><p><strong>${v.toLocaleString("en-US")}</strong> requests a second <span>${esc(names[i])}</span></p><div class="pipe-bore">${bar(v, most, i)}<i aria-hidden="true"></i></div><p class="pipe-count" aria-hidden="true" hidden><span data-passed>0</span> passed since you got here, in slow motion</p></div>`).join("");
+  const costs: Array<[string, string]> = [["Processor time per request", "Processor time per request"], ["Time added", "Time added to one request"], ["Memory", "Memory after the load"]];
+  const cost = costs.map(([start, title]) => {
+    const r = find(start), top = Math.max(...r.values);
+    return `<div class="cost"><h3>${title}</h3><dl>${r.values.map((v, i) => `<div><dt>${esc(names[i])}</dt><dd>${bar(v, top, i)}<span>${esc(i === 0 ? r.vessel : r.other)}</span></dd></div>`).join("")}</dl></div>`;
+  }).join("");
+  return `<section class="band" id="speed">
+  <div class="rail-copy">
+    <h2>${(rps.values[0] / rps.values[1]).toFixed(1)} times the requests of Caddy, for a sixth of the processor time each</h2>
+    <p>The optional Vessel proxy moves traffic to a new release without dropping a request. It is written in Blood and is part of the same binary.</p>
+    <a class="rail-link" href="/docs/deployment.html#updates-without-a-gap">Updates without a gap ${ARROW_SVG}</a>
+  </div>
+  <div class="stage">
+    ${tryLine("Every streak is one request, slowed down 1,000 times. The line in the middle is the proxy.", "Put your pointer in the stream.")}
+    <div class="rush" data-exhibit="rush" role="group" aria-label="Requests per second through two proxies, drawn to scale"><canvas aria-hidden="true"></canvas>${pipes}</div>
+    <div class="costs" role="group" aria-label="What one request costs. Shorter is better">${cost}</div>
+    <p class="tanks-note">An estimate from one laptop: the same app behind both, 32 connections, a very short answer, and the load from the same machine. A real app will be the slower part. ${esc(other)} ran with its default settings and does far more, such as HTTPS and HTTP/2. <a href="/docs/deployment.html#ingress-and-proxy-choice">How we compared them</a>.</p>
+  </div>
+</section>`;
+}
+
 function proof(): string {
   return `<section class="band" id="proof">
   <div class="rail-copy">
@@ -252,7 +279,7 @@ function proof(): string {
         <thead><tr><th scope="col">Check</th><th scope="col">Where</th><th scope="col">Result</th></tr></thead>
         <tbody>
           <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
-          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("55/55")} with background jobs and <code>vessel ui</code></td></tr>
+          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("74/74")} with background jobs, <code>vessel ui</code> and the proxy</td></tr>
           <tr><th scope="row">CI end to end</th><td>GitHub Actions, Ubuntu 24.04</td><td>${stamp("pass")} daemon socket, RPC, audit, secrets sync, sshd forced command, Docker build</td></tr>
           <tr><th scope="row">Release</th><td>GitHub and GHCR</td><td>${stamp("shipped")} x86-64 and ARM64 binaries, multi-arch image</td></tr>
           <tr><th scope="row">Real host, ${RELEASE_TAG}</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>
@@ -321,6 +348,7 @@ ${hero()}
 <div class="shell">
 ${deploy()}
 ${footprint()}
+${speed()}
 ${howItMoves()}
 ${trustBoundary()}
 ${proof()}
