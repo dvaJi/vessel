@@ -156,18 +156,22 @@ priv fn step_error(res: vessel.exec.RunResult) -> str {
 pub const READINESS_ATTEMPTS: u64 = 10u64
 pub const READINESS_DELAY_MS: i64 = 500i64
 
-/// Probes `readiness` on loopback port `port` until it answers or attempts run out.
+/// Probes `readiness` on loopback port `port` until it answers. Gives up after READINESS_ATTEMPTS,
+/// or later when the workload asks for more time with `timeout_s`.
 /// Returns the retry count used on success, or None when the probe never became ready.
-pub fn wait_ready(port: u64, readiness: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<u64> needs { std.sys.Clock } {
+pub fn wait_ready(port: u64, readiness: str, timeout_s: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<u64> needs { std.sys.Clock } {
     if readiness.len() == 0u64 || port == 0u64 { return Option.None }
     let attempt: u64 = 0u64
-    while attempt < vessel.deploy.READINESS_ATTEMPTS {
+    let deadline: i64 = vessel.store.now_ns() + timeout_s.to_i64() * 1_000_000_000i64
+    // Counted as well as timed, so the wait also ends when the clock is set back.
+    let most: u64 = if timeout_s * 2u64 > vessel.deploy.READINESS_ATTEMPTS { timeout_s * 2u64 } else { vessel.deploy.READINESS_ATTEMPTS }
+    while attempt < vessel.deploy.READINESS_ATTEMPTS || (attempt < most && vessel.store.now_ns() < deadline) {
         let probe_res: vessel.exec.RunResult = run(vessel.exec.probe(port, readiness.clone()))
         if probe_res.ok {
             return Option.Some(attempt)
         }
         attempt = attempt + 1u64
-        if attempt < vessel.deploy.READINESS_ATTEMPTS {
+        if attempt < most {
             std.sys.Clock.sleep(std.time.millis(vessel.deploy.READINESS_DELAY_MS))
         }
     }
@@ -350,7 +354,7 @@ priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -
 
     if failed_stage.len() == 0u64 && spec.readiness.len() > 0u64 && vessel.compose.host_port(spec.clone()) > 0u64 {
         let port: u64 = vessel.compose.host_port(spec.clone())
-        match vessel.deploy.wait_ready(port, spec.readiness.clone(), run) {
+        match vessel.deploy.wait_ready(port, spec.readiness.clone(), spec.readiness_timeout, run) {
             Option.Some(retries) => output.push_str("readiness: ok after ${retries} retries\n"),
             Option.None => {
                 failed_stage = "readiness"
@@ -495,7 +499,7 @@ priv fn execute_rollback(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec)
     }
     if failed_stage.len() == 0u64 && spec.readiness.len() > 0u64 && vessel.compose.host_port(spec.clone()) > 0u64 {
         let port: u64 = vessel.compose.host_port(spec.clone())
-        match vessel.deploy.wait_ready(port, spec.readiness.clone(), run) {
+        match vessel.deploy.wait_ready(port, spec.readiness.clone(), spec.readiness_timeout, run) {
             Option.Some(retries) => output.push_str("readiness: ok after ${retries} retries\n"),
             Option.None => {
                 failed_stage = "readiness"

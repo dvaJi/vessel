@@ -13,6 +13,7 @@ const DOC_IDS = [
   "index",
   "architecture",
   "manifest",
+  "apps",
   "cli",
   "daemon-rpc",
   "deployment",

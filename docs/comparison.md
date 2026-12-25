@@ -16,7 +16,8 @@ As of 24 December 2026. **Choose one of the other three if you want a finished p
 | Digest required in production | yes | not checked | not checked | not checked |
 | Plan, then apply, for routes | yes | not checked | not checked | not checked |
 | Domains and certificates | Cloudflare Access and DNS; tunnel set up by hand | built-in proxy, automatic | Traefik, automatic | Traefik or Caddy, automatic |
-| Databases and ready-made apps | no | yes | yes | yes |
+| Ready-made apps | 6 templates, from the command line | yes | yes | yes |
+| Managed databases | no | yes | yes | yes |
 | Database backups to S3 | no, Restic runbook | yes | yes | yes |
 | Several servers | one daemon per host, no central panel | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
 | Who may do what | 5 fixed roles, by OS user | people, roles, API keys | owner, admin, member; custom roles are Enterprise | teams with roles |
@@ -48,4 +49,4 @@ Something wrong or out of date? Please open an issue.
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

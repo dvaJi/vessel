@@ -42,6 +42,12 @@ pub fn yaml_quote(s: str) -> str {
     out.to_str() ?? "\"\""
 }
 
+/// Quotes a value that must reach the container unchanged: Compose would replace `$NAME` itself.
+pub fn yaml_literal(s: str) -> str {
+    // `$$` is one dollar sign in a Blood string, so this doubles each of them.
+    vessel.compose.yaml_quote(s.replace("$$", "$$$$"))
+}
+
 pub fn render(p: vessel.compose.ComposeParams) -> str {
     let w: vessel.model.WorkloadSpec = p.workload.clone()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -71,6 +77,18 @@ pub fn render(p: vessel.compose.ComposeParams) -> str {
     out.push_str("      vessel.environment: ${q_env}\n")
     out.push_str("      vessel.workload: ${q_workload}\n")
     out.push_str("      vessel.release: ${q_release}\n")
+    if w.command.len() > 0u64 {
+        out.push_str("    command:\n")
+        for c in w.command.clone() {
+            out.push_str("      - ${vessel.compose.yaml_literal(c.clone())}\n")
+        }
+    }
+    if w.env.len() > 0u64 {
+        out.push_str("    environment:\n")
+        for e in w.env.clone() {
+            out.push_str("      ${e.name}: ${vessel.compose.yaml_literal(e.value.clone())}\n")
+        }
+    }
     if w.memory.len() > 0u64 {
         let q_memory: str = vessel.compose.yaml_quote(w.memory.clone())
         out.push_str("    mem_limit: ${q_memory}\n")

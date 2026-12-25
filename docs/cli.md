@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -23,6 +23,7 @@
 | `zone add` | Register a Cloudflare zone in the inventory | no | local only |
 | `fleet status` | Probe servers from the inventory via `ssh` | no | observer+ (`fleet.status`) |
 | `status` | Control DB counters | yes | observer+ |
+| `app list` / `app new` | List the [ready-made apps](apps.md), or write a manifest for one | no | local only |
 | `plan` | Validate a manifest + inventory, store a plan | yes | deployment_agent (non-prod), edge_operator, administrator |
 | `apply` | Apply a stored plan (routes + placements) | yes | edge_operator, administrator |
 | `routes list` | Show route records | yes | observer+ |
@@ -63,6 +64,18 @@ Prints the inventory JSON as-is (empty inventory if the file does not exist).
 ### `vessel zone add NAME [--account ID] [--inventory PATH]`
 
 Registers or updates a zone in the inventory; `NAME` must be a lowercase hostname (`valid_hostname`). Prints the inventory. The inventory JSON also accepts optional `zone_id` on zones and `tunnel_id` on servers for the Cloudflare provider (edit those fields directly; see [Manifests and Compose](manifest.md#inventory)).
+
+### `vessel app list`
+
+Prints `{"apps":[{"name","title","version","about","suggested_exposure","host_port","secrets","notes"}]}`.
+
+### `vessel app new NAME --server ALIAS --host HOSTNAME --exposure public|access [--project NAME] [--env ENV] [--port N] [--file PATH]`
+
+Writes a manifest for a [ready-made app](apps.md) and prints `{"app","version","file","steps","notes","manifest"}`. `steps` are the shell commands that bring the app up, in order. Nothing is planned, deployed or sent anywhere.
+
+- `--project` defaults to the app's name, `--env` to `production`, `--port` to the app's own port on `127.0.0.1`, `--file` to `<project>.json`.
+- An existing file is never replaced (`conflict`). An unknown `NAME` is `not_found` and lists the available ones.
+- The server and the zone are checked by `vessel plan`, not here.
 
 ### `vessel fleet status [--inventory PATH]`
 
@@ -228,15 +241,17 @@ Prints usage text (no database touched).
 | `--db PATH` | all DB commands, `daemon` | SQLite control DB path (default `.vessel/vessel.db`) |
 | `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
 | `--state-dir DIR` | `deploy`, `rollback`, `daemon` | release Compose file root (default `.vessel/data`) |
-| `--server ALIAS` | `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list` | server alias / destination |
-| `--project NAME` | `deploy`, `rollback`, `logs`, `history`, `routes list` | project disambiguation / filter |
-| `--env ENV` | `deploy`, `rollback`, `logs`, `history` | environment (default `production`) |
+| `--server ALIAS` | `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list` | server alias / destination |
+| `--project NAME` | `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list` | project name / disambiguation / filter |
+| `--env ENV` | `app new`, `deploy`, `rollback`, `logs`, `history` | environment (default `production`) |
 | `--image IMAGE` | `deploy` | image reference (`name@sha256:...` required for production) |
 | `--ssh HOST` | `server add` | SSH destination hostname |
 | `--arch amd64\|arm64` | `server add` | server architecture (default `amd64`) |
 | `--labels a,b` | `server add` | comma-separated labels |
 | `--account ID` | `zone add` | Cloudflare account identifier (syndicated into plan metadata) |
-| `--file PATH` | `plan`, `secrets sync` | manifest JSON path (required) |
+| `--file PATH` | `app new`, `plan`, `secrets sync` | manifest JSON path (required, except for `app new`) |
+| `--host HOSTNAME` | `app new` | public hostname of the app (required) |
+| `--exposure public\|access` | `app new` | exposure of its route (required) |
 | `--source DIR` | `secrets sync` | directory containing `<project>/<environment>/<NAME>.sops.yaml` (required) |
 | `--base DIR` | `secrets sync` | decrypted secret output root (default `/etc/vessel/secrets`) |
 | `--provider memory\|cloudflare` | `apply`, `daemon` | edge provider (default `memory`) |
@@ -247,7 +262,7 @@ Prints usage text (no database touched).
 | `--idempotency-key KEY` | `deploy`, `rollback` | replay-safe key bound to payload hash |
 | `--request-id ID` | `deploy`, `rollback` | stored with the job for correlation |
 | `--role ROLE` / `--uid UID` | `principal add` | principal role and local uid |
-| `--port N` | `ui` | port on `127.0.0.1` (default `7780`) |
+| `--port N` | `ui`, `app new` | port on `127.0.0.1` (default `7780` for `ui`, the app's own for `app new`) |
 | `--socket PATH` | `rpc`, `ui`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
 | `--json` | all | accepted no-op (output is always JSON) |
 

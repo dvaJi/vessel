@@ -17,6 +17,7 @@ Start at the documentation index: **[docs/index.md](docs/index.md)**.
 | [Architecture](docs/architecture.md) | Components, data model (schema versioning/durability), states, plan/apply/deploy/rollback lifecycles, trust boundaries, edge providers, design decisions, MVP boundaries |
 | [CLI reference](docs/cli.md) | Every command/flag/default, JSON response shapes, exit codes, idempotency, dry-run, provider flags, `secrets sync`, `audit list` |
 | [Manifests and Compose](docs/manifest.md) | Inventory and manifest JSON schemas (incl. Cloudflare ids), validation rules, generated Compose, secrets layout, plan metadata/hashing |
+| [Ready-made apps](docs/apps.md) | n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates |
 | [Daemon and RPC](docs/daemon-rpc.md) | Socket daemon, peer-uid identity, roles, protocol, all RPC ops (incl. `audit.list`), timeouts, `vessel rpc` bridge, systemd/sshd wiring |
 | [Web page](docs/ui.md) | `vessel ui`: what it shows, who may see it, remote hosts |
 | [Comparison](docs/comparison.md) | Vessel next to Gocker, Dokploy and Coolify, with sources |
@@ -32,6 +33,7 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 - **Single native binary, multiple modes:** local CLI, `vessel rpc` (stdio → Unix socket bridge, no DB), `vessel daemon` (per-host control plane).
 - **Fleet inventory & explicit placement:** `vessel-inventory.json` servers/zones; manifests validated against zones, exposure rules, duplicate hosts/ports, arches and protected/public alias conflicts; plans carry a generation, hash and expiry.
 - **Route reconciliation:** `apply` executes ordered provider steps (`ensure_access` → `ensure_route` → `ensure_dns`) with compensation and `access_only` protection records. Providers: `memory` (default deterministic test provider) and `cloudflare` (fixed-argv `curl` adapter for Access apps/policies + proxied DNS CNAMEs; cloudflared tunnel ingress mappings are pre-provisioned).
+- **Ready-made apps:** `vessel app new` writes a manifest for n8n, Uptime Kuma, Umami, Grafana, Vaultwarden or Forgejo, pinned by version and digest, and prints the steps to run it.
 - **Docker Compose deploys:** deterministic Compose files (loopback-only ports, labels, secrets by file reference, project network), pull → up -d → readiness probe, idempotency keys, previous-release compensation, rollback with dry-run, job logs and release history via SQLite (`sql`/`sql.sqlite` over pure-Blood `bsqlite`). Job output scrubs referenced secret-file values before persistence.
 - **Agent identity & roles:** RPC principals resolved from Unix peer uid in the `principals` table; roles `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator` with environment and digest restrictions. RPC authorization is checked before payload parsing; audit events export via `vessel audit list` / RPC `audit.list` (administrator only).
 - **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 1`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
@@ -50,7 +52,8 @@ Vessel is a pre-alpha MVP for agents and CI that deploy ready-made images. The o
 | Web page | read-only | full panel | full panel | full panel |
 | Builds from Git, previews | no | yes | yes | yes |
 | Domains and certificates | Cloudflare Access and DNS | built in | Traefik | Traefik or Caddy |
-| Databases, ready-made apps | no | yes | yes | yes |
+| Ready-made apps | 6 templates | yes | yes | yes |
+| Managed databases | no | yes | yes | yes |
 | Update without a gap | no | yes, without volumes | with a Swarm health check | rolling, not for Compose |
 | Rollback | yes | yes | yes | yes |
 | Several servers | a daemon per host | one panel | one panel | one panel |

@@ -8,6 +8,7 @@ const DOC_SUMMARIES: Record<string, string> = {
   architecture: "Components, data model, states, lifecycles, trust boundaries, edge providers and design decisions.",
   cli: "Every local command, flag, JSON shape and exit code, plus secrets sync, audit list and provider options.",
   manifest: "Inventory and manifest schemas, validation rules, generated Compose and Cloudflare provider metadata.",
+  apps: "Ready-made n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates.",
   "daemon-rpc": "Daemon socket lifecycle, peer-uid identity, role matrix, NDJSON protocol and every RPC op.",
   ui: "vessel ui: read-only loopback web page as a daemon socket client, access checks and limits.",
   deployment: "Host prerequisites, CI and release workflows, Docker image, systemd and sshd recipe, Cloudflare provider, secrets, backups and ingress choice.",
@@ -99,7 +100,7 @@ Ask the human before running installers or changing a host if your harness requi
 
 1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 1\`.
 2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. For the Cloudflare provider, the inventory JSON also carries \`zones[].zone_id\` and \`servers[].tunnel_id\`.
-3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload.
+3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload. For n8n, Uptime Kuma, Umami, Grafana, Vaultwarden or Forgejo, \`vessel app new NAME --server ALIAS --host HOSTNAME --exposure public|access\` writes the manifest and prints the steps.
 4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states.
 5. Deploy: \`vessel deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV]\`. Production requires an immutable \`@sha256:\` digest. Use idempotency keys for retries.
 6. Verify: \`vessel job get ID\`, \`vessel history WORKLOAD --server ALIAS\`, \`vessel routes list\`, \`vessel logs WORKLOAD --server ALIAS\`. Audit via RPC \`audit.list\` or local \`vessel audit list\` (administrator only).

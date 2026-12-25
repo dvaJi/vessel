@@ -1,6 +1,6 @@
 # Architecture
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is a lightweight, agent-native deployment platform written in Blood. One native binary provides a local CLI, a bridge mode (`vessel rpc`) and a per-host daemon mode (`vessel daemon`); each daemon owns its local state in SQLite and executes deployments with fixed-argv Docker Compose calls. The proposal background is [Vessel-Architecture.md](../Vessel-Architecture.md); the evidence and trade-offs behind these choices are in [Vessel-Design-Review.md](../Vessel-Design-Review.md).
 
