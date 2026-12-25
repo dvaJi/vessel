@@ -22,6 +22,19 @@ const MIME: Record<string, string> = {
   ".sh": "text/x-shellscript; charset=utf-8",
 };
 
+/** The site-wide block of public/_headers, so a CSP violation shows up here and not in production. */
+function productionHeaders(): Record<string, string> {
+  const out: Record<string, string> = {};
+  let inside = false;
+  for (const line of readFileSync(join(SITE, "public", "_headers"), "utf8").split(/\r?\n/)) {
+    if (!line.startsWith(" ")) { inside = line.trim() === "/*"; continue; }
+    const at = line.indexOf(":");
+    if (inside && at > 0) out[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
+  }
+  return out;
+}
+const SITE_HEADERS = productionHeaders();
+
 function isFile(path: string): boolean {
   try {
     return statSync(path).isFile();
@@ -56,13 +69,13 @@ const server = Bun.serve({
       const notFound = join(DIST, "404.html");
       return new Response(existsSync(notFound) ? readFileSync(notFound) : "Not found", {
         status: 404,
-        headers: { "content-type": "text/html; charset=utf-8" },
+        headers: { ...SITE_HEADERS, "content-type": "text/html; charset=utf-8" },
       });
     }
     const ext = file.slice(file.lastIndexOf("."));
     const headers: Record<string, string> = {
       "content-type": MIME[ext] ?? "application/octet-stream",
-      "x-content-type-options": "nosniff",
+      ...SITE_HEADERS,
     };
     if ([".html", ".md", ".txt", ".css", ".js", ".json"].includes(ext)) headers["cache-control"] = "no-cache";
     else headers["cache-control"] = "public, max-age=300";

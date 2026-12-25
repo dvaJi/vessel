@@ -37,7 +37,9 @@
     }
   }
 
-  function markCopied(button, label = "Copied") {
+  function markCopied(source, label = "Copied") {
+    // A command box is one big button: only its hint changes.
+    const button = (source.dataset.copyLabel && source.querySelector(source.dataset.copyLabel)) || source;
     const original = button.dataset.originalLabel || button.textContent || "Copy";
     button.dataset.originalLabel = original;
     button.textContent = label;
@@ -112,6 +114,37 @@
       }
     });
     pre.appendChild(button);
+  }
+
+  // ── tabs ──────────────────────────────────────────────────────────────────
+  // Every panel is on the page. With script, a row of tabs shows one at a time.
+
+  for (const list of document.querySelectorAll("[data-tabs]")) {
+    const tabs = [...list.querySelectorAll("[role=tab]")];
+    const panels = tabs.map((tab) => document.getElementById(tab.getAttribute("aria-controls") || ""));
+    const select = (index, focus) => {
+      tabs.forEach((tab, i) => {
+        tab.setAttribute("aria-selected", String(i === index));
+        tab.tabIndex = i === index ? 0 : -1;
+        // Tabs that share a panel (the roles) leave it showing.
+        if (panels[i] && panels[i] !== panels[index]) panels[i].hidden = true;
+      });
+      if (panels[index]) panels[index].hidden = false;
+      if (focus) tabs[index].focus();
+    };
+    tabs.forEach((tab, i) => tab.addEventListener("click", () => select(i, false)));
+    list.addEventListener("keydown", (event) => {
+      const now = tabs.indexOf(document.activeElement);
+      if (now < 0) return;
+      const next = { ArrowRight: now + 1, ArrowLeft: now - 1, Home: 0, End: tabs.length - 1 }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      const index = (next + tabs.length) % tabs.length;
+      select(index, true);
+      tabs[index].click();
+    });
+    list.hidden = false;
+    select(Math.max(0, tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true")), false);
   }
 
   // ── docs filter ───────────────────────────────────────────────────────────
@@ -431,6 +464,9 @@
     currentState = state;
     el.simState.dataset.state = STATE_LABELS[state] || "planned";
     el.simState.textContent = (STATE_LABELS[state] || "planned").replace("_", " ");
+    // harbor.js moves the ship's cargo to match.
+    document.documentElement.dataset.vesselState = String(state);
+    document.dispatchEvent(new CustomEvent("vessel:state", { detail: state }));
   }
 
   function logIdle() {
@@ -498,14 +534,14 @@
     setStateLabel(nextApply);
     setTrack(null, "applied");
     logLine("apply", `vessel apply --plan 1 · generation 2 · route ${input.host} active`);
-    await wait(320);
+    await wait(1100);
 
     if (busy === false) return;
     const nextDeploy = sim.step(currentState, EVENTS.DEPLOY);
     setStateLabel(nextDeploy);
     setTrack(null, "deploying");
     logLine("deploy", `pull ok · up ok · probing http://127.0.0.1:${input.port}/health`);
-    await wait(480);
+    await wait(1900);
 
     if (busy === false) return;
     if (el.simFail.checked) {

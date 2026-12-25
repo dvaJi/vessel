@@ -6,151 +6,22 @@
 <title>Vessel site design system</title>
 <link rel="stylesheet" href="../../site/src/styles.css" />
 <style>
-  /* Preview layout only. All colors, fonts, spacing and components read the site's real tokens/classes. */
-  .ds-top { background: var(--petrol); color: var(--cream); border-bottom: 1px solid var(--rule-dark); }
-  .ds-top-inner { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 16px; padding-block: 36px; }
-  .ds-top h1 { font-family: var(--font-display); font-weight: 500; font-size: clamp(2rem, 4vw, 3.2rem); line-height: 1; margin-top: 8px; }
-  .ds-top .ds-meta { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--cream-2); line-height: 1.7; text-align: right; }
-  .ds-wrap { padding-block: 36px 72px; display: grid; gap: 36px; }
-  .ds-panel { border-top: 1.5px solid var(--ink); padding-top: 14px; }
-  .ds-panel h2 { font-family: var(--font-display); font-weight: 500; font-size: 1.7rem; margin: 4px 0 16px; }
-  .ds-swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
-  .ds-swatch { border: 1px solid var(--rule-strong); border-radius: var(--radius-control); overflow: hidden; background: var(--paper-bright); }
-  .ds-chip { height: 56px; display: flex; align-items: flex-end; padding: 6px 8px; font-family: var(--font-mono); font-size: 9px; border-bottom: 1px solid var(--rule); }
-  .ds-chip.light { color: var(--ink); }
-  .ds-chip.dark { color: var(--cream); }
-  .ds-swatch dl { padding: 7px 9px 9px; display: grid; gap: 2px; font-family: var(--font-mono); font-size: 9px; line-height: 1.5; }
-  .ds-swatch dt { font-weight: 600; font-size: 10px; color: var(--ink); }
-  .ds-swatch dd { color: var(--ink-2); }
-  .ds-swatch .role { font-family: var(--font-sans); font-size: 12px; line-height: 1.4; color: var(--ink-2); margin-top: 4px; }
-  .ds-types { display: grid; gap: 20px; }
-  .ds-type-display { font-family: var(--font-display); font-weight: 500; font-size: clamp(2.4rem, 4.6vw, 3.6rem); line-height: 0.98; letter-spacing: -0.022em; }
-  .ds-type-display em { color: var(--signal-deep); }
-  .ds-type-sans { font-family: var(--font-sans); font-size: 16px; line-height: 1.65; max-width: 60ch; color: var(--ink-2); }
-  .ds-type-mono { font-family: var(--font-mono); font-size: 11.5px; line-height: 1.7; }
-  .ds-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
-  .ds-dark { background: var(--petrol); color: var(--cream); padding: 18px; border-radius: var(--radius-sheet); }
-  .ds-dark .button-primary { background: var(--cream); border-color: var(--cream); color: var(--petrol); }
-  .ds-dark .button-quiet { color: var(--cream); border-color: var(--rule-dark-strong); }
-  .ds-spaces { display: grid; gap: 8px; }
-  .ds-space { display: grid; grid-template-columns: 120px minmax(0, 1fr) 54px; gap: 12px; align-items: center; font-family: var(--font-mono); font-size: 10px; color: var(--ink-2); border-bottom: 1px solid var(--rule); padding-bottom: 6px; }
-  .ds-bar { height: 8px; background: var(--signal-deep); min-width: 4px; }
-  .ds-radii { display: flex; flex-wrap: wrap; gap: 16px; }
-  .ds-radius { display: flex; flex-direction: column; gap: 6px; font-family: var(--font-mono); font-size: 9px; color: var(--ink-2); }
-  .ds-radius span.box { width: 84px; height: 48px; background: var(--ink); color: var(--cream); display: inline-flex; align-items: center; justify-content: center; font-size: 9px; }
-  .ds-notes { font-size: 13px; line-height: 1.6; color: var(--ink-2); max-width: 74ch; }
-  .ds-notes code { font-size: 0.86em; background: rgba(17, 28, 25, 0.08); padding: 1px 4px; border-radius: 2px; }
-  .ds-footer { border-top: 1px solid var(--rule); padding-top: 14px; font-family: var(--font-mono); font-size: 9.5px; color: var(--ink-3); }
-  @media (max-width: 620px) { .ds-space { grid-template-columns: 96px minmax(0, 1fr) 44px; } .ds-top .ds-meta { text-align: left; } }
+  .swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
+  .swatches i { display: block; height: 64px; border: 1px solid var(--line); margin-bottom: 6px; }
 </style>
 </head>
-<body class="page">
-<header class="ds-top">
-  <div class="shell ds-top-inner">
-    <div>
-      <p class="mono-label" style="color: var(--cream-2);">VESSEL / DESIGN SYSTEM</p>
-      <h1>Harbor dispatch ledger</h1>
-    </div>
-    <div class="ds-meta">Source: site/src/styles.css<br/>Preview: 24 · 12 · 2026<br/><a href="https://vesselops.dev" style="color: var(--cream);">vesselops.dev</a></div>
-  </div>
-</header>
-<main class="shell ds-wrap">
-  <section class="ds-panel">
-    <p class="mono-label">TOKENS / COLOR</p>
-    <h2>Warm paper, deep petrol, one buoy-orange signal</h2>
-    <div class="ds-swatches">
-      <div class="ds-swatch"><div class="ds-chip light" style="background: var(--paper);">--paper</div><dl><dt>#f3ecdd</dt><dd>oklch(94.5% 0.021 85.9)</dd><dd class="role">Default page background</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip light" style="background: var(--paper-bright);">--paper-bright</div><dl><dt>#fbf7ee</dt><dd>oklch(97.7% 0.013 86.8)</dd><dd class="role">Plan console sheet, inputs</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip light" style="background: var(--paper-deep);">--paper-deep</div><dl><dt>#e9dfc9</dt><dd>oklch(90.6% 0.031 86.5)</dd><dd class="role">Proof band, hover fill, sim log</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--ink);">--ink</div><dl><dt>#111c19</dt><dd>oklch(21.5% 0.017 175.9)</dd><dd class="role">Primary text and code surfaces</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--ink-2);">--ink-2</div><dl><dt>#31433d</dt><dd>oklch(36.5% 0.025 172.4)</dd><dd class="role">Secondary text and lede copy</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--ink-3);">--ink-3</div><dl><dt>#56665f</dt><dd>oklch(49.5% 0.022 167.2)</dd><dd class="role">Muted labels and placeholders</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--petrol);">--petrol</div><dl><dt>#0c211e</dt><dd>oklch(22.9% 0.028 183.5)</dd><dd class="role">Header, hero, boundary, install bands</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--petrol-2);">--petrol-2</div><dl><dt>#12302b</dt><dd>oklch(28.4% 0.037 181.2)</dd><dd class="role">Mobile navigation sheet</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--cream); color: var(--ink);">--cream</div><dl><dt>#f6eedc</dt><dd>oklch(95.1% 0.025 86.9)</dd><dd class="role">Primary text on petrol</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--cream-2); color: var(--ink);">--cream-2</div><dl><dt>#c3d1c4</dt><dd>oklch(84.6% 0.023 147.4)</dd><dd class="role">Secondary text on petrol</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip light" style="background: var(--signal);">--signal</div><dl><dt>#e5572e</dt><dd>oklch(63.9% 0.185 36.4)</dd><dd class="role">Selection, focus outline</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--signal-on-dark); color: var(--petrol);">--signal-on-dark</div><dl><dt>#ff7a55</dt><dd>oklch(72.8% 0.171 36.5)</dd><dd class="role">Display italics and tags on petrol</dd></dl></div>
-      <div class="ds-swatch"><div class="ds-chip dark" style="background: var(--signal-deep);">--signal-deep</div><dl><dt>#a3371b</dt><dd>oklch(49.0% 0.148 35.2)</dd><dd class="role">Errors, failed checks, stamps</dd></dl></div>
-    </div>
-  </section>
-
-  <section class="ds-panel">
-    <p class="mono-label">TOKENS / TYPE</p>
-    <h2>Newsreader display, Familjen Grotesk prose, JetBrains Mono data</h2>
-    <div class="ds-types">
-      <p class="ds-type-display">Small enough to read.<br/><em>Strict enough for agents.</em></p>
-      <p class="ds-type-sans">Vessel is one native binary that turns an agent's intent into a checked plan, an ordered edge change, and a deploy you can undo. The database, the Docker calls, and the Cloudflare token stay on your machine.</p>
-      <p class="ds-type-mono">$ vessel plan --file vessel.json<br/>hash: 18042940854029347553 · generation 1 · 4 checks passed in Blood WASM</p>
-    </div>
-  </section>
-
-  <section class="ds-panel">
-    <p class="mono-label">TOKENS / SPACING + RADIUS</p>
-    <h2>1 / 4 / 9 rhythm, mixed radii by role</h2>
-    <div class="ds-spaces">
-      <div class="ds-space"><span>--space-4</span><span class="ds-bar" style="width: var(--space-4);"></span><span>16px</span></div>
-      <div class="ds-space"><span>--space-4-5</span><span class="ds-bar" style="width: var(--space-4-5);"></span><span>24px</span></div>
-      <div class="ds-space"><span>--space-5</span><span class="ds-bar" style="width: var(--space-5);"></span><span>36px</span></div>
-      <div class="ds-space"><span>--space-6</span><span class="ds-bar" style="width: var(--space-6);"></span><span>48px</span></div>
-      <div class="ds-space"><span>--space-7</span><span class="ds-bar" style="width: var(--space-7);"></span><span>72px</span></div>
-      <div class="ds-space"><span>--space-8</span><span class="ds-bar" style="width: var(--space-8);"></span><span>108px</span></div>
-    </div>
-    <div class="ds-radii" style="margin-top: 18px;">
-      <div class="ds-radius"><span class="box" style="border-radius: var(--radius-sheet);">sheet 5px</span><span>--radius-sheet</span></div>
-      <div class="ds-radius"><span class="box" style="border-radius: var(--radius-control);">control 3px</span><span>--radius-control</span></div>
-      <div class="ds-radius"><span class="box" style="border-radius: var(--radius-none);">none 0px</span><span>--radius-none</span></div>
-    </div>
-    <p class="ds-notes" style="margin-top: 14px;">Focus ring: <code>:focus-visible</code> → <code>3px solid var(--signal)</code>, offset 3px. Shadows are flat hard offsets only: console sheet <code>12px 12px 0 rgba(0,0,0,0.26)</code>, proof badge <code>2px 2px 0 var(--signal-deep)</code>.</p>
-  </section>
-
-  <section class="ds-panel">
-    <p class="mono-label">COMPONENTS / CONTROLS</p>
-    <h2>Buttons, state chips and code surfaces</h2>
-    <div class="ds-row">
-      <a class="button button-primary" href="#buttons">Primary action</a>
-      <a class="button button-quiet" href="#buttons">Quiet secondary</a>
-      <button class="button button-small button-primary" type="button">Small</button>
-      <button class="button button-small" type="button" disabled>Disabled</button>
-      <button class="button button-text" type="button">Reset</button>
-    </div>
-    <div class="ds-dark ds-row" style="margin-top: 18px;">
-      <a class="button button-primary" href="#buttons">Primary on petrol</a>
-      <a class="button button-quiet" href="#buttons">Quiet on petrol</a>
-    </div>
-    <div class="ds-row" style="margin-top: 18px;">
-      <span class="check check-ok"><span class="check-mark">✓</span><span>slug ok</span></span>
-      <span class="check check-ok"><span class="check-mark">✓</span><span>host ok</span></span>
-      <span class="check check-bad"><span class="check-mark">!</span><span>digest fix</span></span>
-      <span class="state-tag" data-state="planned">planned</span>
-      <span class="state-tag" data-state="ready">ready</span>
-      <span class="state-tag" data-state="failed">failed</span>
-      <span class="ok">pass</span>
-    </div>
-    <div class="ds-row" style="margin-top: 18px; align-items: stretch;">
-      <figure class="code-shell" style="flex: 1 1 320px;">
-        <figcaption class="code-label">terminal / plan receipt</figcaption>
-        <pre class="code-block"><code>$ vessel plan --file vessel.json
-{ "plan_id": 4, "generation": 1,
-  "actions": ["placement", "route"] }</code></pre>
-      </figure>
-      <div style="flex: 1 1 240px; max-width: 360px;">
-        <div class="console" style="box-shadow: none; margin: 0;">
-          <div class="console-top" style="margin-bottom: 0; padding-bottom: 12px;">
-            <div><p class="mono-label">VESSEL PLAN CONSOLE</p><h2 style="font-size: 1.25rem;">A plan an agent can hand over.</h2></div>
-            <span class="wasm-chip" data-state="live"><span class="chip-dot"></span><span>BLOOD → WASM</span></span>
-          </div>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="ds-panel">
-    <p class="mono-label">GUARDRAILS</p>
-    <h2>What this system refuses</h2>
-    <p class="ds-notes">No purple or cyan gradients, no glassmorphism or backdrop blur, no neon glow, no hacker-monochrome page, no feature-tile grid, no pill buttons, no uniform radius, no floating stat cards, no stock imagery or emoji, no external runtime scripts or trackers. State is never color alone. Motion is limited to 140ms hover transfers and the explicit simulated deploy steps, with reduced-motion honored. See <code>.commandcode/design/design-system.md</code> for the full token contract and not-yet-tokenized inventory.</p>
-  </section>
+<body>
+<main class="shell">
+  <section class="band"><div class="rail-copy"><h2>Colour</h2></div><div class="stage swatches">
+    <p><i style="background: var(--ground)"></i>ground</p><p><i style="background: var(--raised)"></i>raised</p><p><i style="background: var(--line)"></i>line</p><p><i style="background: var(--line-soft)"></i>line-soft</p>
+    <p><i style="background: var(--paper)"></i>paper</p><p><i style="background: var(--ink-2)"></i>ink-2</p><p><i style="background: var(--ink-3)"></i>ink-3</p><p><i style="background: var(--red)"></i>red</p><p><i style="background: var(--red-text)"></i>red-text</p><p><i style="background: var(--sand)"></i>sand</p>
+  </div></section>
+  <section class="band"><div class="rail-copy"><h2>Section title</h2><p>The rail explains.</p><a class="rail-link" href="#">A rail link</a></div><div class="stage">
+    <p class="try">The stage shows an example. <span class="try-act">Then says what to do.</span></p>
+    <p>Body text with a <span class="stamp">stamp</span> in it.</p>
+    <p class="sim-controls"><button class="button button-primary">Primary</button> <button class="button">Secondary</button> <button class="button button-text">Text</button></p>
+    <div class="tabs" role="tablist"><button role="tab" aria-selected="true">Selected</button><button role="tab" aria-selected="false">Other</button></div>
+  </div></section>
 </main>
-<div class="shell ds-footer" style="padding-bottom: 32px;">Vessel site design system · tokens extracted from site/src/styles.css · MIT © 2026 Francisco Pizarro</div>
 </body>
 </html>

@@ -1,6 +1,6 @@
 # vesselops.dev
 
-Source for the Vessel website: a Bun-built static site with an editorial harbor-ledger design and a live plan console compiled from Blood to WebAssembly.
+Source for the Vessel website: a Bun-built static site with three WebGL2 exhibits and a plan console, all driven by Blood compiled to WebAssembly. Its visual language follows [blood-lang.org](https://blood-lang.org).
 
 ## Build and preview
 
@@ -9,8 +9,8 @@ Requires [Bun](https://bun.sh) 1.5+. No npm dependencies are installed: the gene
 ```sh
 cd site
 bun run build.ts        # writes site/dist
-bun run preview.ts      # serves http://localhost:4173 (no-cache; /health)
-bun test                # 17 tests: generator outputs, links, assets, Blood WASM ABI
+bun run preview.ts      # serves http://localhost:4173 (no-cache, production CSP; /health)
+bun test                # generator outputs, links, assets, both Blood WASM modules
 ```
 
 `bun run build.ts` removes and recreates `dist/`, reads the docs directly from `../docs/*.md` plus the two background documents at the repository root, mirrors the raw markdown, renders HTML, and generates all agent-readable files. Rebuild after editing any doc.
@@ -21,7 +21,7 @@ bun test                # 17 tests: generator outputs, links, assets, Blood WASM
 
 | Path | What it is |
 | --- | --- |
-| `index.html` | Landing page: editorial hero, live plan console, three-move ledger, trust boundary rail, proof table, agent manifest, install block |
+| `index.html` | Landing page: ship hero, simulated deploy with plan console, the three moves, request gates, receipts, agent files, install |
 | `docs/` | Documentation index and HTML pages rendered from repo markdown with TOC, search filter, code copy buttons, raw markdown buttons and prev/next |
 | `docs/*.md` | Raw markdown mirrors, byte-identical to `../docs/*.md`; `README.md`, `Vessel-Architecture.md`, `Vessel-Design-Review.md` mirror the repo root so relative links stay valid |
 | `llms.txt` | Compact LLM map (llmstxt.org shape): start here, docs, interfaces, background, boundaries |
@@ -34,8 +34,11 @@ bun test                # 17 tests: generator outputs, links, assets, Blood WASM
 | `robots.txt`, `sitemap.xml`, `404.html` | Discoverability and fallback page |
 | `blood/sim.blood.txt`, `blood/package.blood.txt` | Readable copy of the Blood WASM simulator source |
 | `wasm/vessel-sim.wasm` | Blood 0.0.22 wasm32 module (5,815 bytes, zero host imports) |
-| `assets/site.css`, `assets/app.js` | Visual system and client runtime |
-| `fonts/` | Self-hosted Newsreader, Familjen Grotesk and JetBrains Mono (latin WOFF2) |
+| `wasm/harbor.wasm` | Sea, ship and request-gate simulations (Blood 0.0.22, zero host imports) |
+| `assets/site.css`, `assets/app.js`, `assets/harbor.js` | Visual system, client runtime, WebGL2 exhibits (home page only). Linked with a content hash |
+| `stills/` | Images shown without WebGL2, WebAssembly or script |
+| `licenses/` | Font licences and credits |
+| `fonts/` | Self-hosted OpenMono and Anton (WOFF2 subsets) |
 | `og.png` | 1200×630 Open Graph card rendered from the real site palette and fonts |
 | `_headers`, `_redirects` | Cloudflare Pages headers (CSP, cache, markdown content types) and short redirects (`/agents`, `/llms`, `/install`) |
 
@@ -61,11 +64,28 @@ bun test wasm/sim.test.ts
 
 The binary is committed so the site builds with Bun alone in CI. The wasm tests cover the export list, zero imports, validation parity with `vessel.model`, FNV-1a reference vectors (`""`, `"a"`, `"abc"`), lifecycle transitions and the root tag.
 
+## WebGL2 exhibits
+
+`site/harbor/harbor.blood` steps everything that moves; `site/src/harbor.js` only uploads its memory and draws.
+
+- **Ship** (hero and deploy sections): a 96 by 96 cell sea (periodic swells plus a wave equation for ripples), a hull on damped springs, and a crane whose target is the current `vessel_sim_step` state. `app.js` sends each state as a `vessel:state` event. A fragment shader ray-marches the scene into one texel per dot, and a second pass prints the dots.
+- **Gates** (trust section): one lane per operation. The identity gate calls `vessel.policy.allowed` and `env_allowed` from the repository's own `policy.blood`.
+
+Exhibits run only while visible, use larger dots when frames are slow, draw a still under `prefers-reduced-motion`, and recover from a lost context. Without WebGL2 or WebAssembly the images in `public/stills/` stay in place and the page still works.
+
+Rebuild after changing `harbor.blood` **or the root `policy.blood`** (Blood 0.0.22 and `wasm-ld` on `PATH`):
+
+```sh
+sh site/harbor/build.sh
+```
+
+It writes `public/wasm/harbor.wasm` and `harbor.lock`. `bun test` compares the lock's hashes with the sources, so a policy change without a rebuild fails CI.
+
 ## Design system
 
-Tokens live in `site/src/styles.css` (`:root`) and are documented with the preview at `.commandcode/design/design-system.md` and `.commandcode/design/design-system.html`. Direction: warm paper sheets on deep petrol bands, Newsreader display, Familjen Grotesk body, JetBrains Mono data, buoy-orange signal and flat rules instead of cards/gradients/glass. `og.png` was rendered at 1200×630 using the same tokens and fonts.
+Tokens live in `site/src/styles.css` (`:root`) and are described in `.commandcode/design/design-system.md`. `og.png` and the stills are captures of the running page.
 
-Font licenses: Newsreader, Familjen Grotesk and JetBrains Mono are SIL Open Font License families, bundled as latin-subset WOFF2 files from Google Fonts.
+Vessel is not made or endorsed by Anomaly. Fonts and adapted styling are credited in `public/licenses/README.txt`.
 
 ## Deploying
 
