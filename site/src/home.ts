@@ -56,7 +56,7 @@ function deploy(): string {
   return `<section class="band" id="deploy">
   <div class="rail-copy">
     <h2 id="console-title">A release you can undo</h2>
-    <p>The new container has to answer its readiness check before it becomes the active release.</p>
+    <p>Give a workload a readiness path, and a new container has to answer it before it becomes the active release.</p>
     <p>If it fails, Vessel recreates the previous release from the Compose file it kept on disk. Rolling back takes the same path.</p>
     <p class="wasm-chip" id="wasm-chip" data-state="loading"><span class="chip-dot" aria-hidden="true"></span><span id="wasm-chip-text">BLOOD → WASM · loading</span></p>
   </div>
@@ -212,6 +212,24 @@ function trustBoundary(): string {
       <p id="gate-summary" role="status" aria-live="polite">deployment_agent in staging may call ${LANES.filter((_, i) => open[i]).join(", ")}.</p>
     </div>
 
+    <ol class="rail">
+      <li>
+        <div class="rail-tag">Caller</div>
+        <div class="rail-body"><h3>Agent or CI over a forced command</h3><p>A key-only sshd command runs <code>vessel rpc</code>. No shell, no PTY, no port forwarding. Every principal is a separate OS uid.</p></div>
+      </li>
+      <li>
+        <div class="rail-tag">Bridge</div>
+        <div class="rail-body"><h3>vessel rpc opens no database</h3><p>One NDJSON line over a Unix socket. 64 KiB frame cap, 10 second bounded read, malformed input answered as JSON.</p></div>
+      </li>
+      <li>
+        <div class="rail-tag">Identity</div>
+        <div class="rail-body"><h3>Peer uid becomes a principal</h3><p>Kernel peer credentials map uid to principal to role. The role is checked before the payload is decoded.</p></div>
+      </li>
+      <li>
+        <div class="rail-tag">Actuator</div>
+        <div class="rail-body"><h3>vessel daemon on your host</h3><p>Fixed-argv Docker Compose, curl probes, and Cloudflare API calls. SQLite with WAL, <code>synchronous=FULL</code>, and schema version 1.</p></div>
+      </li>
+    </ol>
     <ul class="invariants">
       <li><strong>Identity is never caller-supplied.</strong> Payloads cannot choose a role.</li>
       <li><strong>No shell interpolation.</strong> Every process is an argv list.</li>
@@ -251,6 +269,8 @@ function proof(): string {
       <ul>
         <li>Cloudflare Access has only been verified refusing. The success path needs a paid setting on the test account.</li>
         <li>Background jobs, crash recovery and the read-only <a href="/docs/ui.html">web page</a> are on master. They are not in ${RELEASE_TAG}, and have not yet run against a real Docker host.</li>
+        <li>Without a readiness check, a container that crashes right after it starts can still count as deployed.</li>
+        <li>A workload with a readiness path but no routes always fails to deploy.</li>
         <li>The daemon answers one connection at a time and runs one deploy at a time.</li>
         <li>macOS is untested. Windows runs the local CLI only.</li>
       </ul>

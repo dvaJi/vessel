@@ -210,6 +210,8 @@
   let bootError = "";
   let currentState = 0;
   let busy = false;
+  // Each run or reset takes a new number; a run that wakes to find another number stops.
+  let turn = 0;
 
   const encoder = new TextEncoder();
 
@@ -494,6 +496,7 @@
   }
 
   function resetSimulation(keepLog = false) {
+    turn += 1;
     busy = false;
     setStateLabel(0);
     setTrack(null, "planned");
@@ -516,6 +519,7 @@
       return;
     }
     busy = true;
+    const mine = ++turn;
     el.simRun.disabled = true;
     el.simRun.setAttribute("aria-busy", "true");
     el.simRollback.hidden = true;
@@ -536,14 +540,14 @@
     logLine("apply", `vessel apply --plan 1 · generation 2 · route ${input.host} active`);
     await wait(1100);
 
-    if (busy === false) return;
+    if (mine !== turn) return;
     const nextDeploy = sim.step(currentState, EVENTS.DEPLOY);
     setStateLabel(nextDeploy);
     setTrack(null, "deploying");
     logLine("deploy", `pull ok · up ok · probing http://127.0.0.1:${input.port}/health`);
     await wait(1900);
 
-    if (busy === false) return;
+    if (mine !== turn) return;
     if (el.simFail.checked) {
       const failed = sim.step(currentState, EVENTS.FAIL_READINESS);
       setStateLabel(failed);
@@ -573,14 +577,16 @@
     if (busy || !sim) return;
     if (currentState !== 3) return;
     busy = true;
+    const mine = ++turn;
     el.simRollback.disabled = true;
     const next = sim.step(currentState, EVENTS.ROLLBACK);
     setStateLabel(next);
     setTrack(null, "rolled_back");
     logLine("rollback", "vessel rollback --to 1 · done · readiness ok · HTTP 200");
     await wait(240);
-    el.simRollback.hidden = true;
     el.simRollback.disabled = false;
+    if (mine !== turn) return;
+    el.simRollback.hidden = true;
     el.simReset.hidden = false;
     busy = false;
   }

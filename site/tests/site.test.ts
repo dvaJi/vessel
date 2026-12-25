@@ -150,6 +150,13 @@ describe("site output and landing page", () => {
     expect((html.match(/class="plate-still"/g) || []).length).toBe(3);
   });
 
+  test("the trust section explains every step from caller to actuator", () => {
+    const html = read("index.html");
+    const trust = html.slice(html.indexOf('id="trust"'), html.indexOf('id="proof"'));
+    expect(trust).toContain('class="rail"');
+    for (const step of ["forced command", "vessel rpc opens no database", "Peer uid becomes a principal", "vessel daemon on your host"]) expect(trust, step).toContain(step);
+  });
+
   test("every element id the console script needs is on the page", () => {
     const html = read("index.html");
     const script = readFileSync(join(SITE, "src", "app.js"), "utf8");
