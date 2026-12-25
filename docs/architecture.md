@@ -194,7 +194,7 @@ flowchart TD
 | Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; an optional proxy, a separate `vessel` process, takes over the same port | Direct cloudflared→loopback is the smallest design and stays the default. With the proxy an update is one atomic reload, tunnel and DNS never change, and apps stay reachable while the daemon restarts |
 | Transport | Fixed-argv `std.sys.Process` + `curl` + `ssh`; `vessel rpc` over Unix socket; no Docker socket in apps | Keeps privileged operations in a narrow executor; no shell interpolation |
 | Identity | Unix peer uid → principal/role from local DB | Cannot be spoofed by request payloads; matches the SSH forced-command model in [Daemon & RPC](daemon-rpc.md) |
-| Toolchain | Blood 0.0.22 pinned syntax; `package.lock` is generated per platform | Package locks are platform/version-sensitive in Blood pre-alpha; see [Development](development.md) and [Troubleshooting](troubleshooting.md) |
+| Toolchain | Blood 0.0.23 pinned syntax; `package.lock` is generated per platform | Package locks are platform/version-sensitive in Blood pre-alpha; see [Development](development.md) and [Troubleshooting](troubleshooting.md) |
 
 ## Boundaries of the MVP
 
