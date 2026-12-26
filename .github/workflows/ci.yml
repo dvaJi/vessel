@@ -1,40 +1,35 @@
 name: CI
 
+# A branch runs once, as a pull request. Without one, start it by hand: gh workflow run ci.yml --ref BRANCH
 on:
   push:
+    branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new push to a pull request ends the run of the push before. Runs on master always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BLOOD_VERSION: "0.0.23"
 
 jobs:
-  linux-x64:
-    name: Check, lint, test, build (Linux x86-64)
+  check:
+    name: Check, lint, test
     runs-on: ubuntu-24.04
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install Blood toolchain and Clang
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang lld curl ca-certificates git
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-          sh install.sh --version "${BLOOD_VERSION}"
-          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
-
-      - name: Verify toolchain
-        run: |
-          blood --version
-          clang --version | head -1
-
-      - name: Lock and fetch packages
-        run: |
-          blood pkg lock
-          blood pkg fetch
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
 
       - name: Check
         run: blood check
@@ -45,11 +40,53 @@ jobs:
       - name: Test
         run: blood test
 
+  # Every integration test waits for this job, so it does nothing but build.
+  build:
+    name: Build (Linux x86-64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          version: ${{ env.BLOOD_VERSION }}
+
       - name: Build binary
         run: |
           mkdir -p dist
           blood build vessel.main -o dist/vessel
           dist/vessel help | head -2
+
+      - name: Keep the binary for the integration tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: vessel-linux-x64-ci
+          path: dist/vessel
+          if-no-files-found: error
+          retention-days: 1
+
+  # These run one after another: several of them measure time, CPU or memory.
+  integration:
+    name: Daemon, proxy, settings, sshd, panel
+    runs-on: ubuntu-24.04
+    needs: [build]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Get the binary
+        uses: actions/download-artifact@v4
+        with:
+          name: vessel-linux-x64-ci
+          path: dist
+
+      - name: Install age and OpenSSH server
+        run: |
+          chmod +x dist/vessel
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age openssh-server
 
       - name: "Integration test: daemon socket, RPC, audit, secrets sync"
         run: bash scripts/e2e-linux.sh dist/vessel
@@ -57,18 +94,8 @@ jobs:
       - name: "Integration test: proxy with unusual clients and apps"
         run: timeout 180 python3 scripts/e2e-relay.py dist/vessel
 
-      - name: "Integration test: updates without a gap (real Docker, constant traffic)"
-        run: RESTART_DOCKER="sudo systemctl restart docker" bash scripts/e2e-gapless.sh dist/vessel
-
       - name: "Integration test: variables and secrets (real Docker, real age)"
-        run: |
-          sudo apt-get install -y -qq age
-          timeout 300 bash scripts/e2e-settings.sh dist/vessel
-
-      - name: Install OpenSSH server
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server
+        run: timeout 300 bash scripts/e2e-settings.sh dist/vessel
 
       - name: "Integration test: sshd forced-command identity path"
         run: sudo bash scripts/e2e-sshd.sh dist/vessel
@@ -76,17 +103,33 @@ jobs:
       - name: "Integration test: panel with two servers (real Docker, real sshd)"
         run: timeout 300 python3 scripts/e2e-panel.py dist/vessel
 
-      - name: Keep the binary for the app tests
-        uses: actions/upload-artifact@v4
+      - name: "Integration test: a GitHub App against a stand-in"
+        run: timeout 300 python3 scripts/e2e-builds.py dist/vessel app
+
+  # On a runner of its own: it restarts Docker, and looks for gaps of milliseconds.
+  gapless:
+    name: Updates without a gap
+    runs-on: ubuntu-24.04
+    needs: [build]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Get the binary
+        uses: actions/download-artifact@v4
         with:
           name: vessel-linux-x64-ci
-          path: dist/vessel
-          retention-days: 1
+          path: dist
+
+      - name: "Integration test: updates without a gap (real Docker, constant traffic)"
+        run: |
+          chmod +x dist/vessel
+          RESTART_DOCKER="sudo systemctl restart docker" bash scripts/e2e-gapless.sh dist/vessel
 
   apps:
     name: Deploy the ready-made apps
     runs-on: ubuntu-24.04
-    needs: [linux-x64]
+    needs: [build]
     strategy:
       fail-fast: false
       matrix:
@@ -109,11 +152,12 @@ jobs:
   databases:
     name: Databases and backups
     runs-on: ubuntu-24.04
-    needs: [linux-x64]
+    needs: [build]
     strategy:
       fail-fast: false
       matrix:
-        kind: [postgres, mysql, mongodb, valkey]
+        # The slow ones are split in two. Together the parts check all that a run without a part checks.
+        test: [postgres, mysql restores, mysql crashes, mongodb restores, mongodb crashes, valkey restores, valkey crashes]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -132,18 +176,16 @@ jobs:
       - name: "Integration test: create, back up, restore (real Docker, real Restic, an S3 server)"
         run: |
           chmod +x dist/vessel
-          timeout 900 python3 scripts/e2e-databases.py dist/vessel ${{ matrix.kind }}
+          timeout 900 python3 scripts/e2e-databases.py dist/vessel ${{ matrix.test }}
 
   builds:
     name: Builds from GitHub
     runs-on: ubuntu-24.04
-    needs: [linux-x64]
-    # A tag is no branch, and Vessel builds from branches.
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    needs: [build]
     strategy:
       fail-fast: false
       matrix:
-        kind: [app, dockerfile, railpack]
+        kind: [dockerfile, railpack]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -190,7 +232,6 @@ jobs:
   docker:
     name: Build Docker image
     runs-on: ubuntu-24.04
-    needs: [linux-x64]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -209,7 +250,8 @@ jobs:
             BLOOD_VERSION=${{ env.BLOOD_VERSION }}
             VERSION=ci
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Only master saves: every branch can read its cache, and a save takes a minute and 450 MB.
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
 
       - name: Smoke test image
         run: docker run --rm vessel:ci help | head -2
