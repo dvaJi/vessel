@@ -218,6 +218,17 @@ def main():
     expect(audit[0]["principal"] == "panel/alice" and audit[0]["action"] == "deploy", f"audit: {audit[0]}")
     ok("only administrators deploy to production, only with the name typed, and the server logs who")
 
+    # Databases: scripts/e2e-databases.py runs them; here it is about who may do what.
+    new = {"server": "here", "destination": "here", "kind": "postgres", "name": "db", "project": PROJECT}
+    api("db.create", new, alice, want=400)
+    api("db.create", {**new, "environment": "staging"}, dan, want=403)
+    back = {**where, "workload": "web", "snapshot": "0" * 12}
+    call(alice, "here", "restore", {**back, "environment": "staging"}, want=400)
+    call(dan, "here", "restore", {**back, "environment": "staging"}, confirm="web", want=403)
+    call(dan, "here", "backup.target.set", {"server": "here", "name": "x", "bucket": "buck"}, want=403)
+    expect(call(eve, "here", "backup.list") == {"backups": [], "plans": []}, "a viewer sees the list of backups")
+    ok("only administrators create databases, name buckets and restore, each with the name typed")
+
     # One server is down: the others still answer, at once.
     os.killpg(next(p for p in procs if "sshd" in p.args[0]).pid, signal.SIGTERM)
     subprocess.run(["pkill", "-u", str(os.getuid()), "-f", f"ssh: {panel_dir}/"], check=False)

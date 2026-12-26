@@ -98,7 +98,7 @@ Rules enforced by the code today:
 
 ## Control-plane data model
 
-The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 3`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
+The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 4`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
 
 | Table | Key fields | Notes |
 |---|---|---|
@@ -111,7 +111,7 @@ The SQLite schema is created idempotently by `vessel.store.init_schema()`, which
 | `plans` | `id` PK, `server`, `generation`, `manifest_hash`, `payload` (JSON), `state`, `created_at`, `expires_at` | States: `pending`, `applied`, `failed`, `expired` |
 | `jobs` | `id` PK, `principal`, `role`, `kind` (`deploy`/`rollback`), `target`, `request_id`, `idempotency_key` UNIQUE, `payload_hash`, `state`, `stage`, `result`, `output`, timestamps | States: `queued`, `running`, `done`, `failed`; stage is the current/last step (`secrets`, `pull`, `up`, `readiness`, `proxy`, `switch`, `drain`, `compose-up`, `done`) |
 | `events` | `id` PK, `at`, `principal`, `role`, `action`, `target`, `outcome`, `detail` | Audit trail for plan.create, apply, deploy, rollback, settings.set, settings.unset (names, never values); exported via `vessel audit list` / RPC `audit.list` (administrator only) |
-| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `3`; also the path and public half of the key for secrets |
+| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `4`; also the path and public half of the key for secrets |
 | `principals` | `name` PK, `role`, `uid` | Daemon identity map (uid → principal + role) |
 
 `jobs.idempotency_key` is nullable with a UNIQUE index; empty keys are stored as SQL `NULL`, so non-idempotent jobs do not collide.
@@ -193,7 +193,7 @@ flowchart TD
 | Decision | Choice in this MVP | Rationale (details in [Design Review](../Vessel-Design-Review.md)) |
 |---|---|---|
 | Multi-server model | Independent per-host daemons; no always-on central controller | Servers keep serving accepted jobs when the laptop/CI/other servers are offline; bounded blast radius |
-| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 3`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
+| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 4`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
 | Edge provider | Deterministic `memory_provider` default plus a fixed-argv `curl` Cloudflare provider (Access apps/policies + proxied DNS CNAMEs) | Blood TLS/crypto is unaudited so API calls go through external `curl`; keeps token out of argv; fake-runner tests cover request logic; live Cloudflare flow still to be exercised |
 | Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; an optional proxy, a separate `vessel` process, takes over the same port | Direct cloudflared→loopback is the smallest design and stays the default. With the proxy an update is one atomic reload, tunnel and DNS never change, and apps stay reachable while the daemon restarts |
 | Transport | Fixed-argv `std.sys.Process` + `curl` + `ssh`; `vessel rpc` over Unix socket; no Docker socket in apps | Keeps privileged operations in a narrow executor; no shell interpolation |
