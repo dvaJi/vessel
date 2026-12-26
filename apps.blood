@@ -199,6 +199,8 @@ priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.W
                 readiness: "/api/heartbeat",
                 readiness_timeout: 180u64,
                 command: ["sh", "-c", start],
+                // A new version changes the database at its start, so the old one must not run beside it.
+                update: vessel.model.UPDATE_RECREATE.clone(),
                 secrets: ["POSTGRES_PASSWORD", "APP_SECRET", "TWO_FACTOR_ENCRYPTION_KEY"],
                 routes,
             },

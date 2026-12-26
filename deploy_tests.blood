@@ -65,6 +65,8 @@ priv fn setup(env: str) -> () needs { sql.Db, std.sys.Clock } fails { vessel.err
 fn runner_ok(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
     if spec.argv.len() > 0u64 && spec.argv[0] == "curl" {
         vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "healthy\n" }
+    } else if spec.argv.contains("inspect") {
+        vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "running 0 t0\n" }
     } else {
         vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "ok\n" }
     }
@@ -467,13 +469,13 @@ test "deploy redacts secret file values from job output" {
 test "readiness tries longer when the workload asks, and still gives up" {
     provide { std.sys.Clock.Fixed } {
         let tries: u64 = 0u64
-        assert vessel.deploy.wait_ready(8080u64, "/health", 0u64, { _ =>
+        assert vessel.deploy.wait_up(vessel.exec.probe(8080u64, "/health"), 10u64, 0u64, { _ =>
             tries = tries + 1u64
             vessel.exec.RunResult { ok: false, exit_code: 7i64 }
         }) is Option.None
         assert tries == 10u64
         tries = 0u64
-        assert vessel.deploy.wait_ready(8080u64, "/health", 60u64, { _ =>
+        assert vessel.deploy.wait_up(vessel.exec.probe(8080u64, "/health"), 10u64, 60u64, { _ =>
             tries = tries + 1u64
             vessel.exec.RunResult { ok: false, exit_code: 7i64 }
         }) is Option.None

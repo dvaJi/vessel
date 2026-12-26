@@ -1,0 +1,210 @@
+// vessel.proxy - decides which release each stable loopback port leads to, and tells the proxy process.
+//
+// cloudflared keeps pointing at the same 127.0.0.1 port. With the proxy enabled `vessel proxy run`
+// (relay.blood) listens there and each release has a private port behind it, so an update is one new
+// `routes.json` and a reload. The file is rendered from the active releases every time and is also what the
+// process starts from, so nothing about routing lives only in memory.
+namespace vessel.proxy;
+
+/// Private ports of releases. Below 32768, where Linux starts to hand out ports by itself.
+pub const PORT_BASE: u64 = 20000u64
+pub const PORT_COUNT: u64 = 10000u64
+
+pub const DIR_KEY: str = "proxy.dir"
+pub const ENABLED_KEY: str = "proxy.enabled"
+pub const LEASE_KEY: str = "proxy.lease"
+
+/// Longer than the slowest switch that still ends by itself. Only a crashed CLI command leaves one behind.
+pub const LEASE_NS: i64 = 600_000_000_000i64
+pub const LEASE_ATTEMPTS: u64 = 240u64
+pub const LEASE_DELAY_MS: i64 = 500i64
+pub const LOAD_ATTEMPTS: u64 = 10u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProxyApp {
+    pub target: str,
+    pub release: i64,
+    pub listen_port: i64,
+    pub upstream_port: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProxyStatus {
+    pub enabled: bool,
+    pub dir: str,
+    pub apps: Vec<vessel.proxy.ProxyApp>,
+}
+
+pub fn enabled() -> bool needs { sql.Db } fails { vessel.err.VError } {
+    vessel.store.get_meta(vessel.proxy.ENABLED_KEY.clone())? == "1"
+}
+
+pub fn status() -> vessel.proxy.ProxyStatus needs { sql.Db } fails { vessel.err.VError } {
+    let apps: Vec<vessel.proxy.ProxyApp> = []
+    for r in vessel.store.list_proxied_releases()? {
+        apps.push(vessel.proxy.ProxyApp {
+            target: vessel.deploy.job_target(r.server.clone(), r.project.clone(), r.environment.clone(), r.workload.clone()),
+            release: r.id,
+            listen_port: r.listen_port,
+            upstream_port: r.upstream_port,
+        })
+    }
+    vessel.proxy.ProxyStatus { enabled: vessel.proxy.enabled()?, dir: vessel.store.get_meta(vessel.proxy.DIR_KEY.clone())?, apps }
+}
+
+/// Picks the private port of a release. The release number makes it unique; the loop only steps over
+/// ports that a manifest names or a serving release has.
+pub fn pick_port(release_id: i64) -> u64 needs { sql.Db } fails { vessel.err.VError } {
+    let taken: Vec<u64> = []
+    for text in vessel.store.list_specs()? {
+        match vessel.model.decode_json<vessel.model.WorkloadSpec>(text.clone()) {
+            Result.Ok(w) => taken.push(vessel.compose.host_port(w)),
+            Result.Err(_) => (),
+        }
+    }
+    for r in vessel.store.list_proxied_releases()? {
+        taken.push(r.upstream_port.to_u64())
+        taken.push(r.listen_port.to_u64())
+    }
+    let step: u64 = release_id.to_u64() % vessel.proxy.PORT_COUNT
+    for _ in 0..vessel.proxy.PORT_COUNT {
+        let port: u64 = vessel.proxy.PORT_BASE + step
+        if !taken.contains(port) { return port }
+        step = (step + 1u64) % vessel.proxy.PORT_COUNT
+    }
+    fail vessel.err.VError.Conflict { message: "no free private port between ${vessel.proxy.PORT_BASE} and ${vessel.proxy.PORT_BASE + vessel.proxy.PORT_COUNT - 1u64}" }
+}
+
+/// Refuses a stable port that another app already serves on. Docker does this for ports it publishes;
+/// behind the proxy both containers would start, and one app would get the other's traffic.
+pub fn require_free_port(server: str, project: str, environment: str, workload: str, port: i64) needs { sql.Db } fails { vessel.err.VError } {
+    if port == 0i64 { return }
+    for r in vessel.store.list_proxied_releases()? {
+        let same: bool = r.server == server && r.project == project && r.environment == environment && r.workload == workload
+        if !same && r.listen_port == port {
+            fail vessel.err.VError.Conflict { message: "host port ${port} already serves '${vessel.deploy.job_target(r.server.clone(), r.project.clone(), r.environment.clone(), r.workload.clone())}'; give this workload another host_port" }
+        }
+    }
+}
+
+/// Everything the proxy process needs to know, in port order.
+pub fn render_routes(rows: Vec<vessel.store.ReleaseRow>) -> str {
+    let routes: Vec<vessel.relay.Route> = []
+    for r in rows {
+        routes.push(vessel.relay.Route {
+            listen: r.listen_port,
+            upstream: r.upstream_port,
+            target: vessel.deploy.job_target(r.server.clone(), r.project.clone(), r.environment.clone(), r.workload.clone()),
+        })
+    }
+    "${std.json.encode(vessel.relay.Routes { routes })}\n"
+}
+
+/// Talks to the proxy process on its socket. Only the user it runs as, and root, can open that.
+priv fn ask(dir: str, path: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["curl", "-sS", "--fail-with-body", "--max-time", "10", "--unix-socket", vessel.relay.control_socket(dir), "http://proxy${path}"],
+        timeout_ns: 15_000_000_000u64,
+    }
+}
+
+pub fn ping(dir: str) -> vessel.exec.RunSpec { vessel.proxy.ask(dir, "/status") }
+pub fn reload(dir: str) -> vessel.exec.RunSpec { vessel.proxy.ask(dir, "/reload") }
+
+/// The new file replaces the old one in one step; the proxy may start and read it at any time.
+priv fn write_routes(dir: str, text: str) needs { std.sys.Fs } fails { vessel.err.VError } {
+    let path: str = vessel.relay.routes_file(dir)
+    let wrote: bool = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        std.sys.write_text("${path}.new", text.clone())?
+        std.sys.Fs.rename("${path}.new", path.clone())?
+        true
+    } catch {
+        _ => false,
+    }
+    if !wrote { fail vessel.err.VError.Storage { message: "cannot write proxy routes '${path}'" } }
+}
+
+/// Points the proxy at the active releases, except the placement of `candidate`, which gets the
+/// candidate (or nothing, when it has no stable port). Without a candidate it restores what the
+/// database says. Hold the lease: the whole configuration is replaced.
+pub fn load(candidate: Option<vessel.store.ReleaseRow>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let dir: str = vessel.store.get_meta(vessel.proxy.DIR_KEY.clone())?
+    if dir.len() == 0u64 { fail vessel.err.VError.Conflict { message: "the proxy is not set up; run 'vessel proxy enable' first" } }
+    let rows: Vec<vessel.store.ReleaseRow> = []
+    for r in vessel.store.list_proxied_releases()? {
+        let replaced: bool = match candidate.clone() {
+            Option.Some(c) => c.server == r.server && c.project == r.project && c.environment == r.environment && c.workload == r.workload,
+            Option.None => false,
+        }
+        if !replaced { rows.push(r.clone()) }
+    }
+    match candidate {
+        Option.Some(c) => { if c.listen_port > 0i64 { rows.push(c.clone()) } }
+        Option.None => (),
+    }
+    vessel.proxy.write_routes(dir.clone(), vessel.proxy.render_routes(rows))?
+    let last: vessel.exec.RunResult = run(vessel.proxy.reload(dir.clone()))
+    let attempt: u64 = 1u64
+    // A proxy that just started needs a moment before it takes commands.
+    while !last.ok && attempt < vessel.proxy.LOAD_ATTEMPTS {
+        std.sys.Clock.sleep(std.time.millis(500i64))
+        last = run(vessel.proxy.reload(dir.clone()))
+        attempt = attempt + 1u64
+    }
+    last
+}
+
+/// Waits for the right to change the proxy.
+pub fn lock(owner: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let attempt: u64 = 0u64
+    while attempt < vessel.proxy.LEASE_ATTEMPTS {
+        let now: i64 = vessel.store.now_ns()
+        if vessel.store.try_lease(vessel.proxy.LEASE_KEY.clone(), owner.clone(), now, now + vessel.proxy.LEASE_NS)? { return }
+        std.sys.Clock.sleep(std.time.millis(vessel.proxy.LEASE_DELAY_MS))
+        attempt = attempt + 1u64
+    }
+    fail vessel.err.VError.Conflict { message: "another vessel command is changing the proxy; try again in a few minutes" }
+}
+
+pub fn unlock(owner: str) needs { sql.Db } {
+    let _ = try {
+        vessel.store.drop_lease(vessel.proxy.LEASE_KEY.clone(), owner)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn need_ok(what: str, res: vessel.exec.RunResult) fails { vessel.err.VError } {
+    if !res.ok { fail vessel.err.VError.Execution { message: "${what}: ${vessel.deploy.step_line(res.clone())}" } }
+}
+
+/// Lets later deploys use the proxy, which has to run already. Apps move behind it at their next deploy.
+pub fn enable(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.proxy.ProxyStatus needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if !std.path.is_abs(state_dir.clone()) {
+        fail vessel.err.VError.BadRequest { message: "proxy enable needs the daemon's state directory as an absolute path (--state-dir)" }
+    }
+    let dir: str = vessel.proxy.dir_of(state_dir)
+    let current: str = vessel.store.get_meta(vessel.proxy.DIR_KEY.clone())?
+    if current.len() > 0u64 && current != dir && vessel.store.list_proxied_releases()?.len() > 0u64 {
+        fail vessel.err.VError.Conflict { message: "the proxy already serves apps from '${current}'" }
+    }
+    if !run(vessel.proxy.ping(dir.clone())).ok {
+        fail vessel.err.VError.Conflict { message: "no proxy runs for '${dir}'; start the vessel-proxy service, or 'vessel proxy run' with the same --state-dir, and try again" }
+    }
+    vessel.proxy.lock("operator-proxy")?
+    defer vessel.proxy.unlock("operator-proxy")
+    vessel.store.set_meta(vessel.proxy.DIR_KEY.clone(), dir)?
+    vessel.proxy.need_ok("the proxy does not take its routes", vessel.proxy.load(Option.None, run)?)?
+    vessel.store.set_meta(vessel.proxy.ENABLED_KEY.clone(), "1")?
+    vessel.proxy.status()?
+}
+
+pub fn dir_of(state_dir: str) -> str { "${state_dir}/proxy" }
+
+/// Later deploys publish their stable port themselves again. The process can stop once `apps` is empty.
+pub fn disable() -> vessel.proxy.ProxyStatus needs { sql.Db } fails { vessel.err.VError } {
+    vessel.store.set_meta(vessel.proxy.ENABLED_KEY.clone(), "0")?
+    vessel.proxy.status()?
+}

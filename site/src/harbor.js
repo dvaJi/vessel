@@ -1045,9 +1045,95 @@ void main() {
     });
   }
 
+  // ── the rush ──────────────────────────────────────────────────────────────
+
+  const RUSH_VERT = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 at;
+layout(location = 1) in vec2 v; // heat, Vessel (1) or not
+uniform vec2 uSheet;
+uniform float uRatio;
+out vec2 vLook;
+void main() {
+  vec2 p = at / uSheet;
+  gl_Position = vec4(p.x * 2. - 1., 1. - p.y * 2., 0., 1.);
+  gl_PointSize = 44. * uRatio;
+  vLook = v;
+}`;
+  const RUSH = `#version 300 es
+precision highp float;
+in vec2 vLook;
+uniform float uRatio;
+out vec4 o;
+void main() {
+  // The head is in the middle of the sprite and the tail behind it, to the left.
+  vec2 p = (gl_PointCoord - .5) * 44.;
+  float tail = clamp(1. + p.x / 21., 0., 1.) * step(p.x, 1.5);
+  float body = clamp(1.6 - abs(p.y) + .5 / uRatio, 0., 1.) * tail * tail;
+  float glow = exp(-dot(p, p) / 46.) * (.16 + .75 * vLook.x);
+  vec3 ink = vLook.y > .5 ? vec3(1., .12, .22) : vec3(.62, .605, .575);
+  vec3 color = mix(ink, vec3(1., .97, .92), vLook.x * .85);
+  o = vec4(color * body + ink * glow, max(body, glow * .6));
+}`;
+
+  function rushExhibit(stage, canvas, wasm) {
+    const PER = 256, SLOWER = 1000, SPEED = 230;
+    const pipes = [...stage.querySelectorAll("[data-rps]")], bores = pipes.map((p) => p.querySelector(".pipe-bore")), counts = pipes.map((p) => p.querySelector("[data-passed]"));
+    const pipePtr = wasm.blood_alloc(28 * pipes.length, 16), streakPtr = wasm.blood_alloc(24 * PER * pipes.length, 16);
+    if (!pipePtr || !streakPtr) throw new Error("wasm allocator failed");
+    const state = () => new Float32Array(wasm.memory.buffer, pipePtr, 7 * pipes.length);
+    const streaks = () => new Float32Array(wasm.memory.buffer, streakPtr, 6 * PER * pipes.length);
+    state().fill(0);
+    streaks().fill(0);
+    const hand = pointer(stage, canvas);
+    let boxes = [];
+    const step = (dt) => {
+      const i = hand.on ? boxes.findIndex((b) => hand.y > b.y && hand.y < b.y + b.h) : -1;
+      wasm.harbor_rush(pipePtr, pipes.length, streakPtr, PER * pipes.length, i < 0 ? pipes.length : i, i < 0 ? 0 : hand.x - boxes[i].x, i < 0 ? 0 : hand.y - boxes[i].y, dt);
+    };
+    const vertices = new Float32Array(PER * pipes.length * 4);
+    const loop = run(stage, canvas, (gl) => {
+      const streak = link(gl, RUSH_VERT, RUSH), sheet = specks(gl, 16, vertices.byteLength, gl.DYNAMIC_DRAW);
+      blank(gl);
+      let dpr = 1;
+      return {
+        settle() { for (let i = 0; i < 300; i++) step(1 / 60); },
+        resize(_w, _h, ratio) {
+          dpr = ratio;
+          const base = canvas.getBoundingClientRect(), to = state();
+          boxes = bores.map((b) => { const r = b.getBoundingClientRect(); return { x: r.left - base.left, y: r.top - base.top, w: r.width, h: r.height }; });
+          pipes.forEach((p, i) => to.set([boxes[i].w, boxes[i].h, Number(p.dataset.rps) / SLOWER, SPEED], i * 7));
+        },
+        frame(dt) {
+          if (dt) step(dt);
+          const all = streaks(), now = state();
+          let n = 0;
+          for (let i = 0; i < pipes.length; i++) {
+            for (let k = 0; k < PER; k++) {
+              const s = (i * PER + k) * 6;
+              if (all[s + 5] > 0) { vertices.set([boxes[i].x + all[s], boxes[i].y + all[s + 1], all[s + 4], i ? 0 : 1], n); n += 4; }
+            }
+            const text = Math.floor(now[i * 7 + 6]).toLocaleString("en-US");
+            if (counts[i].textContent !== text) counts[i].textContent = text;
+          }
+          gl.viewport(0, 0, canvas.width, canvas.height);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.useProgram(streak.program);
+          gl.uniform2f(streak.at.uSheet, canvas.width / dpr, canvas.height / dpr);
+          gl.uniform1f(streak.at.uRatio, dpr);
+          gl.bindVertexArray(sheet.vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, sheet.buffer);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices.subarray(0, n));
+          gl.drawArrays(gl.POINTS, 0, n / 4);
+        },
+      };
+    });
+    if (loop && !calm.matches) for (const p of pipes) p.querySelector(".pipe-count").hidden = false;
+  }
+
   // ── start ─────────────────────────────────────────────────────────────────
 
-  const EXHIBITS = { hero: shipExhibit, deploy: shipExhibit, gates: gateExhibit, traffic: trafficExhibit, hold: holdExhibit, tanks: tankExhibit };
+  const EXHIBITS = { hero: shipExhibit, deploy: shipExhibit, gates: gateExhibit, traffic: trafficExhibit, hold: holdExhibit, tanks: tankExhibit, rush: rushExhibit };
 
   async function start() {
     const response = await fetch(document.body.dataset.harbor || "/wasm/harbor.wasm");

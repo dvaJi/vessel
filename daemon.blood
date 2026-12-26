@@ -236,7 +236,7 @@ pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, clou
     if !(std.os.target() is .Linux | .MacOs) {
         fail vessel.err.VError.Unsupported { message: "daemon socket mode requires Linux or macOS" }
     }
-    let _ = vessel.deploy.recover_interrupted()?
+    let _ = vessel.deploy.recover_interrupted({ spec => vessel.exec.live_run(spec) })?
     let exists: bool = try {
         std.sys.Fs.exists(socket_path.clone())?
     } catch {

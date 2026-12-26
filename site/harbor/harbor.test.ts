@@ -181,4 +181,20 @@ describe("Blood harbor wasm", () => {
     goals.forEach((g, i) => expect(Math.abs(t[i * 3] - g)).toBeLessThan(0.5));
     expect(x.harbor_pour(tanks, 4, columns, per * 4 - 1, 0, 0, 1 / 60)).toBe(1);
   });
+
+  test("a pipe passes exactly its rate, keeps every streak inside, and moves them for the pointer", () => {
+    const { x } = boot();
+    const pipes = x.blood_alloc(28 * 2, 16), streaks = x.blood_alloc(24 * 192 * 2, 16);
+    const p = new Float32Array(x.memory.buffer, pipes, 14), s = new Float32Array(x.memory.buffer, streaks, 6 * 384);
+    p.fill(0); s.fill(0);
+    p.set([700, 90, 41, 230], 0); p.set([700, 90, 17, 230], 7);
+    for (let f = 0; f < 3000; f++) {
+      expect(x.harbor_rush(pipes, 2, streaks, 384, f < 1500 ? 2 : 0, 200, 45, 1 / 60)).toBe(0);
+      for (let k = 0; k < 384; k++) if (s[k * 6 + 5] > 0 && !(s[k * 6 + 1] >= 3 && s[k * 6 + 1] <= 87)) throw new Error(`streak ${k} left the pipe at ${s[k * 6 + 1]}`);
+    }
+    // 50 seconds, less the way to the middle.
+    expect(Math.abs(p[6] - 41 * 48.4)).toBeLessThan(12);
+    expect(Math.abs(p[13] - 17 * 48.4)).toBeLessThan(8);
+    expect(x.harbor_rush(pipes, 2, streaks, 383, 2, 0, 0, 1 / 60)).toBe(1);
+  });
 });

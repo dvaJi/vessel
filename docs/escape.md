@@ -41,6 +41,7 @@ curl -fsS http://127.0.0.1:<host_port><readiness>
 
 Notes:
 - The top-level Compose project name is `vessel-<project>-<environment>`, so different release files recreate the same containers/network/volumes.
+- A release behind the [proxy](deployment.md#updates-without-a-gap) has its own container, `vessel-<project>-<environment>-<workload>-r<id>`, and starting its file does not move traffic. To move it by hand, start the file, set `upstream` in `<state-dir>/proxy/routes.json` to the port in that file, and run `curl --unix-socket <state-dir>/proxy/control.sock http://proxy/reload`. Vessel writes that file again at its next deploy.
 - A rollback restores image and configuration references only; it does not undo database or volume data changes. Restore data from backups or run a reviewed migration instead.
 - Readiness failures can leave an unhealthy container running; bring the previous release's Compose file back up as above and inspect `docker logs`.
 
@@ -57,8 +58,8 @@ Decrypt host/environment secrets into `/etc/vessel/secrets/<project>/<environmen
 ## Control database backup and restore
 
 - Preferred: stop the daemon (or ensure no writes), then copy `vessel.db` (and any `-wal`/`-shm` files) to encrypted off-host storage with Restic. A consistent hot-copy alternative is `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` or `VACUUM INTO`. A consistent copy requires no active writer unless you use those SQLite backup methods.
-- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 1`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
-- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 1`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
+- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 2`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
+- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 2`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
 
 ## Removing Vessel while keeping workloads running
 

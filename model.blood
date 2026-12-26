@@ -5,6 +5,8 @@ pub const EXPOSURE_INTERNAL: str = "internal"
 pub const EXPOSURE_ACCESS: str = "access"
 pub const EXPOSURE_PUBLIC: str = "public"
 
+pub const UPDATE_RECREATE: str = "recreate"
+
 pub const ARCH_AMD64: str = "amd64"
 pub const ARCH_ARM64: str = "arm64"
 
@@ -45,6 +47,9 @@ pub struct WorkloadSpec {
     pub command: Vec<str> = [],
     /// Seconds an app may take to answer `readiness`; 0 keeps the short default.
     pub readiness_timeout: u64 = 0,
+    /// How a new release takes over: "" starts it beside the old one when that is possible,
+    /// "recreate" always stops the old container first.
+    pub update: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -323,6 +328,12 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
             names.push(wname.clone())
         }
         if wimage.len() == 0u64 { issues.push("workload '${wname}' needs an image") }
+        if w.update != "" && w.update != UPDATE_RECREATE {
+            issues.push("workload '${wname}' update must be 'recreate' or left out")
+        }
+        if wroutes.len() == 0u64 && wport > 0u64 && wreadiness.len() > 0u64 && !wreadiness.starts_with("/") {
+            issues.push("workload '${wname}' readiness must start with /")
+        }
         if wreplicas == 0u64 { issues.push("workload '${wname}' must have at least one replica") }
         if wmount.len() > 0u64 && !wmount.starts_with("/") {
             issues.push("workload '${wname}' mount_path must start with /")

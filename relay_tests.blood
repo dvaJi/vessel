@@ -1,0 +1,88 @@
+// Tests for vessel.relay: where requests and responses end. The process itself is tested by scripts/e2e-gapless.sh
+// and scripts/e2e-relay.py.
+namespace vessel.tests.relay;
+
+priv fn raw(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+/// Feeds `s` in pieces of `step` bytes. Returns how many bytes belong to the body, or None.
+priv fn chunked(s: str, step: u64) -> Option<u64> {
+    let b = raw(s)
+    let at: vessel.relay.Framing = vessel.relay.Framing.Chunked { step: vessel.relay.Chunk.Size { value: 0u64, digits: 0u64 } }
+    let used: u64 = 0u64
+    while used < b.len() && !(at is vessel.relay.Framing.Done) {
+        let to: u64 = if used + step < b.len() { used + step } else { b.len() }
+        match vessel.relay.follow(mut at, b.view_range(used, to)) {
+            Option.None => return Option.None,
+            Option.Some(n) => used = used + n,
+        }
+    }
+    if at is vessel.relay.Framing.Done { Option.Some(used) } else { Option.Some(0u64) }
+}
+
+test "a chunked body ends at the same byte however it is cut up" {
+    let body: str = "5\r\nhello\r\nA;x=1\r\n0123456789\r\n0\r\nTrail: er\r\n\r\n"
+    for step in 1u64..60u64 {
+        assert chunked("${body}GET / HTTP/1.1\r\n", step) == Option.Some(body.len())
+    }
+    assert chunked("5\r\nhel", 4u64) == Option.Some(0u64)
+}
+
+test "a chunked body that two readers could take differently is refused" {
+    for bad in ["5\nhello\r\n0\r\n\r\n", "\r\n", "-1\r\n", "5\r\nhelloX\r\n", "5\r\nhello\n0\r\n\r\n", "0\r\n\n", "1;a\n\r\n", "fffffffffffffffff\r\n", "0\r\nA: b\n\r\n"] {
+        assert chunked(bad, 3u64) == Option.None
+    }
+}
+
+test "requests: framing, unknown methods and refusals" {
+    match vessel.relay.read_request(raw("POST /a?b HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello").view_of()) {
+        .Head { len, body, head_only, keep, path } => {
+            assert len == 50u64 && !head_only && keep && path == "/a"
+            assert body == vessel.relay.Framing.Sized { left: 5u64 }
+        }
+        _ => assert false,
+    }
+    match vessel.relay.read_request(raw("PROPFIND / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n").view_of()) {
+        .Head { body, keep, .. } => assert !keep && body is vessel.relay.Framing.Chunked { .. },
+        _ => assert false,
+    }
+    assert vessel.relay.read_request(raw("GET / HTTP/1.1\r\nHost: x\r\n").view_of()) is vessel.relay.Asked.Wait
+    for bad in ["GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", "nonsense\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: xchunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5 5\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: x\r\nX: a\r\n Content-Length: 5\r\n\r\n", "POST / HTTP/1.1\r\nHost: x\r\nX: a\nContent-Length: 5\r\n\r\n",
+        "PROPFIND / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"] {
+        assert vessel.relay.read_request(raw(bad).view_of()) is vessel.relay.Asked.Bad { .. }
+    }
+}
+
+test "responses: when they end and whether the connection can be used again" {
+    let want: Vec<(str, bool, vessel.relay.Framing, bool)> = [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", false, vessel.relay.Framing.Sized { left: 3u64 }, true),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", true, vessel.relay.Framing.Done, true),
+        ("HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\n", false, vessel.relay.Framing.Done, true),
+        ("HTTP/1.1 200 OK\r\n\r\n", false, vessel.relay.Framing.UntilClose, false),
+        ("HTTP/1.1 204 No Content\r\nConnection: Close\r\n\r\n", false, vessel.relay.Framing.Done, false),
+        ("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", false, vessel.relay.Framing.Done, false),
+        ("HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", false, vessel.relay.Framing.Done, true),
+    ]
+    for (text, head_only, framing, reuse) in want {
+        match vessel.relay.read_response(raw(text).view_of(), head_only) {
+            .Head { len, body, keep, .. } => assert len == text.len() && body == framing && keep == reuse,
+            _ => assert false,
+        }
+    }
+    // Two lengths in one answer: whatever it is taken for, nobody else may use that connection.
+    for odd in ["HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"] {
+        match vessel.relay.read_response(raw(odd).view_of(), false) {
+            .Head { keep, .. } => assert !keep,
+            .Bad => (),
+            .Wait => assert false,
+        }
+    }
+    assert vessel.relay.read_response(raw("SSH-2.0-x\r\n\r\n").view_of(), false) is vessel.relay.Answered.Bad
+}

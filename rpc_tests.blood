@@ -143,7 +143,7 @@ test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
         let info: vessel.store.StatusInfo = result_of<vessel.store.StatusInfo>(r11.clone())?
         assert info.routes == 2i64
         assert info.jobs == 1i64
-        assert info.schema_version == 1i64
+        assert info.schema_version == 2i64
 
         let audit_denied = call(obs.clone(), "audit.list", "", "/state", { spec => runner_ok(spec) })
         assert !audit_denied.ok
@@ -195,13 +195,13 @@ test "recovery ends unfinished daemon jobs and flags only placements whose job h
         let live: vessel.store.JobRow = result_of<vessel.store.JobRow>(call(identity("ci", "production_ci"), "deploy", api_deploy("k0"), "/state", { spec => runner_ok(spec) }))?
         assert live.state == "done"
         let queued: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k1")))?
-        assert vessel.deploy.recover_interrupted()? == 1u64
+        assert vessel.deploy.recover_interrupted({ spec => runner_ok(spec) })? == 1u64
         assert vessel.store.get_placement("hel-1", "shop", "production", "api")?.map({ move p => p.status.clone() }) == Option.Some("deployed")
         assert vessel.store.get_job(queued.id)?.map({ move j => j.state.clone() }) == Option.Some("failed")
 
         let started: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k2")))?
         vessel.store.set_job_progress(started.id, "running", "pull", started.result.clone(), "", 1i64)?
-        assert vessel.deploy.recover_interrupted()? == 1u64
+        assert vessel.deploy.recover_interrupted({ spec => runner_ok(spec) })? == 1u64
         match vessel.store.get_placement("hel-1", "shop", "production", "api")? {
             Option.Some(p) => {
                 assert p.status == "interrupted"
@@ -213,7 +213,7 @@ test "recovery ends unfinished daemon jobs and flags only placements whose job h
         let retry: vessel.store.JobRow = result_of<vessel.store.JobRow>(call_queued("deploy", api_deploy("k2")))?
         assert retry.state == "failed"
         assert retry.result.contains("interrupted")
-        assert vessel.deploy.recover_interrupted()? == 0u64
+        assert vessel.deploy.recover_interrupted({ spec => runner_ok(spec) })? == 0u64
     }
 }
 
@@ -222,7 +222,7 @@ test "recovery leaves local CLI jobs alone" {
         seed_placements()?
         let req = vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "api", image: IMG }
         let prepared = vessel.deploy.prepare_deploy(req, vessel.deploy.LOCAL_PRINCIPAL.clone(), "administrator", "/state")?
-        assert vessel.deploy.recover_interrupted()? == 0u64
+        assert vessel.deploy.recover_interrupted({ spec => runner_ok(spec) })? == 0u64
         assert vessel.store.get_job(prepared.job.id)?.map({ move j => j.state.clone() }) == Option.Some("queued")
     }
 }

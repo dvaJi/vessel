@@ -159,6 +159,16 @@ describe("site output and landing page", () => {
     for (const mb of values) expect(html).toContain(`height="${mb}"/></svg>`);
   });
 
+  test("the speed section repeats the proxy measurements and says they are an estimate", () => {
+    const html = read("index.html"), docs = readFileSync(join(DIST, "docs", "deployment.md"), "utf8");
+    const values = [...html.matchAll(/data-rps="(\d+)"/g)].map((m) => Number(m[1]));
+    expect(values.length).toBe(2);
+    expect(docs).toContain(`| Requests per second | about ${values[0].toLocaleString("en-US")} | about ${values[1].toLocaleString("en-US")} |`);
+    expect(html).toContain("An estimate from one laptop");
+    // The no-script drawing is to scale too.
+    expect(html).toContain(`width="${((values[1] / values[0]) * 100).toFixed(1)}" height="10"/></svg><i`);
+  });
+
   test("only pages with an exhibit load the exhibits, and each plate has a still image behind it", () => {
     for (const id of DOC_IDS) {
       const page = read(id === "index" ? "docs/index.html" : `docs/${id}.html`);
@@ -166,7 +176,7 @@ describe("site output and landing page", () => {
     }
     expect(read("docs/cli.html")).not.toContain("harbor.js");
     const html = read("index.html");
-    expect((html.match(/data-exhibit="/g) || []).length).toBe(4);
+    expect((html.match(/data-exhibit="/g) || []).length).toBe(5);
     expect((html.match(/class="plate-still"/g) || []).length).toBe(3);
   });
 

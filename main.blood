@@ -4,8 +4,9 @@ namespace vessel
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv: Vec<str> = std.os.args()
+        let sub_name: str = ""
         let cmd_name: str = match vessel.cli.parse_args(argv.clone()) {
-            Result.Ok(a) => a.words.get_cloned(0u64) ?? "",
+            Result.Ok(a) => { sub_name = a.words.get_cloned(1u64) ?? ""; a.words.get_cloned(0u64) ?? "" }
             Result.Err(_) => "",
         }
         if vessel.cli.is_help(argv.clone()) {
@@ -13,6 +14,8 @@ pub fn main() -> u8 {
             if wrote { 0u8 } else { 1u8 }
         } else if cmd_name == "rpc" {
             vessel.cli.run_rpc(argv.clone())
+        } else if cmd_name == "proxy" && sub_name == "run" {
+            vessel.cli.run_proxy(argv.clone())
         } else if cmd_name == "ui" {
             vessel.cli.run_ui(argv.clone())
         } else if cmd_name == "app" {

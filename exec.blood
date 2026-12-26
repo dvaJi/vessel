@@ -73,6 +73,52 @@ pub fn compose_up(compose_path: str) -> vessel.exec.RunSpec {
     }
 }
 
+/// Stops and removes one service of a release file. Never `down` or `--remove-orphans`: every workload
+/// of the environment shares the Compose project.
+pub fn compose_remove(compose_path: str, service: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["docker", "compose", "-f", compose_path.clone(), "rm", "--stop", "--force", service.clone()],
+        timeout_ns: 120_000_000_000u64,
+    }
+}
+
+/// Ids of a service's containers, stopped ones included.
+pub fn compose_ids(compose_path: str, service: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["docker", "compose", "-f", compose_path.clone(), "ps", "-a", "-q", service.clone()],
+        timeout_ns: 30_000_000_000u64,
+    }
+}
+
+/// One line per container: status, restart count, start time.
+pub fn container_state(ids: Vec<str>) -> vessel.exec.RunSpec {
+    let argv: Vec<str> = ["docker", "inspect", "--format", "{{.State.Status}} {{.RestartCount}} {{.State.StartedAt}}"]
+    for id in ids { argv.push(id.clone()) }
+    vessel.exec.RunSpec { argv, timeout_ns: 30_000_000_000u64 }
+}
+
+/// Release numbers of the containers that exist for one workload.
+pub fn workload_releases(project: str, environment: str, workload: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: [
+            "docker", "ps", "-a",
+            "--filter", "label=vessel.project=${project}",
+            "--filter", "label=vessel.environment=${environment}",
+            "--filter", "label=vessel.workload=${workload}",
+            "--format", "{{.Label \"vessel.release\"}}",
+        ],
+        timeout_ns: 30_000_000_000u64,
+    }
+}
+
+/// Succeeds on any HTTP answer, also an error status: the process listens and speaks HTTP.
+pub fn probe_any(port: u64) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["curl", "-sS", "-o", "/dev/null", "--max-time", "3", "http://127.0.0.1:${port}/"],
+        timeout_ns: 8_000_000_000u64,
+    }
+}
+
 pub fn probe(port: u64, path: str) -> vessel.exec.RunSpec {
     let url: str = "http://127.0.0.1:${port}${path}"
     vessel.exec.RunSpec {

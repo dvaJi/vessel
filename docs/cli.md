@@ -11,7 +11,7 @@
 - **Deploy/rollback outcome:** a deployment or rollback that executes and fails prints its **job JSON** (or rollback outcome JSON) and exits `1`. Policy/validation errors (before side effects) still exit `2` with the error envelope.
 - **Flags:** `--flag value` pairs may appear before, between or after positional words. Unknown flags fail with `bad_request`. `--dry-run`, `--json`, `--help`/`-h` take no value.
 - **Defaults:** `--db .vessel/vessel.db`, `--inventory vessel-inventory.json`, `--state-dir .vessel/data`, `--socket /run/vessel/daemon.sock`, `--provider memory`, `--cloudflare-config /etc/vessel/cloudflare-curl.conf`.
-- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 1`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
+- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 2`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
 - **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
 - **Project resolution:** `deploy`, `rollback`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
 
@@ -29,6 +29,8 @@
 | `routes list` | Show route records | yes | observer+ |
 | `deploy` | Deploy an image to an existing placement | yes | deployment_agent (non-prod), production_ci, administrator |
 | `rollback` | Restore a prior release (dry-run or real) | yes | same as `deploy` |
+| `proxy run` | The proxy process, for updates without a gap | no | local only |
+| `proxy enable`, `disable`, `status` | Let deploys use the proxy, or show what it serves | yes | local only |
 | `job get` | Show one job with stage/result/output | yes | observer+ |
 | `logs` | Recent jobs (with outputs) for a workload | yes | observer+ |
 | `history` | Releases for a workload, newest first | yes | observer+ |
@@ -94,7 +96,7 @@ For each server in the inventory, runs the fixed argv `ssh -o BatchMode=yes -o C
 Prints the control DB schema version and counters:
 
 ```json
-{"schema_version":1,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
+{"schema_version":2,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
 ```
 
 ### `vessel plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]`
@@ -164,7 +166,7 @@ Prints the job row:
 
 - Exit code `0` when `state` is `done`; `1` when `state` is `failed` (the job JSON still prints; `stage` is the failed step, `result` holds the error).
 - The same `--idempotency-key` with the same request returns the stored job (no new release); a different request under the same key fails with `conflict`.
-- Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line.
+- Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line, or `kept serving` when the old container was never stopped. Without a readiness path the line is `running: ok`. Behind the proxy there are also `switch:` and `remove release N:` lines, and the job ends about 10 seconds after traffic moved.
 
 ### `vessel rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME] [--dry-run] [--idempotency-key KEY] [--request-id ID]`
 
@@ -179,6 +181,21 @@ Validates the target release and either returns a dry-run plan (`dry_run: true`,
 - Rejects a target that belongs to another placement, is `failed`, or is already active (`conflict`).
 - A failed rollback prints `state: "failed"`, `stage: "readiness"`/`"compose-up"` and exits `1`; the active release stays unchanged (compensation runs the current active Compose file).
 - `--dry-run` does not write the DB or run Docker.
+
+### `vessel proxy run [--state-dir DIR]`
+
+The proxy process for updates without a gap. Runs until it is stopped, opens no database, prints `{"ok":true,"message":"proxy ready",...}` when it listens, and exits 2 when it cannot start. Run it as a service; see [Updates without a gap](deployment.md#updates-without-a-gap).
+
+### `vessel proxy enable [--state-dir DIR]` / `vessel proxy disable` / `vessel proxy status`
+
+`enable` lets later deploys use the running proxy. `--state-dir` must be absolute and the same for the daemon, the proxy and this command. All three print:
+
+```json
+{"enabled":true,"dir":"/var/lib/vessel/state/proxy",
+ "apps":[{"target":"hel-1/shop/production/api","release":12,"listen_port":8080,"upstream_port":20012}]}
+```
+
+`apps` are the releases that traffic goes to through the proxy. `disable` affects later deploys; stop the service once `apps` is empty. Not available over RPC.
 
 ### `vessel job get JOB_ID`
 
@@ -240,7 +257,7 @@ Prints usage text (no database touched).
 |---|---|---|
 | `--db PATH` | all DB commands, `daemon` | SQLite control DB path (default `.vessel/vessel.db`) |
 | `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
-| `--state-dir DIR` | `deploy`, `rollback`, `daemon` | release Compose file root (default `.vessel/data`) |
+| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable` | release Compose file root (default `.vessel/data`) |
 | `--server ALIAS` | `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list` | server alias / destination |
 | `--project NAME` | `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list` | project name / disambiguation / filter |
 | `--env ENV` | `app new`, `deploy`, `rollback`, `logs`, `history` | environment (default `production`) |
