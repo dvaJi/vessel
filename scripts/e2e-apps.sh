@@ -14,6 +14,11 @@ APPS=("$@")
 PREFIX="e2eapps$RANDOM"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vessel-apps.XXXXXX")"
 JAR="$TMP/cookies"
+# The login every new Umami starts with, from its documentation. Not a secret.
+UMAMI_USER=admin
+UMAMI_DEFAULT=umami
+# Only for the Forgejo container of this run.
+FORGEJO_PASS="T1!$(openssl rand -hex 16)"
 cd "$TMP"
 
 cleanup() {
@@ -58,7 +63,7 @@ works() { # APP URL
       ;;
     umami)
       expect 200 "tracking script" "$2/script.js"
-      expect 200 "sign in, through its database" -H 'content-type: application/json' -d '{"username":"admin","password":"umami"}' "$2/api/auth/login"
+      expect 200 "sign in, through its database" -H 'content-type: application/json' -d "{\"username\":\"$UMAMI_USER\",\"password\":\"$UMAMI_DEFAULT\"}" "$2/api/auth/login"
       ;;
     grafana)
       expect 200 "admin password from the secret" -u "admin:$(secret GRAFANA_ADMIN_PASSWORD)" "$2/api/org"
@@ -74,9 +79,9 @@ works() { # APP URL
       ;;
     forgejo)
       expect 200 "web page" "$2/"
-      expect 403 "sign-up closed" -d 'user_name=eve&email=eve@example.com&password=e2e-Passw0rd!&retype=e2e-Passw0rd!' "$2/user/sign_up"
-      docker exec "vessel-$PROJECT-production-forgejo" forgejo admin user create --admin --username owner --email owner@example.com --password 'e2e-Passw0rd!' >/dev/null || fail "cannot create the admin"
-      expect 201 "create a repository" -u 'owner:e2e-Passw0rd!' -H 'content-type: application/json' -d '{"name":"demo","auto_init":true}' "$2/api/v1/user/repos"
+      expect 403 "sign-up closed" -d "user_name=eve&email=eve@example.com&password=$FORGEJO_PASS&retype=$FORGEJO_PASS" "$2/user/sign_up"
+      docker exec "vessel-$PROJECT-production-forgejo" forgejo admin user create --admin --username owner --email owner@example.com --password "$FORGEJO_PASS" >/dev/null || fail "cannot create the admin"
+      expect 201 "create a repository" -u "owner:$FORGEJO_PASS" -H 'content-type: application/json' -d '{"name":"demo","auto_init":true}' "$2/api/v1/user/repos"
       expect 200 "git over HTTP" "$2/owner/demo.git/info/refs?service=git-upload-pack"
       ;;
   esac
