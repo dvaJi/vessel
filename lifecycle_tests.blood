@@ -210,6 +210,88 @@ test "a daemon that dies while it stops or deploys a stopped app" {
     }
 }
 
+/// Moves `web` to other addresses.
+priv fn moved(hosts: Vec<str>, port: u64, down: bool, mut seen: Vec<str>) -> vessel.plan.ApplyResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let w: vessel.model.WorkloadSpec = web()
+    w.host_port = port
+    w.routes = []
+    for x in hosts { w.routes.push(vessel.model.RouteSpec { host: x.clone(), exposure: "public" }) }
+    let id: i64 = planned([w], "z2")?
+    vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, down && op.kind == vessel.edge.OP_REMOVE_DNS, op) })?
+}
+
+test "an address that an app no longer names goes, after the new one works" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub {}
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        // Cloudflare does not take the old one away: the change counts, and says what is left.
+        let r = moved(["new.example.com"], 0u64, true, mut seen)?
+        assert r.left.len() == 1u64 && r.left[0].starts_with("shop.example.com: ")
+        assert seen[seen.len() - 1u64] == "remove_dns shop.example.com z1 t-z1" && seen[0].contains("new.example.com z2")
+        assert vessel.store.get_route("shop.example.com")? is Option.Some(_) && vessel.store.get_route("new.example.com")? is Option.Some(_)
+        // The next plan tries again, in the zone the address was made in.
+        seen.clear()
+        assert moved(["new.example.com"], 0u64, false, mut seen)?.left.len() == 0u64
+        assert seen == ["remove_dns shop.example.com z1 t-z1"] && vessel.store.get_route("shop.example.com")? is Option.None
+        // An app without an address of its own any more.
+        seen.clear()
+        assert moved([], 0u64, false, mut seen)?.left.len() == 0u64 && seen == ["remove_dns new.example.com z2 t-z2"]
+        assert vessel.store.list_routes()?.len() == 0u64
+    }
+}
+
+test "a new address that fails leaves the old one alone" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub {}
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        let w: vessel.model.WorkloadSpec = web()
+        w.routes = [vessel.model.RouteSpec { host: "new.example.com", exposure: "public" }]
+        let id: i64 = planned([w], "z1")?
+        assert said(try { Result.Ok(vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, true, op) })?) } catch { e => Result.Err(e) }) != "ok"
+        assert count(seen.clone(), "remove_dns shop.example.com") == 0u64 && vessel.store.get_route("shop.example.com")? is Option.Some(_)
+    }
+}
+
+test "a release is asked at the port it has, not at the one the app has now" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub {}
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        let w: vessel.model.WorkloadSpec = web()
+        w.readiness = "/up"
+        w.host_port = 9000u64
+        let id: i64 = planned([w], "z1")?
+        let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, false, op) })?
+        h.calls.clear()
+        assert ask("stop", mut h)? == "done" && ask("start", mut h)? == "done"
+        assert count(h.calls.clone(), "127.0.0.1:8080/up") == 1u64 && count(h.calls.clone(), ":9000") == 0u64
+        assert deploy("web", IMG, mut h)? == "done" && count(h.calls.clone(), "127.0.0.1:9000/up") == 1u64
+    }
+}
+
+test "the data is where the active release has it, also after a rollback" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { volumes: ["vessel-shop-production-web-data", "vessel-shop-production-web-new"] }
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        let w: vessel.model.WorkloadSpec = web()
+        w.volume = "web-new"
+        let id: i64 = planned([w], "z1")?
+        let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, false, op) })?
+        // Given, but not deployed yet.
+        assert vessel.deploy.running_spec("hel-1", "shop", "production", "web")?.volume == "web-data"
+        assert deploy("web", IMG, mut h)? == "done" && vessel.deploy.running_spec("hel-1", "shop", "production", "web")?.volume == "web-new"
+        let back = vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "web", to_release: 1i64 }
+        assert vessel.deploy.rollback(back, "ann", "administrator", { s => docker(mut h, s) })?.state == "done"
+        assert vessel.deploy.running_spec("hel-1", "shop", "production", "web")?.volume == "web-data"
+        h.calls.clear()
+        assert remove(true, false, mut h, mut seen) == "done"
+        assert count(h.calls.clone(), "docker volume rm vessel-shop-production-web-data") == 1u64
+    }
+}
+
 test "who may stop, start and remove" {
     for op in ["app.stop", "app.start"] {
         assert vessel.policy.allowed("deployment_agent", op.clone()) && vessel.policy.env_allowed("deployment_agent", op.clone(), "staging") && !vessel.policy.env_allowed("deployment_agent", op.clone(), "production")

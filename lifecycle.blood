@@ -128,17 +128,18 @@ pub fn prepare_remove(q: vessel.lifecycle.RemoveRequest, principal: str, role: s
 }
 
 /// Another app of the same project and environment that has this volume.
-priv fn shares_volume(work: vessel.deploy.JobWork, volume: str) -> Option<str> needs { sql.Db } fails { vessel.err.VError } {
+priv fn shares_volume(work: vessel.deploy.JobWork, volume: str) -> Option<str> needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
     for row in vessel.store.list_workloads(work.server.clone(), work.project.clone(), work.environment.clone())? {
         if row.name == work.workload { continue }
         let w: vessel.model.WorkloadSpec = match vessel.model.decode_json<vessel.model.WorkloadSpec>(row.spec.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
-        if w.volume == volume { return Option.Some(row.name.clone()) }
+        let now: vessel.model.WorkloadSpec = vessel.deploy.running_spec(work.server.clone(), work.project.clone(), work.environment.clone(), row.name.clone())?
+        if w.volume == volume || now.volume == volume { return Option.Some(row.name.clone()) }
     }
     Option.None
 }
 
 /// Deletes the volume of an app. Returns a line for the job. Docker refuses while a container uses it.
-priv fn drop_volume(work: vessel.deploy.JobWork, volume: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+priv fn drop_volume(work: vessel.deploy.JobWork, volume: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
     match vessel.lifecycle.shares_volume(work.clone(), volume.clone())? { Option.Some(other) => return "volume ${volume}: kept, because '${other}' uses it too\n", Option.None => () }
     let name: str = "vessel-${work.project}-${work.environment}-${volume}"
     let listed: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["docker", "volume", "ls", "-q", "--filter", "name=${name}"], timeout_ns: 30_000_000_000u64 })
@@ -175,8 +176,13 @@ priv fn execute_remove(work: vessel.deploy.JobWork, mut log: str, run: (vessel.e
     let res: vessel.exec.RunResult = vessel.preview.drop_containers(work.clone(), run)
     if !res.ok { fail vessel.err.VError.Execution { message: "cannot remove the containers: ${vessel.deploy.step_line(res)}" } }
     log = "${log}containers: removed\n"
-    if spec.volume.len() > 0u64 {
-        let line: str = if d.delete_data { vessel.lifecycle.drop_volume(work.clone(), spec.volume.clone(), run)? } else { "volume vessel-${work.project}-${work.environment}-${spec.volume}: kept\n" }
+    // What it was last given, and what it really had: a rollback or a failed deploy leaves the two apart.
+    let volumes: Vec<str> = [spec.volume.clone()]
+    let had: str = vessel.deploy.running_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?.volume.clone()
+    if had != spec.volume { volumes.push(had) }
+    for volume in volumes {
+        if volume.len() == 0u64 { continue }
+        let line: str = if d.delete_data { vessel.lifecycle.drop_volume(work.clone(), volume.clone(), run)? } else { "volume vessel-${work.project}-${work.environment}-${volume}: kept\n" }
         log = "${log}${line}"
     }
     vessel.build.forget_all(vessel.build.AppName { server: work.server.clone(), project: work.project.clone(), environment: work.environment.clone(), workload: work.workload.clone() }, d.state_dir.clone(), run)?
@@ -216,7 +222,7 @@ pub fn stop_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> ves
     vessel.lifecycle.mark(work, STOPPED.clone())?
 }
 
-priv fn execute_start(work: vessel.deploy.JobWork, mut log: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+priv fn execute_start(work: vessel.deploy.JobWork, mut log: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let p = vessel.lifecycle.find(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
     let rel: vessel.store.ReleaseRow = match vessel.store.get_release(p.active_release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.Conflict { message: "'${p.workload}' has no active release; deploy it" } }
     let up: vessel.exec.RunResult = vessel.deploy.up_again(rel.clone(), run)

@@ -186,7 +186,7 @@ priv fn require_server(name: str) -> vessel.panel.store.ServerRow needs { sql.Db
 priv fn ask(cfg: vessel.panel.Config, s: vessel.panel.store.ServerRow, me: vessel.panel.store.PersonRow, op: str, payload: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
     let line: str = std.json.encode(vessel.rpc.Request { id: "panel", op: op.clone(), payload: payload.clone(), actor: me.name.clone(), actor_role: me.role.clone() })
     if line.len() >= vessel.rpc.MAX_FRAME_BYTES { fail vessel.err.VError.BadRequest { message: "this is more than a server takes at once (64 KiB)" } }
-    let timeout: u64 = if op == "apply" || op.starts_with("github.") { vessel.panel.ssh.APPLY_TIMEOUT_NS } else { vessel.panel.ssh.TIMEOUT_NS }
+    let timeout: u64 = if op == "apply" || op == "app.remove" || op.starts_with("github.") { vessel.panel.ssh.APPLY_TIMEOUT_NS } else { vessel.panel.ssh.TIMEOUT_NS }
     let reply: str = vessel.panel.ssh.ask(cfg.dir.clone(), cfg.socket.clone(), s.clone(), line, timeout, run)?
     let r: vessel.rpc.Response = match vessel.model.decode_json<vessel.rpc.Response>(reply) {
         Result.Ok(r) => r,

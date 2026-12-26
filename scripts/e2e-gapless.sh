@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Updates without a gap, with real containers and constant traffic.
-# Needs Docker with Compose, curl and python3. Uses 127.0.0.1:$PORT and the port after it, and private ports
+# Needs Docker with Compose, curl and python3. Uses 127.0.0.1:$PORT and the two ports after it, and private ports
 # from 20001, so do not run it on a server that already uses Vessel's proxy.
 set -euo pipefail
 
@@ -219,6 +219,22 @@ PLAN="$("${V[@]}" --inventory "$TMP/inv.json" plan --file "$TMP/manifest.json" |
 answers "$OTHER" || fail "the app that was made again does not answer"
 ok "a removed app is gone, and can be made again"
 
+# Another port for an app that exists, and back with a rollback.
+MOVED=$((PORT + 2))
+apply() { PLAN="$("${V[@]}" --inventory "$TMP/inv.json" plan --file "$1" | sed -n 's/.*"plan_id":\([0-9]*\).*/\1/p')"; "${V[@]}" apply --plan "$PLAN" >/dev/null || fail "apply $1"; }
+BEFORE="$("${V[@]}" deploy other "${AT[@]}" --image "$V1" | grep -o 'release\\*":[0-9]*' | head -n 1 | tr -dc 0-9)"
+[ -n "$BEFORE" ] || fail "no release in the answer"
+sed "s/\"host_port\":$OTHER/\"host_port\":$MOVED/" "$TMP/manifest.json" > "$TMP/moved.json"
+apply "$TMP/moved.json"
+answers "$OTHER" || fail "an apply alone moved the port"
+"${V[@]}" deploy other "${AT[@]}" --image "$V1" >/dev/null || fail "deploy with another port"
+answers "$MOVED" || fail "the app does not answer at its new port"
+if answers "$OTHER"; then fail "the app still answers at its old port"; fi
+"${V[@]}" rollback other "${AT[@]}" --to "$BEFORE" >/dev/null || fail "rollback to the old port"
+answers "$OTHER" || fail "a rollback does not bring the old port back"
+apply "$TMP/manifest.json"
+ok "an app moves to another port, and back"
+
 # 8. Off again.
 "${V[@]}" proxy disable >/dev/null || fail "proxy disable"
 deploy "$V1" >/dev/null || fail "deploy after disable"
@@ -232,6 +248,13 @@ ok "proxy disabled and stopped"
 if answers "$PORT"; then fail "a stopped app answers without the proxy"; fi
 "${V[@]}" start web "${AT[@]}" >/dev/null || fail "start without the proxy"
 answers "$PORT" || fail "a started app does not answer without the proxy"
+BEFORE="$("${V[@]}" deploy web "${AT[@]}" --image "$V1" | grep -o 'release\\*":[0-9]*' | head -n 1 | tr -dc 0-9)"
+sed "s/\"host_port\":$PORT/\"host_port\":$MOVED/" "$TMP/manifest.json" > "$TMP/moved.json"
+apply "$TMP/moved.json"
+"${V[@]}" deploy web "${AT[@]}" --image "$V1" >/dev/null || fail "deploy with another port, without the proxy"
+answers "$MOVED" || fail "no answer at the new port without the proxy"
+"${V[@]}" rollback web "${AT[@]}" --to "$BEFORE" >/dev/null || fail "rollback to the old port without the proxy"
+answers "$PORT" || fail "a rollback does not bring the old port back without the proxy"
 "${V[@]}" remove web "${AT[@]}" >/dev/null || fail "remove without the proxy"
 [ -z "$(containers)" ] || fail "a removed app has containers: $(containers)"
 ok "stop, start and remove without the proxy"

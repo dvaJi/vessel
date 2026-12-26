@@ -210,8 +210,41 @@ priv fn settle(compose_path: str, service: str, run: (vessel.exec.RunSpec) -> ve
     ""
 }
 
+/// The volume that a release has, or "". The app may have been given another one since, and a rollback goes
+/// back to the one of that release.
+pub fn volume_of(rel: vessel.store.ReleaseRow, now: str) -> str needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(rel.compose_path.clone())? } catch { _ => return now.clone() }
+    let head: str = "name: \"vessel-${rel.project}-${rel.environment}-"
+    for line in text.split("\n") {
+        let t: str = line.trim().clone()
+        if t.starts_with(head.clone()) { return t.replace(head.clone(), "").replace("\"", "") }
+    }
+    ""
+}
+
+/// The spec of an app, with the volume that its data is in now.
+pub fn running_spec(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(server.clone(), project.clone(), environment.clone(), workload.clone())?
+    // The release stays marked while the app is being removed.
+    for r in vessel.store.list_releases(server, project, environment, workload)? {
+        if r.state == "active" { w.volume = vessel.deploy.volume_of(r.clone(), w.volume.clone()) }
+    }
+    w
+}
+
+/// The port on the server that a release publishes, or 0. The app may have been given another one since.
+priv fn published(compose_path: str, now: u64) -> u64 needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(compose_path)? } catch { _ => return now }
+    for line in text.split("\n") {
+        let parts: Vec<str> = line.trim().split("127.0.0.1:")
+        if parts.len() != 2u64 || !line.trim().starts_with("- ") || parts[0].len() > 3u64 { continue }
+        return (parts[1].split(":").get_cloned(0u64) ?? "").parse_u64() ?? now
+    }
+    0u64
+}
+
 /// Checks a release that was just started. Returns (what is wrong or "", line for the job output).
-pub fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Clock } {
+pub fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Clock, std.sys.Fs } {
     let beside: bool = rel.listen_port > 0i64
     if spec.database.len() > 0u64 {
         return match vessel.deploy.wait_up(vessel.db.ping(rel.compose_path.clone(), spec.clone()), vessel.deploy.READINESS_ATTEMPTS, vessel.db.START_SECONDS, run) {
@@ -219,7 +252,7 @@ pub fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSp
             Option.None => ("the database did not answer within ${vessel.db.START_SECONDS} seconds", ""),
         }
     }
-    let port: u64 = if rel.upstream_port > 0i64 { rel.upstream_port.to_u64() } else if vessel.compose.is_exposed(spec.clone()) { vessel.compose.host_port(spec.clone()) } else { 0u64 }
+    let port: u64 = if rel.upstream_port > 0i64 { rel.upstream_port.to_u64() } else if vessel.compose.is_exposed(spec.clone()) { vessel.deploy.published(rel.compose_path.clone(), vessel.compose.host_port(spec.clone())) } else { 0u64 }
     let attempts: u64 = if beside { vessel.deploy.BESIDE_ATTEMPTS } else { vessel.deploy.READINESS_ATTEMPTS }
     if spec.readiness.len() > 0u64 && port > 0u64 {
         return match vessel.deploy.wait_up(vessel.exec.probe(port, spec.readiness.clone()), attempts, spec.readiness_timeout, run) {
