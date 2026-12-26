@@ -285,6 +285,8 @@ for round in range(2):
 if len(v.listed("main", "scheduled")) != 1 or len(v.listed("other", "scheduled")) != 1 or len(v.listed("main", "manual")) != 1 or len(v.listed("main", "safety")) != 2 or len(v.listed("other", "safety")) != 1:
     fail(f"what is kept: {v.rpc('backup.list')}")
 v.restore("other", v.listed("other", "scheduled")[0]["snapshot"])
+for w in ("main", "other"):
+    v.rpc("backup.plan", every="off", **v.place(w))  # Or the real hour could come during the rest of this test.
 ok("the schedule runs, and thins out only its own backups of each database")
 
 q(v, "main", Q["bulk"])
