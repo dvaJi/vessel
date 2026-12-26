@@ -1,6 +1,6 @@
 # Daemon and RPC
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 The daemon owns the per-host control database and executes deployments. Agents and CI reach it through `vessel rpc`, a DB-free stdio bridge that forwards one request line over a Unix-domain socket. Identity comes from the socket peer's **uid**, never from the request payload.
 
@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 - `vessel rpc` needs only stdio, `std.sys.Unix` and `std.sys.Net`; it opens **no database** (so it works as an unprivileged SSH forced command).
-- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 4`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
+- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 5`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
 - Local CLI mode is separate: it runs in-process against the local DB as principal `operator`/`administrator`. See [CLI reference](cli.md).
 
 ## Principals and identity
@@ -40,11 +40,11 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 
 | Role | Ops allowed (RPC) | Environment restriction |
 |---|---|---|
-| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets` | — |
-| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `db.connect`, `backup.run`, `backup.plan` | none of these in `production` |
-| `production_ci` | those reads + `deploy`, `rollback` | no plan/apply; placements must already exist; production requires an image digest |
+| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets`, `build.list`, `builder.get`, `github.status` | — |
+| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `db.connect`, `backup.run`, `backup.plan`, `build`, `build.log`, `build.auto` | none of these in `production` |
+| `production_ci` | those reads + `deploy`, `rollback`, `build` | no plan/apply; placements must already exist; production requires an image digest, or a build made on this server |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
-| `administrator` | everything; only this role may use `db.create`, `backup.target.set`, `backup.target.remove`, `restore` and `audit.list` | — |
+| `administrator` | everything; only this role may use `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*` ops | — |
 | `panel` | nothing of its own except `whoami`; acts for a person with the role in `actor_role` | that role's |
 
 Denied calls return `{"ok":false,...,"error_code":"forbidden","error_message":"role '<role>' cannot ..."}`. Ops that mutate policy/state check the matrix inside the operation as well (`plan.create`, `apply`, `deploy`, `rollback`), so a direct RPC call cannot bypass role checks. RPC dispatch checks the role **before** decoding payloads for those ops, so an unauthorized caller always receives `forbidden` rather than a payload validation error.
@@ -94,9 +94,19 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `apply` | `ApplyRequest {plan_id: i64}` | `ApplyResult {plan_id, server, generation, routes}` | role checked before payload decode; uses the edge provider selected when the daemon started |
 | `deploy` | `DeployRequest {server, project="", environment="production", workload, image, idempotency_key="", request_id=""}` | `JobRow` | policy + production digest check, then `state: "queued"`; poll `job.get` ([Jobs](#jobs)) |
 | `rollback` | `RollbackRequest {server, project="", environment="production", workload, to_release, dry_run=false, idempotency_key="", request_id=""}` | `RollbackOutcome` | role checked before payload decode; `state: "queued"` with `job_id`, or the plan for `dry_run` |
+| `build` | `{server, project="", environment="production", workload, commit="", no_cache=false, idempotency_key=""}` | `JobRow` | same as `deploy`. The job of kind `build` ends with `deploy: job N` in its `output`; poll that one too |
+| `build.list` | `{server, project, environment="production", workload}` | `{git, builds, watch, stale}` | observer+; the newest 20 |
+| `build.log` | `{job}` | `{job, text}` | deployment_agent (non-production), administrator; also while the build runs. Values of secrets are replaced by `***` |
+| `build.auto` | `{server, project, environment="production", workload, auto}` | same as `build.list` | deployment_agent (non-production), administrator |
+| `builder.get`, `builder.set` | `{memory="2g", cpus=0, minutes=45, cache="10g"}` | the same | read: observer+; change: administrator |
+| `github.status` | `{check=false}` | `{kind, name, install_url, accounts, at, by, error, new_key}` | observer+; `kind` is `app`, `token` or empty. Only `check` asks GitHub |
+| `github.app` | `{code}` or `{app_id, key}`, and `api=""` | same as `github.status` | administrator; `code` comes from [GitHub's manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) |
+| `github.token` | `{token, api=""}` | same as `github.status` | administrator |
+| `github.disconnect` | ignored | same as `github.status` | administrator |
+| `github.repos`, `github.branches` | ignored, `{repo}` | `{repos: [{full_name, private, default_branch}...]}`, `{branches: [...]}` | administrator |
 | `settings.list` | `ListRequest {server, project, environment="production"}` | `ListResult {settings, redeploy_needed}` | observer+; the `value` of a secret is always empty |
-| `settings.set` | `SetRequest {server, project, environment="production", workload="", secret=false, values=[{name, value}], dotenv=""}` | `ChangeResult {changed, redeploy_needed, new_key}` | deployment_agent (non-production), administrator; `dotenv` takes the text of a `.env` file; the whole request has to fit in 64 KiB |
-| `settings.unset` | `UnsetRequest {server, project, environment="production", workload="", names}` | `ChangeResult` | same as `settings.set` |
+| `settings.set` | `SetRequest {server, project, environment="production", workload="", build=false, secret=false, values=[{name, value}], dotenv=""}` | `ChangeResult {changed, redeploy_needed, new_key}` | deployment_agent (non-production), administrator; `dotenv` takes the text of a `.env` file; the whole request has to fit in 64 KiB |
+| `settings.unset` | `UnsetRequest {server, project, environment="production", workload="", build=false, names}` | `ChangeResult` | same as `settings.set` |
 | `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
 | `app.logs` | `AppQuery` with `lines=200` | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
 | `app.restart` | `RestartRequest {server, project, environment="production", workload, idempotency_key=""}` | `JobRow` | same as `app.logs`; a job like `deploy` |
@@ -117,7 +127,7 @@ Request/response examples:
 
 ```sh
 printf '{"v":1,"id":"r1","op":"status"}\n' | vessel rpc --socket /run/vessel/daemon.sock
-# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":4,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
+# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":5,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
 
 printf '{"v":1,"id":"r2","op":"routes.list","payload":"{\\"server\\":\\"hel-1\\"}"}\n' | vessel rpc --socket /run/vessel/daemon.sock
 

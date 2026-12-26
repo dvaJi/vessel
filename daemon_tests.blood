@@ -57,7 +57,7 @@ test "daemon handle_conn resolves peer uid and answers status over a socketpair"
                     Result.Ok(r) => {
                         assert r.ok
                         assert r.id == "r1"
-                        assert r.result.contains(r#""schema_version":4"#)
+                        assert r.result.contains(r#""schema_version":5"#)
                     }
                     Result.Err(_) => assert false,
                 }

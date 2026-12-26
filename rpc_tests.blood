@@ -143,7 +143,7 @@ test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
         let info: vessel.store.StatusInfo = result_of<vessel.store.StatusInfo>(r11.clone())?
         assert info.routes == 2i64
         assert info.jobs == 1i64
-        assert info.schema_version == 4i64
+        assert info.schema_version == 5i64
 
         let audit_denied = call(obs.clone(), "audit.list", "", "/state", { spec => runner_ok(spec) })
         assert !audit_denied.ok

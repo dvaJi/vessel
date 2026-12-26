@@ -331,7 +331,11 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
         fail vessel.err.VError.Forbidden { message: "role '${role}' cannot deploy to '${req.environment}'" }
     }
     let project: str = vessel.deploy.resolve_project(req.server.clone(), req.environment.clone(), req.workload.clone(), req.project.clone())?
-    if req.environment == "production" && !req.image.contains("@sha256:") {
+    if req.image.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "an image is required; an app from a repository is built with: vessel build" } }
+    if vessel.build.is_local(req.image.clone()) {
+        // Vessel knows exactly which image this is, so production takes it too.
+        let _ = vessel.build.require_known(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), req.image.clone())?
+    } else if req.environment == "production" && !req.image.contains("@sha256:") {
         fail vessel.err.VError.BadRequest { message: "production deploys require an immutable image digest (image@sha256:...)" }
     }
     let placement_opt = vessel.store.get_placement(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
@@ -655,13 +659,20 @@ priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -
     vessel.store.set_release_prev(next.id, previous)?
     let pending: str = std.json.encode(vessel.deploy.JobResult { release: next.id, image: work.image.clone(), error: "" })
     vessel.store.set_job_progress(work.job_id, "running", "pull", pending, "", vessel.store.now_ns())?
-    let pull_res: vessel.exec.RunResult = run(vessel.exec.compose_pull(next.compose_path.clone()))
-    let log: str = "pull: ${vessel.deploy.step_line(pull_res.clone())}\n"
-    let done: vessel.deploy.Rollout = if pull_res.ok {
+    let log: str = ""
+    let why: str = ""
+    if vessel.build.is_local(next.image.clone()) {
+        why = vessel.build.problem_with(next.clone(), run)?
+        log = "image: built on this server\n"
+    } else {
+        let pull_res: vessel.exec.RunResult = run(vessel.exec.compose_pull(next.compose_path.clone()))
+        log = "pull: ${vessel.deploy.step_line(pull_res.clone())}\n"
+        if !pull_res.ok { why = vessel.deploy.step_error(pull_res) }
+    }
+    let done: vessel.deploy.Rollout = if why.len() == 0u64 {
         vessel.deploy.roll_out(work.clone(), next.clone(), spec.clone(), "up", log, run)?
     } else {
         // Nothing was started or stopped yet, so there is nothing to put back.
-        let why: str = vessel.deploy.step_error(pull_res.clone())
         vessel.deploy.Rollout { stage: "pull", message: why.clone(), log: "${log}failed at pull: ${why}\n" }
     }
     if done.stage.len() > 0u64 { vessel.store.set_release_state(next.id, "failed")? }
@@ -697,6 +708,9 @@ pub fn prepare_rollback(req: vessel.deploy.RollbackRequest, principal: str, role
     }
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
     vessel.db.require_deployable(spec.clone(), placement.clone(), target.image.clone())?
+    if vessel.build.is_local(target.image.clone()) {
+        let _ = vessel.build.require_known(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), target.image.clone())?
+    }
     let steps: Vec<vessel.deploy.RollbackPlanStep> = [
         vessel.deploy.RollbackPlanStep { step: "compose-up", detail: "activate release ${req.to_release}: ${target.compose_path}" },
         vessel.deploy.RollbackPlanStep { step: "readiness", detail: if spec.readiness.len() > 0u64 { "probe ${spec.readiness}" } else { "check that the container stays up" } },
@@ -754,7 +768,13 @@ priv fn execute_rollback(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec)
     let next: vessel.store.ReleaseRow = vessel.deploy.require_release(work.release)?
     let pending: str = std.json.encode(vessel.deploy.JobResult { release: next.id, image: next.image.clone(), error: "" })
     vessel.store.set_job_progress(work.job_id, "running", "compose-up", pending, "", vessel.store.now_ns())?
-    let done: vessel.deploy.Rollout = vessel.deploy.roll_out(work.clone(), next, spec.clone(), "compose-up", "", run)?
+    // Before anything stops, because the running release would be gone by the time Docker says so.
+    let why: str = vessel.build.problem_with(next.clone(), run)?
+    let done: vessel.deploy.Rollout = if why.len() == 0u64 {
+        vessel.deploy.roll_out(work.clone(), next, spec.clone(), "compose-up", "", run)?
+    } else {
+        vessel.deploy.Rollout { stage: "image", message: why.clone(), log: "failed at image: ${why}\n" }
+    }
     vessel.deploy.finish(work, spec, done)?
 }
 
@@ -927,6 +947,10 @@ pub fn recover_interrupted(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) 
     for job in jobs {
         if vessel.backup.owns(job.kind.clone()) {
             vessel.backup.recover(job, run)?
+            continue
+        }
+        if job.kind == vessel.build.JOB {
+            vessel.build.recover(job)?
             continue
         }
         let known: vessel.deploy.JobResult = match vessel.model.decode_json<vessel.deploy.JobResult>(job.result.clone()) {

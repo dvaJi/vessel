@@ -74,6 +74,7 @@ code { overflow-wrap: anywhere; }
 pre { margin: 0; padding: .9rem 1rem; max-height: 28rem; overflow: auto; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); white-space: pre-wrap; overflow-wrap: anywhere; }
 .state { white-space: nowrap; }
 .state::before { content: ''; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%; margin-right: .45rem; background: currentColor; }
+pre.log { max-height: 36rem; }
 .ok { color: var(--ok); } .bad { color: var(--bad); } .busy { color: var(--busy); }
 .tag { padding: .05rem .45rem; border: 1px solid var(--line); border-radius: 3px; font: 12px var(--mono); color: var(--ink2); white-space: nowrap; }
 .tag.production { border-color: var(--red); color: var(--ink); }
@@ -157,7 +158,7 @@ function el(tag, props, ...kids) {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
     if (v === undefined || v === null) continue;
-    if (k in n) n[k] = v; else n.setAttribute(k, v);
+    if (k in n && k !== 'list') n[k] = v; else n.setAttribute(k, v); // `list` can only be set as an attribute
   }
   n.append(...kids.flat(9).filter((k) => k !== null && k !== undefined && k !== false && k !== ''));
   return n;
@@ -200,7 +201,7 @@ function table(heads, rows, empty) {
 const section = (text) => el('h2', null, text);
 const top = (heading, sub, ...actions) => el('div', { className: 'top' },
   el('div', null, el('h1', null, heading), sub ? p('muted', sub) : null), el('div', { className: 'row' }, actions));
-const image = (s) => (s || '').replace(/@sha256:([0-9a-f]{12})[0-9a-f]+/, '@sha256:$1…');
+const image = (s) => (s || '').replace(/^vessel\.local\/build:b(\d+)-([0-9a-f]+)-.*/, 'build #$1 of $2').replace(/@sha256:([0-9a-f]{12})[0-9a-f]+/, '@sha256:$1…');
 
 const admin = () => me.role === 'administrator';
 const mayChange = (environment) => admin() || (me.role === 'deployment_agent' && environment !== PROD);
@@ -297,27 +298,28 @@ const pages = {
     const mine = routes.routes.filter((r) => r.workload === workload && r.environment === environment);
     const stale = vars.redeploy_needed.find((r) => r.workload === workload);
     const settings = vars.settings.filter((s) => !s.workload || s.workload === workload);
-    const kind = info.spec.database;
+    const kind = info.spec.database, git = info.spec.git && info.spec.git.repo ? info.spec.git : null;
+    const built = git ? await builds(a, git) : null;
     const b = kind ? await backups(a, kind) : null;
     const releases = [...h.releases].sort((x, y) => y.id - x.id);
     return [
       top(workload, [kind ? KINDS[kind] + ' · ' : '', project, ' · ', server, ' ', tag(environment)],
         kind && changes && active ? button('Connect an app', () => connect(a)) : null,
         changes && active ? button('Restart', () => restart(a)) : null,
-        changes ? button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main') : null),
-      stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.')) : null,
+        !changes ? null : git ? button(active ? 'Build and deploy' : 'First build', () => build(a, git), 'main') : button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main')),
+      stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.'), changes && git && active ? [' ', button('Deploy the same build', () => deploy(a, active.image))] : null) : null,
       section('Running now'),
       info.live_error ? p('note warn', info.live_error + '. What follows is from the last deploy.')
         : table(['Container', 'State', 'Since', 'Release'], info.containers.map((c) => [code(c.name), state(c.state), c.status, c.release ? '#' + c.release : '–']), 'No container exists for this app.'),
       mine.length ? [section('Addresses'), table(['Address', 'Who may open it', 'State'], mine.map((r) => [
         el('a', { href: 'https://' + r.host + r.path, target: '_blank', rel: 'noreferrer' }, r.host + (r.path === '/' ? '' : r.path)),
         r.exposure === 'public' ? 'everyone' : 'people that Cloudflare Access lets in', state(r.state)]))] : null,
-      b,
+      b, built,
       section('Releases'),
       table(['Release', 'State', 'Image', 'Made', ''], releases.map((r) => ['#' + r.id, state(r.state), el('code', { title: r.image }, image(r.image)), when(r.created_at),
         changes && r.id !== info.placement.active_release && r.state !== 'failed' && r.state !== 'pending' && active ? button('Roll back', () => rollback(a, r)) : null]), 'Nothing was deployed yet.'),
-      el('div', { className: 'top' }, section('Variables and secrets'), changes ? el('div', { className: 'row' }, button('Import .env', () => importEnv(a)), button('Add', () => setValue(a))) : null),
-      table(['Name', 'Value', 'For', 'Changed', ''], settings.map((s) => [code(s.name), s.secret ? el('span', { className: 'muted' }, 'secret, cannot be read back') : code(s.value), s.workload || 'every app in ' + environment,
+      el('div', { className: 'top' }, section('Variables and secrets'), changes ? el('div', { className: 'row' }, button('Import .env', () => importEnv(a, git)), button('Add', () => setValue(a, null, git))) : null),
+      table(['Name', 'Value', 'For', 'Changed', ''], settings.map((s) => [code(s.name), s.secret ? el('span', { className: 'muted' }, 'secret, cannot be read back') : code(s.value), s.build ? 'building ' + s.workload : s.workload || 'every app in ' + environment,
         el('span', null, when(s.updated_at), ' by ' + who(s.updated_by)),
         changes ? [button('Change', () => setValue(a, s), 'quiet'), button('Remove', () => unset(a, s), 'quiet')] : null]), 'None yet.'),
       changes ? [section('Output of the app'), logs(a, active)] : null,
@@ -344,7 +346,7 @@ const pages = {
 
   async jobs() {
     if (!me.servers.length) return [top('Activity'), noServers()];
-    return [top('Activity', 'Deploys, rollbacks, restarts, backups and restores, newest first.'), ...perServer(async (server) => older(
+    return [top('Activity', 'Builds, deploys, rollbacks, restarts, backups and restores, newest first.'), ...perServer(async (server) => older(
       async (before) => (await call(server, 'jobs.list', { before_id: before })).jobs,
       ['Job', 'What', 'App', 'State', 'By', 'When'],
       (j) => [link('#' + j.id, 'job', server, j.id), j.kind, j.target, jobState(j.state), who(j.principal), when(j.created_at)], 'Nothing happened yet.'))];
@@ -357,15 +359,18 @@ const pages = {
     const setup = j.kind === 'backup-setup';
     const [alias, project, environment, workload] = j.target.split('/');
     const busy = j.state === 'queued' || j.state === 'running';
-    if (busy) soon();
-    return [top({ deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart', backup: 'Backup', restore: 'Restore', 'backup-setup': 'Connect a bucket' }[j.kind] || j.kind, setup ? environment + ' · ' + server : [workload + ' · ', server, ' ', tag(environment)],
+    const isBuild = j.kind === 'build', next = isBuild && /^deploy: job (\d+)$/m.exec(j.output);
+    const text = isBuild && mayChange(environment) ? await buildLog(server, j.id) : null;
+    if (busy) soon(isBuild ? 2500 : 1200);
+    return [top({ build: 'Build', deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart', backup: 'Backup', restore: 'Restore', 'backup-setup': 'Connect a bucket' }[j.kind] || j.kind, setup ? environment + ' · ' + server : [workload + ' · ', server, ' ', tag(environment)],
       setup ? link('Go to databases', 'databases') : workload ? link('Go to ' + workload, 'app', server, alias, project, environment, workload) : null),
       el('dl', null, el('dt', null, 'State'), el('dd', null, jobState(j.state), busy ? ' (' + (j.stage || 'waiting') + ')' : j.state === 'failed' ? ' at ' + j.stage : ''),
         r.snapshot ? [el('dt', null, j.kind === 'restore' ? 'Data from before' : 'Backup'), el('dd', null, code(r.snapshot.slice(0, 12)))] : null,
-        setup ? null : [el('dt', null, 'Release'), el('dd', null, r.release ? '#' + r.release : '–'), el('dt', null, 'Image'), el('dd', null, code(r.image || '–'))],
+        next ? [el('dt', null, 'Deploy'), el('dd', null, link('#' + next[1], 'job', server, next[1]))] : null,
+        setup ? null : [isBuild ? null : [el('dt', null, 'Release'), el('dd', null, r.release ? '#' + r.release : '–')], el('dt', null, 'Image'), el('dd', null, el('code', { title: r.image }, image(r.image) || '–'))],
         el('dt', null, 'By'), el('dd', null, who(j.principal) + ', ', when(j.created_at))),
       r.error ? [section('What went wrong'), p('bad', r.error)] : null,
-      section('Output'), j.output ? el('pre', null, j.output) : p('muted', busy ? 'It appears here when the job has ended.' : 'None.')];
+      isBuild && !text ? null : text, isBuild ? section('Steps') : section('Output'), j.output ? el('pre', null, j.output) : p('muted', busy ? 'It appears here when the job has ended.' : 'None.')];
   },
 
   async new() {
@@ -374,8 +379,8 @@ const pages = {
     if (!me.servers.length) return [top('New app'), noServers()];
     const { apps } = await api('apps');
     const box = el('div');
-    const pick = el('select', null, el('option', { value: '' }, 'Any image from a registry'), apps.map((a) => el('option', { value: a.name }, a.title + ': ' + a.about)));
-    const draw = () => box.replaceChildren(newApp(apps.find((a) => a.name === pick.value)));
+    const pick = el('select', null, el('option', { value: '' }, 'Any image from a registry'), el('option', { value: '@github' }, 'A GitHub repository'), apps.map((a) => el('option', { value: a.name }, a.title + ': ' + a.about)));
+    const draw = () => box.replaceChildren(newApp(apps.find((a) => a.name === pick.value), pick.value === '@github'));
     pick.onchange = draw;
     draw();
     return [top('New app', 'Nothing runs before you have seen the plan.'), el('form', { className: 'wide', onsubmit: (e) => e.preventDefault() }, el('label', null, 'What to run', pick)), box];
@@ -406,7 +411,8 @@ const pages = {
       el('div', { className: 'top' }, section('Domains'), button('Add a domain', () => addDomain(again))),
       p('muted', 'New apps get addresses under these.'),
       table(['Domain', 'Cloudflare account', 'Cloudflare zone', ''], d.zones.map((z) => [z.name, z.account ? code(z.account) : '–', z.zone_id ? code(z.zone_id) : '–',
-        button('Remove', () => ask('Remove ' + z.name + '?', p('', 'Existing addresses stay as they are.'), 'Remove', async () => { await api('zone.remove', { name: z.name }); close(); again(); }), 'quiet')]), 'None yet.')];
+        button('Remove', () => ask('Remove ' + z.name + '?', p('', 'Existing addresses stay as they are.'), 'Remove', async () => { await api('zone.remove', { name: z.name }); close(); again(); }), 'quiet')]), 'None yet.'),
+      section('GitHub'), p('muted', 'Lets a server build apps from repositories. Each server has a connection of its own.'), d.servers.map((s) => github(s.name))];
   },
 
   async people() {
@@ -632,36 +638,38 @@ function restart(a) {
   });
 }
 
-const scopeField = (a, value) => field('scope', 'For', { tag: 'select', value, options: [[a.workload, 'only ' + a.workload], ['', 'every app of ' + a.project + ' in ' + a.environment]] });
+const BUILD = '@build';
+const scopeField = (a, value, git) => field('scope', 'For', { tag: 'select', value, options: [[a.workload, 'only ' + a.workload], ...(git ? [[BUILD, 'building ' + a.workload + ', not running it']] : []), ['', 'every app of ' + a.project + ' in ' + a.environment]] });
+const scoped = (a, scope) => ({ server: a.alias, project: a.project, environment: a.environment, workload: scope === BUILD ? a.workload : scope, build: scope === BUILD });
 const keyNote = (file) => [p('', 'This was the first secret on the server, so Vessel made its key:'), el('pre', null, file), p('', 'Copy it from the server to somewhere safe. Without it, nobody can read the secrets of a backup.')];
 function saved(r) {
   close();
   show(false);
   if (r.new_key) told('Back up this file', keyNote(r.new_key));
 }
-function setValue(a, s) {
+function setValue(a, s, git) {
   ask(s ? 'Change ' + s.name : 'Add a variable or secret', [
     s ? null : field('name', 'Name', { className: 'code', required: true, pattern: '[A-Za-z_][A-Za-z0-9_]*' }),
     field('value', 'Value', { tag: 'textarea', value: s && !s.secret ? s.value : '' }),
     s ? null : field('secret', 'Secret', { type: 'checkbox' }, 'Stored encrypted on the server. Nobody can read it back, here or elsewhere.'),
-    s ? null : scopeField(a, a.workload),
-    p('muted', 'The app gets it with the next deploy.'),
+    s ? null : scopeField(a, a.workload, git),
+    p('muted', s && s.build ? 'The next build uses it.' : 'The app gets it with the next deploy.'),
   ], 'Save', async (v) => saved(await call(a.on, 'settings.set', {
-    server: a.alias, project: a.project, environment: a.environment, workload: s ? s.workload : v.scope, secret: s ? s.secret : v.secret,
+    ...scoped(a, s ? (s.build ? BUILD : s.workload) : v.scope), secret: s ? s.secret : v.secret,
     values: [{ name: s ? s.name : v.name, value: v.value.replace(/\r\n/g, '\n') }],
   })));
 }
-function importEnv(a) {
+function importEnv(a, git) {
   ask('Import a .env file', [
     field('dotenv', 'Text of the file', { tag: 'textarea', required: true, placeholder: 'LOG_LEVEL=info\nAPI_URL=https://…' }),
-    field('secret', 'These are secrets', { type: 'checkbox' }), scopeField(a, a.workload),
+    field('secret', 'These are secrets', { type: 'checkbox' }), scopeField(a, a.workload, git),
   ], 'Import', async (v) => saved(await call(a.on, 'settings.set', {
-    server: a.alias, project: a.project, environment: a.environment, workload: v.scope, secret: v.secret, dotenv: v.dotenv,
+    ...scoped(a, v.scope), secret: v.secret, dotenv: v.dotenv,
   })));
 }
 function unset(a, s) {
-  ask('Remove ' + s.name + '?', p('', 'The running app keeps it until the next deploy.'), 'Remove', async () =>
-    saved(await call(a.on, 'settings.unset', { server: a.alias, project: a.project, environment: a.environment, workload: s.workload, names: [s.name] })));
+  ask('Remove ' + s.name + '?', p('', s.build ? 'The next build does without it.' : 'The running app keeps it until the next deploy.'), 'Remove', async () =>
+    saved(await call(a.on, 'settings.unset', { ...scoped(a, s.build ? BUILD : s.workload), names: [s.name] })));
 }
 
 function logs(a, active) {
@@ -684,20 +692,21 @@ function logs(a, active) {
 
 // ---- new app: manifest -> plan -> apply -> secrets -> deploy
 
-function newApp(t) {
+function newApp(t, git) {
   const zones = me.zones;
   const servers = me.servers.map((s) => [s.name, s.name]);
+  const source = git ? sourceFields() : null;
   const kids = [
     el('div', { className: 'pair' },
       field('server', 'Server', { tag: 'select', options: servers }),
       field('environment', 'Environment', { value: PROD, className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }),
       field('project', 'Project', { value: t ? t.name : '', className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }, 'Apps of one project can reach each other by name.'),
       t ? null : field('name', 'Name of the app', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' })),
-    t ? null : field('image', 'Image', { className: 'code', required: true, placeholder: 'ghcr.io/you/app@sha256:…' }, 'Production needs an exact image with @sha256.'),
+    git ? source.box : t ? null : field('image', 'Image', { className: 'code', required: true, placeholder: 'ghcr.io/you/app@sha256:…' }, 'Production needs an exact image with @sha256.'),
     el('div', { className: 'pair' },
       field('exposure', 'Who may open it', { tag: 'select', value: t ? t.suggested_exposure : 'public', options: [['public', 'everyone'], ['access', 'only people that Cloudflare Access lets in'], ...(t ? [] : [['internal', 'only other apps of the project']])] }),
       field('host', 'Address', { className: 'code', required: true, placeholder: (t ? t.name : 'app') + '.' + (zones[0] || 'example.com') }, zones.length ? 'Under ' + zones.join(' or ') + '.' : 'Add a domain on the Servers page first.'),
-      t ? null : field('port', 'Port inside the container', { type: 'number', min: 1, max: 65535, value: '8080', required: true }),
+      t ? null : field('port', 'Port inside the container', { type: 'number', min: 1, max: 65535, value: '8080', required: true }, git ? 'The app is told as PORT.' : null),
       field('host_port', 'Port on the server', { type: 'number', min: 1, max: 65535, value: t ? String(t.host_port) : '8080', required: true }, 'Must be free there. Only the server itself can reach it.')),
     t ? null : el('div', { className: 'pair' },
       field('readiness', 'Health check', { className: 'code', placeholder: '/health' }, 'A path that answers 2xx when the app is ready. Optional.'),
@@ -716,21 +725,22 @@ function newApp(t) {
     } else {
       const inside = v.exposure === 'internal';
       manifest = { version: 1, project: v.project, environment: v.environment, destination, workloads: [{
-        name: v.name, image: v.image.trim(), port: Number(v.port), host_port: Number(v.host_port), readiness: v.readiness.trim(), memory: v.memory.trim(), volume: v.volume.trim(), mount_path: v.mount_path.trim(),
+        name: v.name, ...(git ? { git: source.read(v) } : { image: v.image.trim() }), port: Number(v.port), host_port: Number(v.host_port), readiness: v.readiness.trim(), memory: v.memory.trim(), volume: v.volume.trim(), mount_path: v.mount_path.trim(),
         exposure: inside ? 'internal' : '', routes: inside ? [] : [{ host: v.host.trim(), path: '/', exposure: v.exposure }],
       }] };
     }
-    if (v.environment === PROD && manifest.workloads.some((w) => !w.image.includes('@sha256:'))) throw new Error('Production needs an exact image: name@sha256:…');
+    if (v.environment === PROD && !git && manifest.workloads.some((w) => !w.image.includes('@sha256:'))) throw new Error('Production needs an exact image: name@sha256:…');
     const plan = await api('plan', { server: v.server, manifest });
-    review(v.server, manifest, plan, secrets, notes, after);
+    review(v.server, manifest, plan, secrets, notes, after, git);
   });
   f.className = 'wide';
+  if (git) source.start(f);
   const exposure = f.elements.exposure, host = f.elements.host;
   exposure.onchange = () => { const off = exposure.value === 'internal'; host.disabled = off; host.closest('label').hidden = off; };
   return f;
 }
 
-function review(server, manifest, plan, secrets, notes, after) {
+function review(server, manifest, plan, secrets, notes, after, git) {
   const { project, environment, destination } = manifest;
   const last = manifest.workloads[manifest.workloads.length - 1].name;
   const step = p('muted');
@@ -742,11 +752,12 @@ function review(server, manifest, plan, secrets, notes, after) {
   const logins = secrets.filter((n) => notes.some((x) => x.includes(n)));
   const keys = manifest.workloads.map(newKey);
   ask('Plan for ' + project, [
-    el('ul', null, plan.actions.map((x) => el('li', null, el('strong', null, x.target), ': ' + x.detail)), manifest.workloads.map((w) => el('li', null, 'start ', code(image(w.image)))),
+    el('ul', null, plan.actions.map((x) => el('li', null, el('strong', null, x.target), ': ' + x.detail)), manifest.workloads.map((w) => el('li', null, ...(git ? ['build ', code(w.git.repo + '@' + w.git.branch), ' on ' + server + ' and start it'] : ['start ', code(image(w.image))]))),
       secrets.length ? el('li', null, 'make random secrets: ' + secrets.join(', ')) : null),
     notes.length ? el('div', { className: 'note' }, notes.map((n) => p('', n))) : null,
+    git ? field('later', 'Do not build yet', { type: 'checkbox' }, 'To add variables and secrets first.') : null,
     confirmField(environment, last), step,
-  ], 'Create and start', async (v) => {
+  ], git ? 'Create' : 'Create and start', async (v) => {
     if (!applied) {
       step.textContent = 'Setting up addresses…';
       await call(server, 'apply', { plan_id: plan.plan_id });
@@ -761,11 +772,12 @@ function review(server, manifest, plan, secrets, notes, after) {
       values.forEach((x) => sent.add(x.name));
       if (values.length) made = await call(server, 'settings.set', { ...where, secret: true, values });
     }
+    if (v.later) { close(); location.hash = path('app', server, destination, project, environment, last); return; }
     let job;
     for (const [i, w] of manifest.workloads.entries()) {
       step.textContent = 'Starting ' + w.name + '…';
       // The confirmation was typed for the last one; the others belong to it and are named in the plan.
-      job = await call(server, 'deploy', { ...where, workload: w.name, image: w.image, idempotency_key: keys[i] }, w.name === last ? v.confirm : v.confirm === last ? w.name : '');
+      job = await call(server, git ? 'build' : 'deploy', { ...where, workload: w.name, ...(git ? {} : { image: w.image }), idempotency_key: keys[i] }, w.name === last ? v.confirm : v.confirm === last ? w.name : '');
     }
     const body = [
       made.new_key ? keyNote(made.new_key) : null,
@@ -777,6 +789,165 @@ function review(server, manifest, plan, secrets, notes, after) {
     if (body.length) addEventListener('hashchange', () => told(logins.length || after.length ? 'Keep this: it is shown only once' : 'Back up this file', ...body), { once: true });
     follow(server, job.id);
   });
+}
+
+// ---- GitHub and builds
+
+const short = (id) => (id || '').slice(0, 12);
+const onGitHub = (text, ...parts) => el('a', { href: 'https://github.com/' + parts.join('/'), target: '_blank', rel: 'noreferrer' }, text);
+
+async function builds(a, git) {
+  const l = await call(a.on, 'build.list', place(a));
+  const changes = mayChange(a.environment), w = l.watch;
+  const auto = async (on, confirm) => { await call(a.on, 'build.auto', { ...place(a), auto: on }, confirm); close(); show(false); };
+  return [
+    el('div', { className: 'top' }, section('Builds'), changes ? el('div', { className: 'row' }, git.auto ? button('Stop automatic builds', () => auto(false).catch(complain))
+      : button('Build every commit', () => ask('Build every commit of ' + git.branch + '?', [p('', 'Vessel looks for new commits once a minute, builds them and deploys them. A commit that does not build changes nothing.'), confirmField(a.environment, a.workload)], 'Turn on', (v) => auto(true, v.confirm)))) : null),
+    p('muted', 'From ', onGitHub(git.repo, git.repo, 'tree', git.branch), ', branch ', code(git.branch), git.path ? [', directory ', code(git.path)] : null, '. ',
+      git.auto ? (l.builds.length ? ['Every new commit is built.', w && w.checked_at && !w.error ? [' Last looked ', when(w.checked_at), '.'] : null] : 'Every new commit is built once the first build was started by hand.') : 'Builds start by hand.'),
+    git.auto && w && w.error ? p('note warn', 'Vessel cannot look for new commits: ' + w.error) : null,
+    l.stale.length ? p('note warn', 'Changed since the last build: ' + l.stale.join(', ') + '. Build again to use ' + (l.stale.length > 1 ? 'them.' : 'it.')) : null,
+    table(['Build', 'Commit', 'State', 'By', 'When'], l.builds.map((x) => [link('#' + x.build.job, 'job', a.on, x.build.job),
+      [x.build.commit_id ? onGitHub(short(x.build.commit_id), x.build.repo, 'commit', x.build.commit_id) : 'the newest', ' ', x.build.message], jobState(x.state), x.principal === 'github' ? 'new commit' : who(x.principal), when(x.build.created_at)]), 'None yet.'),
+  ];
+}
+
+function build(a, git) {
+  const key = newKey();
+  ask('Build ' + a.workload, [
+    p('', 'The server builds ', code(git.repo + '@' + git.branch), ' and deploys the result.'),
+    field('commit', 'Commit', { className: 'code', pattern: '[0-9a-f]{7,40}', placeholder: 'the newest' }, 'Empty for the newest one of the branch.'),
+    field('no_cache', 'Run every step again', { type: 'checkbox' }, 'When something outside the repository changed, for example a secret for the build.'),
+    confirmField(a.environment, a.workload),
+  ], 'Build and deploy', async (v) => {
+    const commit = v.commit.trim();
+    follow(a.on, (await call(a.on, 'build', { ...place(a), commit, no_cache: v.no_cache, idempotency_key: key + commit + v.no_cache }, v.confirm)).id);
+  });
+}
+
+async function buildLog(server, id) {
+  try {
+    const { text } = await call(server, 'build.log', { job: id });
+    return [section('Output of the build'), text ? el('pre', { className: 'log', tabIndex: 0 }, text) : p('muted', 'Nothing yet.')];
+  } catch (e) {
+    if (e.code === 'signed_out') throw e;
+    return [section('Output of the build'), p('note warn', e.message)];
+  }
+}
+
+// The part of a new app that says where its source is. The lists come from the chosen server.
+function sourceFields() {
+  const repos = el('datalist', { id: 'repos' }), branches = el('datalist', { id: 'branches' }), hint = p('muted');
+  const box = el('div', null, repos, branches, hint, el('div', { className: 'pair' },
+    field('repo', 'Repository', { className: 'code', required: true, placeholder: 'you/app', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', list: 'repos' }),
+    field('branch', 'Branch', { className: 'code', required: true, value: 'main', list: 'branches' }),
+    field('path', 'Directory', { className: 'code', placeholder: 'apps/web' }, 'When the app is not at the top of the repository.'),
+    field('builder', 'Build with', { tag: 'select', options: [['', 'what it has'], ['dockerfile', 'its Dockerfile'], ['railpack', 'Railpack']] }, 'Without a Dockerfile, Railpack finds out how.'),
+    field('dockerfile', 'Dockerfile', { className: 'code', placeholder: 'Dockerfile' }, 'When it has another name.')),
+    field('auto', 'Build and deploy every new commit', { type: 'checkbox' }, 'After this first time.'));
+  let known = [];
+  const start = (f) => {
+    const { server, repo, branch } = f.elements;
+    const load = async () => {
+      const from = server.value;
+      known = [];
+      repos.replaceChildren();
+      hint.textContent = 'Asking GitHub for repositories…';
+      try {
+        const s = await call(from, 'github.status');
+        const got = s.kind ? (await call(from, 'github.repos')).repos : [];
+        if (server.value !== from) return;
+        known = got;
+        repos.replaceChildren(...known.map((r) => el('option', { value: r.full_name })));
+        hint.replaceChildren(...(!s.kind ? [from + ' is not connected to GitHub yet. ', link('Connect it on the Servers page', 'servers'), '.']
+          : [known.length + ' repositories to choose from. ', s.install_url ? el('a', { href: s.install_url, target: '_blank', rel: 'noreferrer' }, 'Give the App more of them') : 'With a token, public ones that are not listed work too.']));
+      } catch (e) { hint.textContent = e.message; }
+    };
+    server.addEventListener('change', load);
+    repo.addEventListener('change', async () => {
+      const r = known.find((x) => x.full_name === repo.value.trim());
+      if (r) branch.value = r.default_branch;
+      if (!f.elements.name.value) f.elements.name.value = (repo.value.split('/')[1] || '').toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^-+/, '');
+      if (!f.elements.project.value) f.elements.project.value = f.elements.name.value;
+      branches.replaceChildren();
+      try { branches.replaceChildren(...(await call(server.value, 'github.branches', { repo: repo.value.trim() })).branches.map((b) => el('option', { value: b }))); } catch { /* the plan or the build says what is wrong */ }
+    });
+    load();
+  };
+  const read = (v) => ({ repo: v.repo.trim(), branch: v.branch.trim(), path: v.path.trim(), builder: v.builder, dockerfile: v.builder === 'railpack' ? '' : v.dockerfile.trim(), auto: v.auto });
+  return { box, start, read };
+}
+
+const PENDING = 'vessel-github';
+function github(server) {
+  const box = el('div', { className: 'note' }, p('', el('strong', null, server), ' …'));
+  const draw = (s) => box.replaceChildren(...[
+    p('', el('strong', null, server), ' ', s.kind ? state(s.error ? 'problem' : 'connected', s.error ? 'bad' : 'ok') : state('not connected', 'muted')),
+    s.kind ? p('muted', s.kind === 'app' ? ['As the App ', code(s.name), s.accounts.length ? ', installed for ' + s.accounts.join(', ') : ''] : 'With a token', ', by ' + who(s.by) + ', ', when(s.at), '.') : null,
+    s.error ? p('bad', s.error) : null,
+    s.kind === 'app' ? p('', el('a', { href: s.install_url, target: '_blank', rel: 'noreferrer' }, 'Choose its repositories at GitHub')) : null,
+    el('div', { className: 'row' },
+      s.kind ? button('Check', () => check(true)) : button('Connect', () => connectGitHub(server, draw), 'main'),
+      button('Limits of builds', () => limits(server)),
+      s.kind ? button('Disconnect', () => ask('Disconnect ' + server + ' from GitHub?', p('', 'Apps keep running, and nothing can be built. ', s.kind === 'app' ? 'The App stays at GitHub until you delete it there.' : 'The token stays valid until you delete it at GitHub.'), 'Disconnect', async () => { draw(await call(server, 'github.disconnect')); close(); }), 'quiet') : null)].filter(Boolean));
+  const check = async (really) => { try { draw(await call(server, 'github.status', { check: !!really })); } catch (e) { if (e.code === 'signed_out') lost(e); else box.replaceChildren(p('', el('strong', null, server)), p('bad', e.message)); } };
+  check(false);
+  return box;
+}
+
+function connectGitHub(server, draw) {
+  const how = el('select', null, el('option', { value: 'app' }, 'A GitHub App of your own (recommended)'), el('option', { value: 'token' }, 'An access token'));
+  const box = el('div');
+  const app = () => form([
+    p('', 'GitHub makes an App that belongs to you alone and may only read. You choose its repositories, and it never sends anything to this server.'),
+    field('org', 'Organization', { className: 'code', pattern: '[A-Za-z0-9\\-]+' }, 'Only when the App is to belong to an organization instead of you.'),
+  ], 'Continue at GitHub', (v) => {
+    const back = random();
+    // Says for which server the answer is, and that this browser asked.
+    localStorage.setItem(PENDING, JSON.stringify({ state: back, server, until: Date.now() + 3600e3 }));
+    const manifest = { name: ('vessel-' + server).slice(0, 27) + '-' + back.slice(0, 6), url: 'https://vesselops.dev', public: false, redirect_url: location.origin + '/', setup_url: location.origin + '/',
+      default_permissions: { contents: 'read', metadata: 'read' }, default_events: [] };
+    const f = el('form', { method: 'post', action: 'https://github.com/' + (v.org ? 'organizations/' + v.org + '/' : '') + 'settings/apps/new?state=' + back, hidden: true }, el('input', { type: 'hidden', name: 'manifest', value: JSON.stringify(manifest) }));
+    document.body.append(f);
+    f.submit();
+    f.remove();
+  }, close);
+  const secret = () => form([
+    p('', 'A fine-grained token with the permission “Contents: read” for the repositories that you want to build. ', el('a', { href: 'https://github.com/settings/personal-access-tokens/new', target: '_blank', rel: 'noreferrer' }, 'Make one at GitHub')),
+    field('token', 'Token', { type: 'password', autocomplete: 'new-password', required: true }, 'It is stored encrypted on ' + server + '.'),
+  ], 'Connect', async (v) => { const s = await call(server, 'github.token', { token: v.token.trim() }); close(); draw(s); if (s.new_key) told('Back up this file', keyNote(s.new_key)); }, close);
+  const pick = () => box.replaceChildren(how.value === 'app' ? app() : secret());
+  how.onchange = pick;
+  pick();
+  open('Connect ' + server + ' to GitHub', el('label', null, 'As what?', how), box);
+}
+
+// GitHub sends the browser back here with a code that stands for the new App.
+async function fromGitHub() {
+  const code = returned.get('code'), back = returned.get('state');
+  if (!code || !me) return;
+  returned.delete('code');
+  let asked = null;
+  try { asked = JSON.parse(localStorage.getItem(PENDING)); } catch { /* nobody asked */ }
+  localStorage.removeItem(PENDING);
+  if (!asked || asked.state !== back || asked.until < Date.now()) return complain(new Error('GitHub sent an answer that this browser did not ask for. If you just made an App there, delete it and connect again.'));
+  open('Connecting ' + asked.server + '…', p('muted', 'The server gets the key of its App from GitHub.'));
+  try {
+    const s = await call(asked.server, 'github.app', { code });
+    told('Connected', p('', 'Now choose which repositories the App may read. GitHub brings you back here.'), el('p', null, el('a', { href: s.install_url }, 'Choose repositories at GitHub')), ...(s.new_key ? keyNote(s.new_key) : []));
+    show(true);
+  } catch (e) { close(); complain(e); }
+}
+
+async function limits(server) {
+  try {
+    const l = await call(server, 'builder.get');
+    ask('Limits of builds on ' + server, [
+      el('div', { className: 'pair' }, field('memory', 'Memory', { className: 'code', required: true, value: l.memory, pattern: '[0-9]+[kmg]' }, 'A build that needs more ends. Apps keep theirs.'), field('cpus', 'Processors', { type: 'number', min: 0, max: 512, required: true, value: String(l.cpus) }, '0 for all that the apps leave over.'),
+        field('minutes', 'Minutes', { type: 'number', min: 1, max: 360, required: true, value: String(l.minutes) }), field('cache', 'Disk space for the cache', { className: 'code', required: true, value: l.cache, pattern: '[0-9]+[kmg]' })),
+      p('muted', 'They count for the next build.'),
+    ], 'Save', async (v) => { await call(server, 'builder.set', { memory: v.memory, cpus: Number(v.cpus), minutes: Number(v.minutes), cache: v.cache }); close(); });
+  } catch (e) { complain(e); }
 }
 
 // ---- servers and domains
@@ -836,6 +1007,7 @@ async function enter(got) {
   me = null;
   if (location.hash.startsWith('#link=')) history.replaceState(null, '', '#/');
   await show(true);
+  await fromGitHub();
 }
 function lost(e) {
   token = '';
@@ -869,7 +1041,7 @@ let turn = 0;
 let loading = false; // a refresh must not overtake a page that is being opened
 let held = false; // somebody is filling in a form or reading: no refresh
 let timer = 0;
-const soon = () => { clearTimeout(timer); timer = setTimeout(() => { if (!loading && !dialog.open) show(false); }, 1200); };
+const soon = (ms) => { clearTimeout(timer); timer = setTimeout(() => { if (!loading && !dialog.open) show(false); }, ms); };
 function complain(e) {
   if (e.code === 'signed_out') return lost(e);
   alertBox.textContent = e.message;
@@ -901,7 +1073,11 @@ async function show(fresh) {
     if (!fresh && (held || dialog.open || String(getSelection()))) return;
     alertBox.hidden = true;
     const at = document.activeElement && main.contains(document.activeElement) ? [...main.querySelectorAll('a, button, select, pre')].indexOf(document.activeElement) : -1;
+    const log = main.querySelector('pre.log');
+    const kept = !fresh && log && log.scrollTop + log.clientHeight < log.scrollHeight - 20 ? log.scrollTop : null;
     main.replaceChildren(...parts);
+    const now = main.querySelector('pre.log');
+    if (now) now.scrollTop = kept === null ? now.scrollHeight : kept;
     if (fresh) {
       document.title = (main.querySelector('h1') || {}).textContent + ' · Vessel';
       main.focus({ preventScroll: true });
@@ -926,8 +1102,12 @@ setInterval(() => {
   if (me && !loading && !held && !document.hidden && !dialog.open && !String(getSelection())) show(false);
 }, REFRESH_MS);
 
+const returned = new URLSearchParams(location.search);
+// The code in the address is worth an App until it is used, so it does not stay there.
+if (location.search) history.replaceState(null, '', '/' + (returned.has('code') || returned.has('setup_action') ? '#/servers' : location.hash));
+
 try { behindAccess = (await api('hello')).access; } catch { /* the first page says what is wrong */ }
 if (location.hash.startsWith('#link=') && !behindAccess) choosePassword(location.hash.slice(6));
-else if (token) show(true);
+else if (token) show(true).then(fromGitHub);
 else lost();
 "#

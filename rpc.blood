@@ -206,6 +206,30 @@ priv fn databases(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: 
     fail vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }
 }
 
+/// Builds and the connection to GitHub. Each function checks the role itself.
+priv fn builds(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if req.op == "build" {
+        let prepared = vessel.build.prepare(vessel.rpc.payload<vessel.build.BuildRequest>(req)?, who.name.clone(), who.role.clone(), state_dir)?
+        match prepared.work.clone() { Option.Some(work) => submit(work), Option.None => () }
+        return std.json.encode(vessel.deploy.require_job(prepared.job.id)?)
+    }
+    if req.op == "build.list" { return std.json.encode(vessel.build.list(vessel.rpc.payload<vessel.build.AppName>(req)?, who.role.clone())?) }
+    if req.op == "build.log" { return std.json.encode(vessel.build.log(vessel.rpc.payload<vessel.build.LogRequest>(req)?, who.role.clone(), state_dir, run)?) }
+    if req.op == "build.auto" { return std.json.encode(vessel.build.set_auto(vessel.rpc.payload<vessel.build.AutoRequest>(req)?, who.name.clone(), who.role.clone())?) }
+    if req.op == "builder.get" { return std.json.encode(vessel.build.read_limits(who.role.clone())?) }
+    if req.op == "builder.set" { return std.json.encode(vessel.build.set_limits(vessel.rpc.payload<vessel.build.Limits>(req)?, who.name.clone(), who.role.clone())?) }
+    if req.op == "github.status" { return std.json.encode(vessel.github.status(vessel.rpc.payload<vessel.github.StatusRequest>(req)?, who.role.clone(), run)?) }
+    if req.op == "github.app" { return std.json.encode(vessel.github.connect_app(vessel.rpc.payload<vessel.github.AppRequest>(req)?, who.name.clone(), who.role.clone(), state_dir, run)?) }
+    if req.op == "github.token" { return std.json.encode(vessel.github.connect_token(vessel.rpc.payload<vessel.github.TokenRequest>(req)?, who.name.clone(), who.role.clone(), state_dir, run)?) }
+    if req.op == "github.disconnect" {
+        vessel.github.disconnect(who.name.clone(), who.role.clone())?
+        return std.json.encode(vessel.github.status(vessel.github.StatusRequest {}, who.role.clone(), run)?)
+    }
+    if req.op == "github.repos" { return std.json.encode(vessel.github.repos(who.role.clone(), run)?) }
+    if req.op == "github.branches" { return std.json.encode(vessel.github.branches(vessel.rpc.payload<vessel.github.RepoName>(req)?, who.role.clone(), run)?) }
+    fail vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }
+}
+
 /// Answers one request. Deploys and rollbacks are recorded here and handed to `submit`, which may run
 /// them right away or queue them; the reply carries the job as it is after `submit` returns.
 pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
@@ -444,6 +468,11 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
 
     if req.op == "restore" || req.op.starts_with("db.") || req.op.starts_with("backup.") {
         let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.databases(identity, req, state_dir, submit, run)?) } catch { e => Result.Err(e) }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "build" || req.op.starts_with("build.") || req.op.starts_with("builder.") || req.op.starts_with("github.") {
+        let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.builds(identity, req, state_dir, submit, run)?) } catch { e => Result.Err(e) }
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 

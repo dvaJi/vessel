@@ -425,7 +425,7 @@ pub fn prepare_restore(req: vessel.backup.RestoreRequest, principal: str, role: 
 
 /// Labels what this database's jobs leave in Docker, so that two installations on one host never clean up
 /// after each other. A command in a terminal gets its own label: the daemon may start while it runs.
-priv fn label(principal: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+pub fn label(principal: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
     let id: str = vessel.store.get_meta(vessel.backup.INSTANCE_KEY.clone())?
     if id.len() == 0u64 {
         id = vessel.deploy.clip(vessel.db.random_hex(run)?, 12u64)

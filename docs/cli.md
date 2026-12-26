@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -11,7 +11,7 @@
 - **Deploy/rollback outcome:** a deployment or rollback that executes and fails prints its **job JSON** (or rollback outcome JSON) and exits `1`. Policy/validation errors (before side effects) still exit `2` with the error envelope.
 - **Flags:** `--flag value` pairs may appear before, between or after positional words. Unknown flags fail with `bad_request`. `--dry-run`, `--json`, `--help`/`-h` take no value.
 - **Defaults:** `--db .vessel/vessel.db`, `--inventory vessel-inventory.json`, `--state-dir .vessel/data`, `--socket /run/vessel/daemon.sock`, `--provider memory`, `--cloudflare-config /etc/vessel/cloudflare-curl.conf`.
-- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 4`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
+- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 5`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
 - **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
 - **Project resolution:** `deploy`, `rollback`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
 
@@ -28,6 +28,12 @@
 | `apply` | Apply a stored plan (routes + placements) | yes | edge_operator, administrator |
 | `routes list` | Show route records | yes | observer+ |
 | `deploy` | Deploy an image to an existing placement | yes | deployment_agent (non-prod), production_ci, administrator |
+| `build` | [Build](builds.md) an app from its repository and deploy it | yes | same as `deploy` |
+| `builds list`, `builds log` | What was built, and the output of a build | yes | observer+; `log`: deployment_agent (non-prod), administrator |
+| `builds auto` | Build every new commit, or stop that | yes | deployment_agent (non-prod), administrator |
+| `builds limits` | Memory, processors, time and cache for builds | yes | read: observer+; change: administrator |
+| `github connect`, `disconnect`, `repos`, `branches` | The server's connection to GitHub | yes | administrator |
+| `github status` | Whether it is connected | yes | observer+ |
 | `rollback` | Restore a prior release (dry-run or real) | yes | same as `deploy` |
 | `proxy run` | The proxy process, for updates without a gap | no | local only |
 | `proxy enable`, `disable`, `status` | Let deploys use the proxy, or show what it serves | yes | local only |
@@ -108,7 +114,7 @@ For each server in the inventory, runs the fixed argv `ssh -o BatchMode=yes -o C
 Prints the control DB schema version and counters:
 
 ```json
-{"schema_version":4,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
+{"schema_version":5,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
 ```
 
 ### `vessel plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]`
@@ -179,6 +185,26 @@ Prints the job row:
 - Exit code `0` when `state` is `done`; `1` when `state` is `failed` (the job JSON still prints; `stage` is the failed step, `result` holds the error).
 - The same `--idempotency-key` with the same request returns the stored job (no new release); a different request under the same key fails with `conflict`.
 - Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line, or `kept serving` when the old container was never stopped. Without a readiness path the line is `running: ok`. Behind the proxy there are also `switch:` and `remove release N:` lines, and the job ends about 10 seconds after traffic moved.
+
+### `vessel build`, `vessel builds` and `vessel github`
+
+```sh
+vessel github connect [--app-id ID] [--api URL]               # standard input: a token, or the App's private key
+vessel github status | disconnect | repos | branches OWNER/NAME
+
+vessel build WORKLOAD --server ALIAS [--env ENV] [--project NAME] [--commit SHA] [--no-cache] [--idempotency-key KEY]
+vessel builds list WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+vessel builds log JOB_ID
+vessel builds auto WORKLOAD on|off --server ALIAS [--env ENV] [--project NAME]
+vessel builds limits [--memory 2g] [--cpus N] [--minutes 45] [--cache 10g]
+```
+
+What they do: [Builds from GitHub](builds.md).
+
+- `build` waits for the build and the deploy, prints `{"build":JobRow,"deploy":JobRow}` and exits `1` when one of them failed. `deploy` is `null` when the build failed.
+- Vessel's own steps are in the job's `output`. What the build printed is in `builds log`: the last 256 KB, kept for the last 30 builds.
+- `builds list` prints `{git, builds, watch, stale}`. `watch` is the last look at the branch, `stale` names values for the build that changed since.
+- `builds limits` without options shows the limits. `--cpus 0` is no limit.
 
 ### `vessel rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME] [--dry-run] [--idempotency-key KEY] [--request-id ID]`
 
@@ -337,6 +363,9 @@ Prints usage text (no database touched).
 | `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
 | `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable`, `secrets`, `db`, `backup`, `restore` | root of the release Compose files and the key for secrets (default `.vessel/data`) |
 | `--workload NAME` | `vars`, `secrets` | only this workload instead of the whole environment |
+| `--build` | `vars`, `secrets` (`set`, `import`, `unset`) | for [building](builds.md#variables-and-secrets-for-the-build) the workload instead of running it |
+| `--commit SHA`, `--no-cache` | `build` | another commit of the branch; run every step again |
+| `--app-id ID`, `--api URL` | `github connect` | an App instead of a token; GitHub Enterprise Server |
 | `--server ALIAS` | `db`, `backup`, `restore`, `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | server alias / destination |
 | `--project NAME` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | project name / disambiguation / filter; required for `vars` and `secrets` |
 | `--env ENV` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `logs`, `history`, `vars`, `secrets` | environment (default `production`) |
