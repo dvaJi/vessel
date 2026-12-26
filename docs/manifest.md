@@ -1,6 +1,6 @@
 # Manifests, inventory and generated Compose
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel uses two JSON documents plus a generated Compose file per release:
 
@@ -107,6 +107,7 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 | `arches` | no | `[]` | optional allow-list; if present must contain the destination server arch |
 | `env` | no | `[]` | plain settings as `{"name": "LOG_LEVEL", "value": "info"}`; names `[A-Za-z_][A-Za-z0-9_]*`, each once. Values are stored in the control DB and the Compose file, so put secrets in `secrets` |
 | `command` | no | `[]` | list of arguments that replaces the image's command; its entrypoint stays |
+| `database` | no | `""` | `postgres`, `mysql`, `mongodb` or `valkey`: this workload is a [database](databases.md#a-database-you-have-already), which Vessel can back up. Needs a volume, one replica, no routes, no `_` in its name, and a version in the image's tag |
 | `readiness_timeout` | no | `0` | seconds the app may take to answer `readiness`, up to 900; `0` keeps the default, about 5 s, or 30 s when the old release still serves |
 | `exposure` | no | `""` | optional; only `internal` (or empty) is valid for a workload without routes |
 | `routes` | no | `[]` | see below |

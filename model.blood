@@ -50,6 +50,9 @@ pub struct WorkloadSpec {
     /// How a new release takes over: "" starts it beside the old one when that is possible,
     /// "recreate" always stops the old container first.
     pub update: str = "",
+    /// Kind of database this workload is: postgres, mysql, mongodb or valkey. Vessel then waits until it
+    /// answers, refuses images that cannot read its data, and can back it up.
+    pub database: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -341,6 +344,9 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
             } else {
                 env_names.push(e.name.clone())
             }
+        }
+        if w.database.len() > 0u64 {
+            for issue in vessel.db.spec_issues(w.clone()) { issues.push("database '${wname}' ${issue}") }
         }
         if w.readiness_timeout > MAX_READINESS_TIMEOUT {
             issues.push("workload '${wname}' readiness_timeout must be at most ${MAX_READINESS_TIMEOUT} seconds")

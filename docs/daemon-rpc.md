@@ -1,6 +1,6 @@
 # Daemon and RPC
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 The daemon owns the per-host control database and executes deployments. Agents and CI reach it through `vessel rpc`, a DB-free stdio bridge that forwards one request line over a Unix-domain socket. Identity comes from the socket peer's **uid**, never from the request payload.
 
@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 - `vessel rpc` needs only stdio, `std.sys.Unix` and `std.sys.Net`; it opens **no database** (so it works as an unprivileged SSH forced command).
-- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 2`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
+- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 4`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
 - Local CLI mode is separate: it runs in-process against the local DB as principal `operator`/`administrator`. See [CLI reference](cli.md).
 
 ## Principals and identity
@@ -40,11 +40,11 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 
 | Role | Ops allowed (RPC) | Environment restriction |
 |---|---|---|
-| `observer` | `status`, `servers.list`, `routes.list`, `job.get`, `logs`, `history` | — |
-| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback` | not `production` (plan/deploy/rollback) |
+| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets` | — |
+| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `db.connect`, `backup.run`, `backup.plan` | none of these in `production` |
 | `production_ci` | those reads + `deploy`, `rollback` | no plan/apply; placements must already exist; production requires an image digest |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
-| `administrator` | everything | — |
+| `administrator` | everything; only this role may use `db.create`, `backup.target.set`, `backup.target.remove`, `restore` and `audit.list` | — |
 | `panel` | nothing of its own except `whoami`; acts for a person with the role in `actor_role` | that role's |
 
 Denied calls return `{"ok":false,...,"error_code":"forbidden","error_message":"role '<role>' cannot ..."}`. Ops that mutate policy/state check the matrix inside the operation as well (`plan.create`, `apply`, `deploy`, `rollback`), so a direct RPC call cannot bypass role checks. RPC dispatch checks the role **before** decoding payloads for those ops, so an unauthorized caller always receives `forbidden` rather than a payload validation error.
@@ -100,6 +100,16 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
 | `app.logs` | `AppQuery` with `lines=200` | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
 | `app.restart` | `RestartRequest {server, project, environment="production", workload, idempotency_key=""}` | `JobRow` | same as `app.logs`; a job like `deploy` |
+| `db.list` | `{server=""}` | `{"databases":[{server, project, environment, workload, kind, image, active_release, status}...]}` | observer+ |
+| `db.create` | `{kind, name, server, project, environment="production", memory="", inventory}` | `{job, new_key}` | administrator; a job like `deploy` |
+| `db.connect` | `{server, project, environment="production", database, workload, name="DATABASE_URL", replace=false}` | `ChangeResult` | deployment_agent (non-production), administrator; the address is not in the reply |
+| `backup.targets` | `{server=""}` | `{"targets":[{server, name, kind, endpoint, region, bucket, path, state, error}...]}` | observer+; `state` is `setup`, `ready` or `failed` |
+| `backup.target.set` | `{server, name, kind="s3", account="", endpoint="", region="", bucket, path="", access_key="", secret_key="", password=""}` | `{job, password, new_key}` | administrator; `kind` is `s3` or `r2`. Empty keys and password keep what is stored |
+| `backup.target.remove` | `{server, name}` | the targets that are left | administrator |
+| `backup.list` | `{server=""}` | `{"backups":[...], "plans":[...]}` | observer+ |
+| `backup.plan` | `{server, project, environment="production", workload, target="", every="daily", hour=3, weekday=0, keep_daily=7, keep_weekly=4, keep_monthly=6}` | same as `backup.list` | deployment_agent (non-production), administrator; `every` is `6h`, `daily`, `weekly` or `off` |
+| `backup.run` | `{server, project, environment="production", workload, target=""}` | `JobRow` | same as `backup.plan` |
+| `restore` | `{server, project, environment="production", workload, snapshot, skip_safety=false}` | `JobRow` | administrator; **replaces the data** of `workload` |
 | `audit.list` | optional `PageRequest {limit=0, before_id=0}` | `{"events":[EventRow...]}` | administrator only. Without payload: everything, oldest first. With `limit` (up to 200) or `before_id`: newest first |
 | any other | — | — | `bad_request`: `unknown op '<op>'` |
 
@@ -107,7 +117,7 @@ Request/response examples:
 
 ```sh
 printf '{"v":1,"id":"r1","op":"status"}\n' | vessel rpc --socket /run/vessel/daemon.sock
-# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":3,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
+# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":4,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
 
 printf '{"v":1,"id":"r2","op":"routes.list","payload":"{\\"server\\":\\"hel-1\\"}"}\n' | vessel rpc --socket /run/vessel/daemon.sock
 
@@ -123,7 +133,7 @@ printf '{"v":1,"id":"r3","op":"deploy","payload":"{\\"server\\":\\"hel-1\\",\\"p
 
 ### Jobs
 
-`deploy` and `rollback` validate the request, record a job and answer at once with `state: "queued"`. One worker then runs the jobs in order. **Poll `job.get` until `state` is `done` or `failed`;** an `ok: true` reply only means that the job was accepted. `dry_run` rollbacks and repeated idempotency keys answer directly.
+`deploy` and `rollback` validate the request, record a job and answer at once with `state: "queued"`. A worker then runs the jobs in order; [backups and restores](databases.md) have their own. **Poll `job.get` until `state` is `done` or `failed`;** an `ok: true` reply only means that the job was accepted. `dry_run` rollbacks and repeated idempotency keys answer directly.
 
 When the daemon starts, it ends jobs that an earlier run left `queued` or `running` as `failed` with the error `interrupted: ...`. They are not run again, because nobody knows how far they got. If such a job had started, its placement gets the status `interrupted` until the next job for it succeeds: check the container, then deploy again with a new idempotency key. Jobs of the local CLI (principal `operator`, a reserved name) are left alone, because one may be running at that moment.
 
@@ -164,6 +174,6 @@ The design intent (see also [Deployment and releases](deployment.md)):
 
 - The socket transport is local-only and trusts filesystem permissions for access; identity is the peer uid. There is no TLS or caller-pid timestamping on the socket.
 - The daemon defaults to the deterministic `memory` edge provider; `--provider cloudflare --cloudflare-config PATH` switches RPC `apply` to the fixed-argv `curl` adapter (Access apps/policies + proxied DNS records; tunnel ingress mappings are pre-provisioned). The adapter is covered by fake-runner unit tests only; no live Cloudflare API flow has been exercised ([Deployment and releases](deployment.md#cloudflare-edge-provider)).
-- One worker runs all jobs of a host in order, with its own database connection. A deploy from the local CLI does not go through that queue, so avoid deploying the same workload from both at once.
+- One worker runs the deploys, rollbacks and restarts of a host in order; a second one runs backups and restores, so that a long backup holds up no deploy. Each has its own database connection. A deploy from the local CLI does not go through that queue, so avoid deploying the same workload from both at once.
 
 Troubleshooting RPC errors: see [Troubleshooting](troubleshooting.md#daemon-and-rpc).

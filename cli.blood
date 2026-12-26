@@ -51,6 +51,21 @@ pub struct Args {
     pub public_url: str = "",
     pub access_team: str = "",
     pub access_aud: str = "",
+    pub name: str = "",
+    pub memory: str = "",
+    pub target: str = "",
+    pub endpoint: str = "",
+    pub zone: str = "",
+    pub bucket: str = "",
+    pub path: str = "",
+    pub access_key: str = "",
+    pub every: str = "",
+    pub hour: str = "",
+    pub weekday: str = "",
+    pub keep: str = "",
+    pub into: str = "",
+    pub replace: bool = false,
+    pub skip_safety: bool = false,
     pub dry_run: bool = false,
     pub json: bool = false,
     pub help: bool = false,
@@ -109,6 +124,18 @@ Commands:
   secrets set NAME ...                 (reads the value from standard input)
   secrets import --file FILE|- ...
   vars unset NAME... | secrets unset NAME... [--workload NAME]
+  db create postgres|mysql|mongodb|valkey NAME --server ALIAS --project NAME [--env ENV] [--memory 512m]
+  db connect NAME --to WORKLOAD --server ALIAS --project NAME [--env ENV] [--as DATABASE_URL] [--replace]
+  db list [--server ALIAS]
+  backup target add NAME --server ALIAS --bucket BUCKET --access-key ID [--path DIR]
+         (--account ID for R2 | --region REGION for Amazon S3 | --endpoint URL)
+         (standard input: the secret access key, and on a second line the password of existing backups)
+  backup target list [--server ALIAS] | backup target remove NAME --server ALIAS
+  backup schedule NAME --server ALIAS --project NAME [--env ENV] --every 6h|daily|weekly|off
+         [--at HOUR] [--weekday 0-6] [--keep DAILY,WEEKLY,MONTHLY] [--target NAME]   (times in UTC)
+  backup run NAME --server ALIAS --project NAME [--env ENV] [--target NAME]
+  backup list [--server ALIAS]
+  restore BACKUP_ID --into NAME --server ALIAS --project NAME [--env ENV] [--no-safety-backup]
   secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]
   audit list [--json]
   rpc [--socket PATH]
@@ -166,7 +193,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" {
+        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -204,9 +231,28 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--public-url" { args.public_url = v }
             else if t == "--access-team" { args.access_team = v }
             else if t == "--access-aud" { args.access_aud = v }
+            else if t == "--as" { args.name = v }
+            else if t == "--memory" { args.memory = v }
+            else if t == "--target" { args.target = v }
+            else if t == "--endpoint" { args.endpoint = v }
+            else if t == "--region" { args.zone = v }
+            else if t == "--bucket" { args.bucket = v }
+            else if t == "--path" { args.path = v }
+            else if t == "--access-key" { args.access_key = v }
+            else if t == "--every" { args.every = v }
+            else if t == "--at" { args.hour = v }
+            else if t == "--weekday" { args.weekday = v }
+            else if t == "--keep" { args.keep = v }
+            else if t == "--into" { args.into = v }
             i = i + 2u64
         } else if t == "--dry-run" {
             args.dry_run = true
+            i = i + 1u64
+        } else if t == "--replace" {
+            args.replace = true
+            i = i + 1u64
+        } else if t == "--no-safety-backup" {
+            args.skip_safety = true
             i = i + 1u64
         } else if t == "--json" {
             args.json = true
@@ -509,6 +555,9 @@ priv fn handle_principal(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.St
         if name == vessel.deploy.LOCAL_PRINCIPAL {
             fail vessel.err.VError.BadRequest { message: "principal name '${name}' is reserved for the local CLI" }
         }
+        if name == vessel.backup.SCHEDULER {
+            fail vessel.err.VError.BadRequest { message: "principal name '${name}' is reserved for scheduled backups" }
+        }
         if name.starts_with("panel/") {
             fail vessel.err.VError.BadRequest { message: "principal names cannot start with 'panel/'; those are the people of the web panel" }
         }
@@ -599,6 +648,103 @@ priv fn handle_settings(args: vessel.cli.Args, secret: bool) -> u8 needs { sql.D
     0u8
 }
 
+priv fn env_or_production(args: vessel.cli.Args) -> str {
+    if args.environment.len() > 0u64 { args.environment.clone() } else { "production" }
+}
+
+/// Runs a job here and prints it. Returns the exit status.
+priv fn run_job(work: vessel.deploy.JobWork, base: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    vessel.deploy.execute(work.clone(), { spec => vessel.exec.live_run_in(base, spec) })?
+    let job = vessel.deploy.require_job(work.job_id)?
+    let _ = vessel.cli.output(job.clone())
+    if job.state == "failed" { 1u8 } else { 0u8 }
+}
+
+priv fn handle_db(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    let base: Vec<str> = vessel.exec.base_env()
+    if sub == "list" {
+        let _ = vessel.cli.output(vessel.db.list(vessel.db.ListRequest { server: args.server.clone() }, "administrator")?)
+        return 0u8
+    }
+    if sub == "create" {
+        let req = vessel.db.CreateRequest { kind: args.words.get_cloned(2u64) ?? "", name: args.words.get_cloned(3u64) ?? "", server: args.server.clone(), project: args.project.clone(), environment: vessel.cli.env_or_production(args.clone()), memory: args.memory.clone(), inventory: vessel.fleet.read_inventory(vessel.cli.inv_path(args.clone()))? }
+        let (prepared, new_key) = vessel.db.prepare_create(req, who, "administrator", vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run_in(base, spec) })?
+        match prepared.work.clone() { Option.Some(work) => vessel.deploy.execute(work, { spec => vessel.exec.live_run_in(base, spec) })?, Option.None => () }
+        let job = vessel.deploy.require_job(prepared.job.id)?
+        let _ = vessel.cli.output(vessel.db.CreateResult { job: job.clone(), new_key })
+        return if job.state == "failed" { 1u8 } else { 0u8 }
+    }
+    if sub == "connect" {
+        let req = vessel.db.ConnectRequest { server: args.server.clone(), project: args.project.clone(), environment: vessel.cli.env_or_production(args.clone()), database: args.words.get_cloned(2u64) ?? "", workload: args.to.clone(), name: if args.name.len() > 0u64 { args.name.clone() } else { "DATABASE_URL" }, replace: args.replace }
+        let _ = vessel.cli.output(vessel.db.connect(req, who, "administrator", vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run_in(base, spec) })?)
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "usage: vessel db create|connect|list" }
+}
+
+priv fn handle_target(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(2u64) ?? ""
+    let name: str = args.words.get_cloned(3u64) ?? ""
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    if sub == "remove" { vessel.backup.remove_target(vessel.backup.TargetName { server: args.server.clone(), name }, who, "administrator")? }
+    else if sub == "add" {
+        let lines: Vec<str> = vessel.cli.read_stdin()?.split("\n")
+        let req = vessel.backup.TargetRequest {
+            server: args.server.clone(), name, kind: if args.account.len() > 0u64 { "r2" } else { "s3" }, account: args.account.clone(), endpoint: args.endpoint.clone(), r#region: args.zone.clone(),
+            bucket: args.bucket.clone(), path: args.path.clone(), access_key: args.access_key.clone(),
+            secret_key: (lines.get_cloned(0u64) ?? "").trim().clone(), password: (lines.get_cloned(1u64) ?? "").trim().clone(),
+        }
+        let base: Vec<str> = vessel.exec.base_env()
+        let (work, made) = vessel.backup.prepare_target(req, who, "administrator", vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run_in(base, spec) })?
+        vessel.deploy.execute(work.clone(), { spec => vessel.exec.live_run_in(base, spec) })?
+        let job = vessel.deploy.require_job(work.job_id)?
+        // The password comes with a failure too: the target is stored, and the next try uses the same one.
+        let _ = vessel.cli.output(vessel.backup.TargetResult { job: job.clone(), password: made.password.clone(), new_key: made.new_key.clone() })
+        return if job.state == "failed" { 1u8 } else { 0u8 }
+    } else if sub != "list" { fail vessel.err.VError.BadRequest { message: "usage: vessel backup target add|list|remove" } }
+    let _ = vessel.cli.output(vessel.backup.targets(vessel.backup.ListRequest { server: args.server.clone() }, "administrator")?)
+    0u8
+}
+
+priv fn handle_backup(args: vessel.cli.Args, restore: bool) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let environment: str = vessel.cli.env_or_production(args.clone())
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    if restore {
+        let req = vessel.backup.RestoreRequest { server: args.server.clone(), project: args.project.clone(), environment, workload: args.into.clone(), snapshot: sub, skip_safety: args.skip_safety }
+        let (work, _) = vessel.backup.prepare_restore(req, who, "administrator")?
+        return vessel.cli.run_job(work, vessel.exec.base_env())?
+    }
+    if sub == "target" { return vessel.cli.handle_target(args)? }
+    if sub == "list" {
+        let _ = vessel.cli.output(vessel.backup.list(vessel.backup.ListRequest { server: args.server.clone() }, "administrator")?)
+        return 0u8
+    }
+    let workload: str = args.words.get_cloned(2u64) ?? ""
+    if sub == "run" {
+        let (work, _) = vessel.backup.prepare(vessel.backup.RunRequest { server: args.server.clone(), project: args.project.clone(), environment, workload, target: args.target.clone() }, "manual", who, "administrator")?
+        return vessel.cli.run_job(work, vessel.exec.base_env())?
+    }
+    if sub == "schedule" {
+        let req = vessel.backup.PlanRequest { server: args.server.clone(), project: args.project.clone(), environment, workload, target: args.target.clone() }
+        if args.every.len() > 0u64 { req.every = args.every.clone() }
+        if args.hour.len() > 0u64 { req.hour = vessel.cli.parse_i64_arg(args.hour.clone(), "--at")? }
+        if args.weekday.len() > 0u64 { req.weekday = vessel.cli.parse_i64_arg(args.weekday.clone(), "--weekday")? }
+        if args.keep.len() > 0u64 {
+            let keep: Vec<str> = args.keep.split(",")
+            if keep.len() != 3u64 { fail vessel.err.VError.BadRequest { message: "--keep needs three numbers: DAILY,WEEKLY,MONTHLY" } }
+            req.keep_daily = vessel.cli.parse_i64_arg(keep[0].clone(), "--keep")?
+            req.keep_weekly = vessel.cli.parse_i64_arg(keep[1].clone(), "--keep")?
+            req.keep_monthly = vessel.cli.parse_i64_arg(keep[2].clone(), "--keep")?
+        }
+        let _ = vessel.cli.output(vessel.backup.set_plan(req, who, "administrator")?)
+        return 0u8
+    }
+    fail vessel.err.VError.BadRequest { message: "usage: vessel backup target|schedule|run|list" }
+}
+
 priv fn handle_audit(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(1u64) ?? ""
     if sub == "list" {
@@ -649,6 +795,10 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_settings(args, cmd == "secrets")?
     } else if cmd == "secrets" {
         return vessel.cli.handle_secrets(args)?
+    } else if cmd == "db" {
+        return vessel.cli.handle_db(args)?
+    } else if cmd == "backup" || cmd == "restore" {
+        return vessel.cli.handle_backup(args, cmd == "restore")?
     } else if cmd == "audit" {
         return vessel.cli.handle_audit(args)?
     } else if cmd == "rpc" {

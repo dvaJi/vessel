@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -11,7 +11,7 @@
 - **Deploy/rollback outcome:** a deployment or rollback that executes and fails prints its **job JSON** (or rollback outcome JSON) and exits `1`. Policy/validation errors (before side effects) still exit `2` with the error envelope.
 - **Flags:** `--flag value` pairs may appear before, between or after positional words. Unknown flags fail with `bad_request`. `--dry-run`, `--json`, `--help`/`-h` take no value.
 - **Defaults:** `--db .vessel/vessel.db`, `--inventory vessel-inventory.json`, `--state-dir .vessel/data`, `--socket /run/vessel/daemon.sock`, `--provider memory`, `--cloudflare-config /etc/vessel/cloudflare-curl.conf`.
-- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 3`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
+- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 4`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
 - **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
 - **Project resolution:** `deploy`, `rollback`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
 
@@ -38,6 +38,13 @@
 | `vars list` | Variables with their value, secrets without, and what waits for a deploy | yes | observer+ |
 | `vars set`, `import`, `unset` | Change variables | yes | deployment_agent (non-prod), administrator |
 | `secrets set`, `import`, `unset` | Change secrets | yes | deployment_agent (non-prod), administrator |
+| `db list` | Databases of a server | yes | observer+ |
+| `db create` | Create a [database](databases.md) and start it | yes | administrator |
+| `db connect` | Store a database's address as a secret of an app | yes | deployment_agent (non-prod), administrator |
+| `backup list`, `backup target list` | Backups and schedules, or buckets | yes | observer+ |
+| `backup run`, `backup schedule` | Back up now, or regularly | yes | deployment_agent (non-prod), administrator |
+| `backup target add`, `remove` | Connect or forget a bucket | yes | administrator |
+| `restore` | Replace a database's data with a backup | yes | administrator |
 | `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
@@ -101,7 +108,7 @@ For each server in the inventory, runs the fixed argv `ssh -o BatchMode=yes -o C
 Prints the control DB schema version and counters:
 
 ```json
-{"schema_version":3,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
+{"schema_version":4,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
 ```
 
 ### `vessel plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]`
@@ -254,6 +261,34 @@ What they are and how they reach a container: [Variables and secrets](deployment
 
 `vars list` prints `{"settings":[{"name","workload","secret","value","updated_at","updated_by"}...],"redeploy_needed":[...]}`. `value` is always empty for a secret, and an empty `workload` means the whole environment.
 
+### `vessel db`, `vessel backup` and `vessel restore`
+
+```sh
+vessel db create postgres|mysql|mongodb|valkey NAME --server ALIAS --project NAME [--env ENV] [--memory 512m]
+vessel db connect NAME --to WORKLOAD --server ALIAS --project NAME [--env ENV] [--as DATABASE_URL] [--replace]
+vessel db list [--server ALIAS]
+
+vessel backup target add NAME --server ALIAS --bucket BUCKET --access-key ID [--path DIR]
+       (--account ID | --region REGION | --endpoint URL)      # secret key on standard input
+vessel backup target list [--server ALIAS]
+vessel backup target remove NAME --server ALIAS               # the bucket and its backups stay
+vessel backup schedule NAME --server ALIAS --project NAME [--env ENV] --every 6h|daily|weekly|off
+       [--at HOUR] [--weekday 0-6] [--keep DAILY,WEEKLY,MONTHLY] [--target NAME]
+vessel backup run NAME --server ALIAS --project NAME [--env ENV] [--target NAME]
+vessel backup list [--server ALIAS]
+
+vessel restore BACKUP_ID --into NAME --server ALIAS --project NAME [--env ENV] [--no-safety-backup]
+```
+
+What they do and what to keep safe: [Databases and backups](databases.md).
+
+- `db create` prints `{"job":JobRow,"new_key":"..."}`, `backup target add` prints `{"job":JobRow,"password":"...","new_key":"..."}`. `password` is only set when Vessel made it, and is not shown again.
+- `backup run` and `restore` print their job. All four wait for the job and exit `1` when it failed.
+- `backup target add` reads the secret access key from the first line of standard input, and the password of an existing repository from the second.
+- `BACKUP_ID` is an id from `backup list`, or its first eight characters or more.
+- `--target` is only needed when the server has several buckets. Hours and weekdays are in UTC.
+- On a server with a daemon, use the daemon's `--db`, `--state-dir` and user, [like this](databases.md#create-one). A schedule in another database never runs.
+
 ### `vessel secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]`
 
 Decrypts each unique secret declared in the manifest into `/etc/vessel/secrets/<project>/<environment>/<NAME>` (or `--base DIR`) using fixed argv `sops --decrypt --output <dest> <source>`. Expected encrypted sources: `<source>/<project>/<environment>/<NAME>.sops.yaml`. Missing source files are reported as failures; `--dry-run` checks sources and lists planned names without running `sops` or creating directories. SOPS/age keys stay in the host's standard sops/age configuration.
@@ -268,7 +303,7 @@ Exit code `1` when `failed` is non-empty (the JSON is still printed); otherwise 
 
 ### `vessel audit list [--json]`
 
-Exports all audit events (`plan.create`, `apply`, `deploy`, `rollback`, `settings.set`, `settings.unset`) newest-last as `{"events":[EventRow...]}`. `EventRow` fields: `id, at, principal, role, action, target, outcome, detail`. Local CLI runs as administrator; over RPC the op is `audit.list` and is restricted to `administrator` (`observer` gets `forbidden`). Use it to copy the audit trail off-host for retention.
+Exports all audit events (`plan.create`, `apply`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `backup`, `restore`, ...) newest-last as `{"events":[EventRow...]}`. `EventRow` fields: `id, at, principal, role, action, target, outcome, detail`. Local CLI runs as administrator; over RPC the op is `audit.list` and is restricted to `administrator` (`observer` gets `forbidden`). Use it to copy the audit trail off-host for retention.
 
 ### `vessel rpc [--socket PATH]`
 
@@ -300,16 +335,17 @@ Prints usage text (no database touched).
 |---|---|---|
 | `--db PATH` | all DB commands, `daemon` | SQLite control DB path (default `.vessel/vessel.db`) |
 | `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
-| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable`, `secrets` | root of the release Compose files and the key for secrets (default `.vessel/data`) |
+| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable`, `secrets`, `db`, `backup`, `restore` | root of the release Compose files and the key for secrets (default `.vessel/data`) |
 | `--workload NAME` | `vars`, `secrets` | only this workload instead of the whole environment |
-| `--server ALIAS` | `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | server alias / destination |
-| `--project NAME` | `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | project name / disambiguation / filter; required for `vars` and `secrets` |
-| `--env ENV` | `app new`, `deploy`, `rollback`, `logs`, `history`, `vars`, `secrets` | environment (default `production`) |
+| `--server ALIAS` | `db`, `backup`, `restore`, `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | server alias / destination |
+| `--project NAME` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | project name / disambiguation / filter; required for `vars` and `secrets` |
+| `--env ENV` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `logs`, `history`, `vars`, `secrets` | environment (default `production`) |
 | `--image IMAGE` | `deploy` | image reference (`name@sha256:...` required for production) |
 | `--ssh HOST` | `server add` | SSH destination hostname |
 | `--arch amd64\|arm64` | `server add` | server architecture (default `amd64`) |
 | `--labels a,b` | `server add` | comma-separated labels |
 | `--account ID` | `zone add` | Cloudflare account identifier (syndicated into plan metadata) |
+| `--account ID` | `backup target add` | Cloudflare account of an R2 bucket |
 | `--file PATH` | `app new`, `plan`, `secrets sync`, `vars import`, `secrets import` | manifest JSON path, or a `.env` file for `import` (required, except for `app new`) |
 | `--host HOSTNAME` | `app new` | public hostname of the app (required) |
 | `--exposure public\|access` | `app new` | exposure of its route (required) |
@@ -319,6 +355,7 @@ Prints usage text (no database touched).
 | `--cloudflare-config PATH` | `apply`, `daemon` | curl config holding the Cloudflare API token (default `/etc/vessel/cloudflare-curl.conf`) |
 | `--plan ID` | `apply` | plan id (required) |
 | `--to RELEASE_ID` | `rollback` | target release id (required) |
+| `--to WORKLOAD` | `db connect` | app that gets the address (required) |
 | `--dry-run` | `rollback`, `secrets sync` | plan only / check sources without side effects |
 | `--idempotency-key KEY` | `deploy`, `rollback` | replay-safe key bound to payload hash |
 | `--request-id ID` | `deploy`, `rollback` | stored with the job for correlation |

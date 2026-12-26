@@ -1,6 +1,6 @@
 # Architecture
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is a lightweight, agent-native deployment platform written in Blood. One native binary provides a local CLI, a bridge mode (`vessel rpc`) and a per-host daemon mode (`vessel daemon`); each daemon owns its local state in SQLite and executes deployments with fixed-argv Docker Compose calls. The proposal background is [Vessel-Architecture.md](../Vessel-Architecture.md); the evidence and trade-offs behind these choices are in [Vessel-Design-Review.md](../Vessel-Design-Review.md).
 
@@ -21,6 +21,8 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.plan` (`plan.blood`) | Plan creation (validation → hash → expiry → stored payload) and apply (ordered route provisioning with compensation). | `CreatePlanRequest`, `CreatePlanResult`, `ApplyRequest`, `ApplyResult` |
 | `vessel.deploy` (`deploy.blood`) | Deploy and rollback pipeline, split into prepare (validate, record) and execute, and recovery of interrupted jobs: release rows, Compose files, pull/up/readiness, compensation, idempotency, readiness helper, secret-value redaction of job output. | `DeployRequest`, `RollbackRequest`, `RollbackOutcome`, `JobResult`, `wait_ready`, `redact_secrets`, `output_for_job` |
 | `vessel.settings` (`settings.blood`) | Variables and secrets of an environment: `.env` parser, encryption with `age`, which release gets what, and which workloads wait for a deploy. | `set`, `unset`, `list`, `effective`, `unlock`, `redeploy_needed` |
+| `vessel.db` (`db.blood`) | [Databases](databases.md): the workload for each kind, passwords, addresses for apps, which updates are safe. | `template`, `prepare_create`, `connect`, `require_deployable` |
+| `vessel.backup` (`backup.blood`, `backup_store.blood`) | Backups and restores with Restic in containers, buckets, schedules, thinning, and cleaning up after a crash. | `prepare`, `prepare_restore`, `execute`, `tick`, `recover`, `sweep` |
 | `vessel.secrets` (`secrets.blood`) | SOPS/age decrypt hook: unique manifest-secret task mapping and fixed-argv `sops --decrypt --output` sync with per-secret failures. | `SecretTask`, `SyncRequest`, `SyncResult`, `tasks`, `sops_argv`, `sync` |
 | `vessel.fleet` (`fleet.blood`) | Inventory file IO/edit helpers and fleet status fan-out via a transport callback. | `FleetStatus`, `FleetServerResult`, `add_server`, `add_zone`, `status` |
 | `vessel.rpc` (`rpc.blood`) | Framed request/response envelope, role-checked op dispatch, response encoding. | `Request`, `Response`, `Identity`, `handle` |
@@ -98,7 +100,7 @@ Rules enforced by the code today:
 
 ## Control-plane data model
 
-The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 3`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
+The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 4`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
 
 | Table | Key fields | Notes |
 |---|---|---|
@@ -109,9 +111,12 @@ The SQLite schema is created idempotently by `vessel.store.init_schema()`, which
 | `settings` | `(server, project, environment, workload, name)` PK, `secret`, `value`, `deleted`, `updated_at`, `updated_by` | Variables, and secrets as `age` text. An empty `workload` means the whole environment. A removed one keeps its row without a value |
 | `routes` | `id` PK, `host` UNIQUE, `path`, `exposure`, owner columns, `zone`, `access_app_id`, `dns_record_id`, `state`, `updated_at` | States: `active`, `access_only`, `rolled_back` |
 | `plans` | `id` PK, `server`, `generation`, `manifest_hash`, `payload` (JSON), `state`, `created_at`, `expires_at` | States: `pending`, `applied`, `failed`, `expired` |
-| `jobs` | `id` PK, `principal`, `role`, `kind` (`deploy`/`rollback`), `target`, `request_id`, `idempotency_key` UNIQUE, `payload_hash`, `state`, `stage`, `result`, `output`, timestamps | States: `queued`, `running`, `done`, `failed`; stage is the current/last step (`secrets`, `pull`, `up`, `readiness`, `proxy`, `switch`, `drain`, `compose-up`, `done`) |
+| `jobs` | `id` PK, `principal`, `role`, `kind` (`deploy`, `rollback`, `restart`, `backup`, `restore`, `backup-setup`), `target`, `request_id`, `idempotency_key` UNIQUE, `payload_hash`, `state`, `stage`, `result`, `output`, timestamps | States: `queued`, `running`, `done`, `failed`; stage is the current/last step (`secrets`, `pull`, `up`, `readiness`, `proxy`, `switch`, `drain`, `compose-up`, `done`) |
+| `backup_targets` | `(server, name)` PK, `kind`, `endpoint`, `region`, `bucket`, `path`, `access_key`, `secret_key`, `password`, `state`, `error` | Buckets; both keys and the password as `age` text. States: `setup`, `ready`, `failed` |
+| `backup_plans` | placement PK, `target`, `every`, `hour`, `weekday`, `keep_*`, `next_run` | Schedules, in UTC |
+| `backups` | `server`, `target`, `snapshot`, placement columns, `engine`, `db`, `kind`, `at`, `size` | Copy of the bucket's list; the bucket is the truth |
 | `events` | `id` PK, `at`, `principal`, `role`, `action`, `target`, `outcome`, `detail` | Audit trail for plan.create, apply, deploy, rollback, settings.set, settings.unset (names, never values); exported via `vessel audit list` / RPC `audit.list` (administrator only) |
-| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `3`; also the path and public half of the key for secrets |
+| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `4`; also the path and public half of the key for secrets |
 | `principals` | `name` PK, `role`, `uid` | Daemon identity map (uid → principal + role) |
 
 `jobs.idempotency_key` is nullable with a UNIQUE index; empty keys are stored as SQL `NULL`, so non-idempotent jobs do not collide.
@@ -193,7 +198,7 @@ flowchart TD
 | Decision | Choice in this MVP | Rationale (details in [Design Review](../Vessel-Design-Review.md)) |
 |---|---|---|
 | Multi-server model | Independent per-host daemons; no always-on central controller | Servers keep serving accepted jobs when the laptop/CI/other servers are offline; bounded blast radius |
-| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 3`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
+| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 4`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
 | Edge provider | Deterministic `memory_provider` default plus a fixed-argv `curl` Cloudflare provider (Access apps/policies + proxied DNS CNAMEs) | Blood TLS/crypto is unaudited so API calls go through external `curl`; keeps token out of argv; fake-runner tests cover request logic; live Cloudflare flow still to be exercised |
 | Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; an optional proxy, a separate `vessel` process, takes over the same port | Direct cloudflared→loopback is the smallest design and stays the default. With the proxy an update is one atomic reload, tunnel and DNS never change, and apps stay reachable while the daemon restarts |
 | Transport | Fixed-argv `std.sys.Process` + `curl` + `ssh`; `vessel rpc` over Unix socket; no Docker socket in apps | Keeps privileged operations in a narrow executor; no shell interpolation |

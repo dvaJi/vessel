@@ -56,7 +56,8 @@ pub fn live_run_in(base: Vec<str>, spec: vessel.exec.RunSpec) -> vessel.exec.Run
         cmd.env = Option.Some(all)
     }
     if spec.timeout_ns > 0u64 {
-        std.sys.timeout(mut cmd, spec.timeout_ns)
+        // Without input the wait below ends the command first; this only guards the rest.
+        std.sys.timeout(mut cmd, if spec.stdin.len() > 0u64 { spec.timeout_ns } else { spec.timeout_ns + 5_000_000_000u64 })
     }
     try {
         let out: std.sys.Output = if spec.stdin.len() > 0u64 {
@@ -64,6 +65,22 @@ pub fn live_run_in(base: Vec<str>, spec: vessel.exec.RunSpec) -> vessel.exec.Run
             // A command that ends early says why on stderr, which is worth more than the broken pipe.
             let _ = try { child.write_all(spec.stdin)?; true } catch { _ => false }
             child.close_stdin()
+            std.sys.IoChild.close(move child)?
+        } else if spec.timeout_ns > 0u64 {
+            // `run_status` throws away what a command wrote before its time was up, which is often the reason.
+            let options = std.sys.SpawnOptions.piped()
+            options.stdin = std.sys.StdinMode.Null
+            let child = std.sys.spawn_io(cmd, options)?
+            let ended: bool = try { child.wait_within(spec.timeout_ns)? is Option.Some(_) } catch { _ => false }
+            if !ended {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                let err: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                // Both only hand over what has been read already.
+                let _ = try { child.read_stdout_within(mut out, 0u64)? } catch { _ => 0u64 }
+                let _ = try { child.read_stderr_within(mut err, 0u64)? } catch { _ => 0u64 }
+                std.sys.IoChild.abort(move child)
+                return vessel.exec.RunResult { ok: false, exit_code: -1i64, stdout: std.text.from_utf8_lossy(out.view_of()), stderr: std.text.from_utf8_lossy(err.view_of()), timed_out: true }
+            }
             std.sys.IoChild.close(move child)?
         } else {
             std.sys.Process.run_status(cmd)?

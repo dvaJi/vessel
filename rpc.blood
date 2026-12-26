@@ -168,6 +168,44 @@ pub fn acting(peer: vessel.rpc.Identity, req: vessel.rpc.Request) -> Result<vess
     Result.Ok(vessel.rpc.Identity { name: "panel/${req.actor}", role: req.actor_role.clone() })
 }
 
+priv fn payload<T: std.Json>(req: vessel.rpc.Request) -> T fails { vessel.err.VError } {
+    match vessel.model.decode_json<T>(if req.payload.len() == 0u64 { "{}" } else { req.payload.clone() }) { Result.Ok(v) => v, Result.Err(e) => fail e }
+}
+
+/// Databases and their backups. Each function checks the role itself.
+priv fn databases(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if req.op == "db.list" { return std.json.encode(vessel.db.list(vessel.rpc.payload<vessel.db.ListRequest>(req)?, who.role.clone())?) }
+    if req.op == "db.create" {
+        let (prepared, new_key) = vessel.db.prepare_create(vessel.rpc.payload<vessel.db.CreateRequest>(req)?, who.name.clone(), who.role.clone(), state_dir, run)?
+        match prepared.work.clone() { Option.Some(work) => submit(work), Option.None => () }
+        return std.json.encode(vessel.db.CreateResult { job: vessel.deploy.require_job(prepared.job.id)?, new_key })
+    }
+    if req.op == "db.connect" { return std.json.encode(vessel.db.connect(vessel.rpc.payload<vessel.db.ConnectRequest>(req)?, who.name.clone(), who.role.clone(), state_dir, run)?) }
+    if req.op == "backup.list" { return std.json.encode(vessel.backup.list(vessel.rpc.payload<vessel.backup.ListRequest>(req)?, who.role.clone())?) }
+    if req.op == "backup.targets" { return std.json.encode(vessel.backup.targets(vessel.rpc.payload<vessel.backup.ListRequest>(req)?, who.role.clone())?) }
+    if req.op == "backup.plan" { return std.json.encode(vessel.backup.set_plan(vessel.rpc.payload<vessel.backup.PlanRequest>(req)?, who.name.clone(), who.role.clone())?) }
+    if req.op == "backup.target.set" {
+        let (work, made) = vessel.backup.prepare_target(vessel.rpc.payload<vessel.backup.TargetRequest>(req)?, who.name.clone(), who.role.clone(), state_dir, run)?
+        submit(work)
+        return std.json.encode(made)
+    }
+    if req.op == "backup.target.remove" {
+        let name = vessel.rpc.payload<vessel.backup.TargetName>(req)?
+        vessel.backup.remove_target(name.clone(), who.name.clone(), who.role.clone())?
+        return std.json.encode(vessel.backup.targets(vessel.backup.ListRequest { server: name.server.clone() }, who.role.clone())?)
+    }
+    if req.op == "backup.run" || req.op == "restore" {
+        let (work, job) = if req.op == "restore" {
+            vessel.backup.prepare_restore(vessel.rpc.payload<vessel.backup.RestoreRequest>(req)?, who.name.clone(), who.role.clone())?
+        } else {
+            vessel.backup.prepare(vessel.rpc.payload<vessel.backup.RunRequest>(req)?, "manual", who.name.clone(), who.role.clone())?
+        }
+        submit(work)
+        return std.json.encode(vessel.deploy.require_job(job.id)?)
+    }
+    fail vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }
+}
+
 /// Answers one request. Deploys and rollbacks are recorded here and handed to `submit`, which may run
 /// them right away or queue them; the reply carries the job as it is after `submit` returns.
 pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
@@ -401,6 +439,11 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
         } catch {
             e => Result.Err(e),
         }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "restore" || req.op.starts_with("db.") || req.op.starts_with("backup.") {
+        let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.databases(identity, req, state_dir, submit, run)?) } catch { e => Result.Err(e) }
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 

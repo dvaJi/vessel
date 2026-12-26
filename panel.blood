@@ -68,6 +68,8 @@ struct Call { server: str = "", op: str = "", payload: str = "", confirm: str = 
 @derive(std.Json)
 struct Scope { environment: str = "production", workload: str = "", dry_run: bool = false }
 @derive(std.Json)
+struct NewDatabase { server: str = "", destination: str = "", kind: str = "", name: str = "", project: str = "", environment: str = "production", memory: str = "", confirm: str = "" }
+@derive(std.Json)
 struct PlanRequest { server: str = "", manifest: vessel.model.Manifest }
 @derive(std.Json)
 struct NewServer { name: str = "", host: str = "", port: i64 = 22i64, user: str = "", host_key: str = "", cloudflared: bool = false, arch: str = "amd64", tunnel_id: str = "" }
@@ -90,7 +92,7 @@ struct Page { before_id: i64 = 0i64 }
 @derive(std.Json)
 struct Events { events: Vec<vessel.panel.store.EventRow> }
 
-priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart audit.list "
+priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore "
 
 /// The host part of the public address, or "".
 pub fn public_host(cfg: vessel.panel.Config) -> str { cfg.public_url.replace("https://", "") }
@@ -247,10 +249,23 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
                 fail vessel.err.VError.BadRequest { message: "this changes production: type the name of the app to confirm" }
             }
         }
+        // Replaces data, so it asks everywhere.
+        if c.op == "restore" {
+            let scope = vessel.panel.decoded<Scope>(c.payload.clone())?
+            if scope.workload.len() == 0u64 || c.confirm != scope.workload { fail vessel.err.VError.BadRequest { message: "this replaces the data: type the name of the database to confirm" } }
+        }
         return vessel.panel.ask(cfg, vessel.panel.require_server(c.server.clone())?, me, c.op.clone(), c.payload.clone(), run)?
     }
     if action == "apps" { return std.json.encode(vessel.apps.AppList { apps: vessel.apps.catalog() }) }
     if action == "app.new" { return std.json.encode(vessel.apps.create(vessel.panel.decoded<vessel.apps.NewApp>(body)?)?) }
+    if action == "db.create" {
+        let n = vessel.panel.decoded<NewDatabase>(body)?
+        if n.environment == "production" && (n.name.len() == 0u64 || n.confirm != n.name) { fail vessel.err.VError.BadRequest { message: "this changes production: type the name of the database to confirm" } }
+        let s = vessel.panel.require_server(n.server.clone())?
+        let inv = vessel.panel.inventory(cfg.clone(), s.clone(), me.clone(), n.destination.clone(), run)?
+        let req = vessel.db.CreateRequest { kind: n.kind.clone(), name: n.name.clone(), server: n.destination.clone(), project: n.project.clone(), environment: n.environment.clone(), memory: n.memory.clone(), inventory: inv }
+        return vessel.panel.ask(cfg, s, me, "db.create", std.json.encode(req), run)?
+    }
     if action == "plan" {
         let p = vessel.panel.decoded<PlanRequest>(body)?
         let s = vessel.panel.require_server(p.server.clone())?

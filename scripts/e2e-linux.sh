@@ -90,7 +90,7 @@ cat > "$MANIFEST" <<'JSON'
 }
 JSON
 STATUS="$("${V[@]}" status)" || fail "status"
-assert_contains "$STATUS" '"schema_version":3' "status schema version"
+assert_contains "$STATUS" '"schema_version":4' "status schema version"
 PLAN_OUT="$("${V[@]}" --inventory "$INV" plan --file "$MANIFEST")" || fail "plan"
 PLAN_ID="$(printf '%s' "$PLAN_OUT" | sed -n 's/.*"plan_id":\([0-9][0-9]*\).*/\1/p')"
 [ -n "$PLAN_ID" ] || fail "no plan_id in output: $PLAN_OUT"
@@ -106,7 +106,7 @@ SELF_UID="$(id -u)"
 start_daemon "$PATH"
 STATUS_RPC="$(printf '{"v":1,"id":"s1","op":"status"}\n' | "$BIN" rpc --socket "$SOCK")" || fail "rpc status"
 assert_contains "$STATUS_RPC" '"ok":true' "rpc status ok"
-assert_contains "$STATUS_RPC" '\"schema_version\":3' "rpc status schema"
+assert_contains "$STATUS_RPC" '\"schema_version\":4' "rpc status schema"
 AUDIT_RPC="$(printf '{"v":1,"id":"a1","op":"audit.list"}\n' | "$BIN" rpc --socket "$SOCK")" || fail "rpc audit"
 assert_contains "$AUDIT_RPC" '\"action\":\"apply\"' "rpc audit apply"
 BAD_RPC="$(printf 'not-json\n' | "$BIN" rpc --socket "$SOCK")" || fail "rpc malformed"

@@ -66,6 +66,11 @@ pub struct SpecRow {
     pub spec: str,
 }
 
+@derive(sql.Row, Eq)
+pub struct KindRow {
+    pub kind: str,
+}
+
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct PlanRow {
     pub id: i64,
@@ -145,7 +150,7 @@ pub struct JobSummaryRow {
     pub updated_at: i64,
 }
 
-pub const SCHEMA_VERSION: i64 = 3i64
+pub const SCHEMA_VERSION: i64 = 4i64
 
 @derive(std.Json, Eq, Show, Copy)
 pub struct StatusInfo {
@@ -290,6 +295,52 @@ CREATE TABLE IF NOT EXISTS principals(
     role TEXT NOT NULL,
     uid INTEGER NOT NULL DEFAULT -1
 );
+CREATE TABLE IF NOT EXISTS backup_targets(
+    server TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    region TEXT NOT NULL,
+    bucket TEXT NOT NULL,
+    path TEXT NOT NULL,
+    access_key TEXT NOT NULL,
+    secret_key TEXT NOT NULL,
+    password TEXT NOT NULL,
+    state TEXT NOT NULL,
+    error TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(server, name)
+);
+CREATE TABLE IF NOT EXISTS backup_plans(
+    server TEXT NOT NULL,
+    project TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    workload TEXT NOT NULL,
+    target TEXT NOT NULL,
+    every TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    weekday INTEGER NOT NULL,
+    keep_daily INTEGER NOT NULL,
+    keep_weekly INTEGER NOT NULL,
+    keep_monthly INTEGER NOT NULL,
+    next_run INTEGER NOT NULL,
+    PRIMARY KEY(server, project, environment, workload)
+);
+CREATE TABLE IF NOT EXISTS backups(
+    server TEXT NOT NULL,
+    target TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    source TEXT NOT NULL,
+    project TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    workload TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    db TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY(server, target, snapshot)
+);
 CREATE TABLE IF NOT EXISTS meta(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -309,7 +360,7 @@ CREATE TABLE IF NOT EXISTS meta(
 }
 
 /// A statement with its values, in the form a transaction handle takes.
-priv fn bound(s: str, params: [sql.Val]) -> sql.Query {
+pub fn bound(s: str, params: [sql.Val]) -> sql.Query {
     let parts = std.text.split(s, "?")
     let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
     for i in 0u64..parts.len() {
@@ -321,7 +372,8 @@ priv fn bound(s: str, params: [sql.Val]) -> sql.Query {
     b.finish()
 }
 
-/// Version 2 adds the two port columns to `releases`, version 3 `secrets` and the table `settings`.
+/// Version 2 adds the two port columns to `releases`, version 3 `secrets` and the table `settings`,
+/// version 4 only the three tables for backups.
 /// CREATE TABLE above already gives them to a new database, so a step looks for its column instead of
 /// trusting the recorded version.
 priv fn migrate() needs { sql.Db } fails { vessel.err.VError } {
@@ -495,6 +547,35 @@ pub fn get_workload(server: str, project: str, environment: str, name: str) -> O
             "SELECT server, project, environment, name, spec, generation FROM workloads WHERE server = ? AND project = ? AND environment = ? AND name = ?",
             [sql.text(server), sql.text(project), sql.text(environment), sql.text(name)],
         )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Every workload of one environment.
+pub fn list_workloads(server: str, project: str, environment: str) -> Vec<WorkloadRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<WorkloadRow>(
+            "SELECT server, project, environment, name, spec, generation FROM workloads WHERE server = ? AND project = ? AND environment = ? ORDER BY name",
+            [sql.text(server), sql.text(project), sql.text(environment)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// A running job that did not move for this long was left behind by a command that was killed. Backups and
+/// restores have steps that take hours.
+pub const STALE_NS: i64 = 1_800_000_000_000i64
+pub const STALE_BACKUP_NS: i64 = 25_200_000_000_000i64
+
+/// Kinds of the jobs that are queued or running for `target`.
+pub fn open_jobs(target: str, now: i64) -> Vec<str> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<KindRow>(
+            "SELECT kind FROM jobs WHERE target = ? AND state IN ('queued', 'running') AND updated_at > CASE WHEN state = 'queued' OR kind IN ('backup', 'restore') THEN ? ELSE ? END ORDER BY id",
+            [sql.text(target), sql.int(now - vessel.store.STALE_BACKUP_NS), sql.int(now - vessel.store.STALE_NS)],
+        )?.map({ r => r.kind.clone() })
     } catch {
         e => fail vessel.store.storage_error(e),
     }

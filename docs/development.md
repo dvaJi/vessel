@@ -1,6 +1,6 @@
 # Development guide
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-platform lock caveat, lint policy, the testing strategy, and how to extend commands/ops/providers safely.
 
@@ -26,6 +26,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `plan.blood` | Plan creation (provider metadata) and apply (ordered route provisioning, compensation) |
 | `edge.blood` | Edge provider ops/outcome, deterministic memory provider, Cloudflare fixed-argv `curl` provider |
 | `settings.blood` | Variables and secrets: `.env` parser, `age` encryption, what a release gets |
+| `db.blood`, `backup.blood`, `backup_store.blood` | [Databases](databases.md), their backups and restores, and the tables for them |
 | `secrets.blood` | SOPS/age decrypt hook (`vessel secrets sync`, fixed-argv `sops --decrypt --output`) |
 | `apps.blood` | Ready-made apps: pinned images and settings, turned into a manifest and steps |
 | `compose.blood` | Deterministic Compose renderer and config hash |
@@ -46,6 +47,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
+| `scripts/e2e-databases.py KIND` | One kind of database with a real server, Restic and an S3 server (needs Docker and `age`) |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |
 | `README.md` | Landing page and quick start |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background proposal and evaluation |
@@ -58,7 +60,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 82 tests; inner loop: blood test -k 'name'
+blood test                          # 124 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -110,10 +112,11 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `rpc_tests.blood` (1) | full op workflow via `vessel.rpc.handle`: plan/create/apply, observer vs CI vs edge roles, deploy idempotency, job/logs/history/routes, audit.list role gate, forbidden/bad_request/version/parse errors |
 | `edge_tests.blood` (5) | Cloudflare curl argv (`--config`, `--proto =https`, no token in argv), Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged removal, config/inventory/transport errors, id validation |
 | `settings_tests.blood` (8) | `.env` parsing, levels, what reaches the Compose file and the start, no secret in lists/events/rows/output, rollback, failed deploy, missing key |
+| `db_tests.blood` (13) | creating, connecting and updating databases, buckets, schedules, backups, restores and what is left after a crash; no secret in argv or rows |
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
 | `panel_tests.blood` (13) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
 | `runtime_tests.blood` (6) | live state, output without secrets, restart, role `panel` |
-| `daemon_tests.blood` (3, Linux/macOS only) | socketpair frame reads + read timeout (`connection read timed out`), `handle_conn` peer-uid admin status over a real socketpair, malformed-frame `bad_request` |
+| `daemon_tests.blood` (4, Linux/macOS only) | socketpair frame reads + read timeout (`connection read timed out`), `handle_conn` peer-uid admin status over a real socketpair, malformed-frame `bad_request` |
 
 Test techniques used across the suites:
 

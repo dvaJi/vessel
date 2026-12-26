@@ -1,6 +1,6 @@
 # Ready-made apps
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel app new` writes a manifest for a popular app, with its image pinned by version and digest. From there it is an ordinary Vessel project: you plan, apply, deploy and roll it back like your own apps.
 
@@ -68,7 +68,8 @@ Do not move Umami's Postgres to another major version this way. That needs a dum
 
 ## Limits
 
-- Volumes are not backed up for you. See [Secrets, backups and restore](deployment.md#secrets-backups-and-restore).
+- Umami's Postgres can be [backed up to S3 or R2](databases.md#a-database-you-have-already) once Vessel has its password. An Umami set up with an older Vessel also needs the field `database`.
+- Volumes of the other apps are not backed up for you. See [the runbook](deployment.md#restic-backups-and-restore-drill).
 - Forgejo has no SSH, because Vessel publishes HTTP on loopback only.
 - No email is set up. Add the app's own settings with `vessel vars set` and its passwords with `vessel secrets set`, then deploy again. See [Variables and secrets](deployment.md#variables-and-secrets).
 - `scripts/e2e-apps.sh` deploys all six with real Docker on x86-64, twice each, and checks that they work. It does not cover arm64 or Cloudflare.

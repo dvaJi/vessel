@@ -1,6 +1,6 @@
 # Deployment and releases
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This page covers host prerequisites, building/releasing the binary and container image, the GitHub Actions workflows, the server-side wiring recipe, the Cloudflare edge provider, secrets/backup operations and the ingress/proxy decision. It also states the current automation boundaries so you know what is tested today versus what remains a recipe.
 
@@ -118,12 +118,12 @@ The full system spans trust boundaries outside this repository (Cloudflare accou
 6. **Secrets:** set them with `vessel secrets set`, see [Variables and secrets](#variables-and-secrets). Or keep them in files (Compose references tested; `vessel secrets sync` e2e-tested with a stand-in `sops` binary): decrypt with SOPS+age into `/etc/vessel/secrets/<project>/<environment>/<NAME>` (0600, group-readable by the container user or bind via the daemon) using `vessel secrets sync` or your own tooling; Compose mounts them under `/run/secrets/<NAME>`. Job output is scrubbed of declared secret values before persistence. See [Secrets, backups and restore](#secrets-backups-and-restore).
 7. **Fleet inventory** (tested file editing/fake transport; ssh path only against an unreachable host): commit `vessel-inventory.json` in private Git (no secrets); agents run `vessel fleet status` or the daemon `status` op for per-host data. Offline hosts are `unknown` with `partial: true`.
 8. **CI deployment flow** (tested pipeline pieces; GitHub workflow provided): build images in GitHub Actions, push multi-arch images to GHCR, submit an approved digest to the target daemon as `production_ci` via the restricted `vessel rpc` forced command (`deploy` op; `environment: production` requires `@sha256:`). Deployment agents may target non-production environments only. The reply to `deploy` only says that the job is queued: poll `job.get` until its `state` is `done` or `failed`, and fail the CI step on `failed` ([Jobs](daemon-rpc.md#jobs)).
-9. **Monitoring and backups** (monitoring external; backup recipe drilled in a container): keep Grafana/VictoriaMetrics/VictoriaLogs independent; back up the SQLite control DB, release files and data volumes with Restic per [Secrets, backups and restore](#secrets-backups-and-restore) and [Manual escape path](escape.md). The control DB now runs with `PRAGMA synchronous = FULL` (set by `init_schema`) and `meta.schema_version = 3`.
+9. **Monitoring and backups** (monitoring external; backup recipe drilled in a container): keep Grafana/VictoriaMetrics/VictoriaLogs independent; back up the SQLite control DB, release files and data volumes with Restic per [Secrets, backups and restore](#secrets-backups-and-restore) and [Manual escape path](escape.md). The control DB now runs with `PRAGMA synchronous = FULL` (set by `init_schema`) and `meta.schema_version = 4`.
 10. **Removal / escape:** see [Manual escape path](escape.md); Vessel is deletable while workloads keep running.
 
 ### Upgrade
 
-- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`3`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (3)`), so never downgrade against a newer DB. Version 2 added two columns to `releases`, version 3 one more and the table `settings`. The first start of a newer binary does this, and older binaries then refuse the database, so back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
+- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`4`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (4)`), so never downgrade against a newer DB. Version 2 added two columns to `releases`, version 3 one more and the table `settings`, version 4 the three tables for backups. The first start of a newer binary does this, and older binaries then refuse the database, so back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
 - Code changes should follow the pinned Blood snapshot; re-run the full gate ([Development guide](development.md)) and the container checks.
 
 ## Cloudflare edge provider
@@ -213,6 +213,8 @@ and runs the fixed argv `sops --decrypt --output <dest> <source>` (no shell) onc
 
 ### Restic backups and restore drill
 
+For databases, use the [built-in backups](databases.md). This runbook is for Vessel's own state and the volumes of other apps. A copy of a running database's volume may not be readable.
+
 Back up on the host (in production use an off-host repository; a local repository is shown for the drill):
 
 ```sh
@@ -227,11 +229,11 @@ restic -r /var/backups/vessel-restic check
 # restore drill into a scratch directory (never overwrite live state first):
 restic -r /var/backups/vessel-restic restore latest --target /tmp/vessel-restore
 sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'PRAGMA integrity_check;'       # expect: ok
-sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHERE key = "schema_version";' # 3
+sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHERE key = "schema_version";' # 4
 ```
 
 - The control DB is WAL with `synchronous = FULL`; restic captures `vessel.db` plus `-wal`/`-shm` files. For a hot consistent copy either stop the daemon for the backup window, use `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` / `VACUUM INTO`, or verify the restore with `integrity_check` before swapping in (restore procedure in [Manual escape path](escape.md)).
-- Restore into place: stop `vessel daemon`, restore the snapshot/DB + `<state-dir>` Compose files (needed for rollback), start the daemon, verify `vessel status` (`schema_version: 3`), `vessel routes list`, `vessel audit list`.
+- Restore into place: stop `vessel daemon`, restore the snapshot/DB + `<state-dir>` Compose files (needed for rollback), start the daemon, verify `vessel status` (`schema_version: 4`), `vessel routes list`, `vessel audit list`.
 - **Drill result (container, Ubuntu 24.04, restic from apt):** backed up a 4 KiB random data file plus a SQLite control DB (`meta` row), `restic check` reported no errors, deleted the originals, restored to a scratch target, SHA-256 matched for both files, and `PRAGMA integrity_check` returned `ok` with `schema_version = 1`.
 - **Audit trail off-host:** schedule `vessel --db /var/lib/vessel/vessel.db audit list > /var/backups/vessel-audit-$(date +%F).json` (or RPC `audit.list` as an administrator) and include it in backups. `observer` cannot read audit events.
 
@@ -322,7 +324,7 @@ Caddy does far more, and is proven on the open internet, which this proxy is not
 | SSH fleet status | Fixed argv implemented and unit-tested; live run only against a non-existent host |
 | Updates without a gap | Optional, for routed apps without a volume ([Updates without a gap](#updates-without-a-gap)); everything else is replaced by Compose with a short gap |
 | SOPS/age decryption, Restic backups | `vessel secrets sync` wrapper implemented and e2e-tested with a stand-in `sops`; Restic recipe drilled in a container; SOPS/age/restic binaries and keys remain operator-managed |
-| Hardening | Schema version (`meta.schema_version=3`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; jobs run on a background worker and are recovered after a crash; connections are answered one at a time |
+| Hardening | Schema version (`meta.schema_version=4`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; jobs run on a background worker and are recovered after a crash; connections are answered one at a time |
 | Windows daemon/rpc | Unsupported (Unix sockets unavailable in Blood on Windows); local CLI works |
 | macOS | Untested (release archive exists upstream) |
 | Release pipeline | Workflows authored and Dockerfile built/tested locally; GitHub Actions run itself was not triggered from here |

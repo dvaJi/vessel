@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Databases and backups with real servers, real Restic and an S3 server.
+
+    python3 scripts/e2e-databases.py dist/vessel postgres|mysql|mongodb|valkey
+
+Needs Docker with Compose and age. Creates a database, connects an app, backs up, restores, breaks restores
+half way, thins out old backups, and in the end reads the backups from a second installation that has nothing
+but the bucket and the password.
+"""
+import atexit, json, os, re, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
+
+BIN, KIND = os.path.realpath(sys.argv[1]), sys.argv[2]
+RCLONE = "rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134"
+APP = "traefik/whoami:v1.11.0"
+KEY, SECRET = "E2EACCESSKEY12345678", "e2e-secret-key-1234567890abcdef"
+TMP = tempfile.mkdtemp(prefix="vessel-db.")
+S3 = "vessel-e2edb-s3"
+seen_args, stop = set(), threading.Event()
+daemon = None
+
+
+def sh(*argv, input=None, check=True, timeout=600):
+    r = subprocess.run(argv, input=input, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        fail(f"{' '.join(argv)[:300]}: exit {r.returncode}\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+    return r
+
+
+def fail(why):
+    print(f"e2e-databases {KIND}: FAIL: {why}", file=sys.stderr)
+    print(sh("docker", "ps", "-a", check=False).stdout, file=sys.stderr)
+    for c in sh("docker", "ps", "-aq", "--filter", "label=vessel.workload", check=False).stdout.split():
+        print(sh("docker", "logs", "--tail", "25", c, check=False).stderr[-2500:], file=sys.stderr)
+    os._exit(1) if threading.current_thread() is not threading.main_thread() else sys.exit(1)
+
+
+def ok(what):
+    print(f"ok {time.strftime('%X')}: {what}", flush=True)
+
+
+def cleanup():
+    stop.set()
+    if daemon and daemon.poll() is None:
+        daemon.kill()
+    for f in ("label=vessel.project=e2edb", "label=vessel.project=e2edb2", "label=vessel.job", f"name={S3}"):
+        for c in sh("docker", "ps", "-aq", "--filter", f, check=False).stdout.split():
+            sh("docker", "rm", "-fv", c, check=False)
+    vols = sh("docker", "volume", "ls", "-q", check=False).stdout.split()
+    for v in vols:
+        if v.startswith(("vessel-e2edb", "vessel-job-")):
+            sh("docker", "volume", "rm", "-f", v, check=False)
+    for n in ("vessel-e2edb-production", "vessel-e2edb2-production"):
+        sh("docker", "network", "rm", n, check=False)
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+atexit.register(cleanup)
+
+
+def watch_args():
+    """Everything that any user of the host could read from the process list."""
+    while not stop.is_set():
+        for p in os.listdir("/proc"):
+            if p.isdigit():
+                try:
+                    seen_args.add(open(f"/proc/{p}/cmdline").read().replace("\0", " "))
+                except OSError:
+                    pass
+        time.sleep(0.02)
+
+
+class Vessel:
+    def __init__(self, name, alias, project):
+        self.dir, self.alias, self.project = f"{TMP}/{name}", alias, project
+        os.makedirs(self.dir)
+        self.at = ["--server", alias, "--project", project]
+        self("server", "add", alias, "--ssh", "localhost")
+        self("zone", "add", "example.com")
+
+    def __call__(self, *args, input=None, check=True):
+        r = sh(BIN, "--db", f"{self.dir}/vessel.db", "--state-dir", f"{self.dir}/state", "--inventory", f"{self.dir}/inv.json", *args, input=input, check=check)
+        out = json.loads(r.stdout)
+        if "error" in out and not out.get("ok", True):
+            fail(f"{' '.join(args)}: {out['error']}")
+        return out
+
+    def sql(self, text, *params):
+        with sqlite3.connect(f"{self.dir}/vessel.db", timeout=30) as db:
+            return db.execute(text, params).fetchall()
+
+    def start(self):
+        global daemon
+        self("principal", "add", "admin", "--role", "administrator", "--uid", str(os.getuid()))
+        daemon = subprocess.Popen([BIN, "--db", f"{self.dir}/vessel.db", "--state-dir", f"{self.dir}/state", "--socket", f"{self.dir}/sock", "daemon"], stdout=open(f"{self.dir}/daemon.log", "a"), stderr=subprocess.STDOUT)
+        for _ in range(600):
+            if sh(BIN, "rpc", "--socket", f"{self.dir}/sock", input='{"v":1,"op":"status"}\n', check=False).returncode == 0:
+                return
+            time.sleep(0.1)
+        fail("the daemon does not answer")
+
+    def rpc(self, op, want=True, **payload):
+        r = json.loads(sh(BIN, "rpc", "--socket", f"{self.dir}/sock", input=json.dumps({"v": 1, "op": op, "payload": json.dumps(payload)}) + "\n").stdout)
+        if r["ok"] != want:
+            fail(f"{op} {payload}: {r}")
+        return json.loads(r["result"]) if r["ok"] else r["error_message"]
+
+    def wait(self, job, want="done"):
+        for _ in range(1500):
+            j = self.rpc("job.get", id=job["id"])
+            if j["state"] in ("done", "failed"):
+                if want and j["state"] != want:
+                    fail(f"job should be {want}: {json.dumps(j, indent=1)}")
+                return j, json.loads(j["result"])
+            time.sleep(0.2)
+        fail(f"job {job['id']} does not end")
+
+    def place(self, workload):
+        return dict(server=self.alias, project=self.project, workload=workload)
+
+    def backup(self, workload):
+        return self.wait(self.rpc("backup.run", **self.place(workload)))[1]["snapshot"]
+
+    def restore(self, workload, snapshot, want="done", **more):
+        return self.wait(self.rpc("restore", snapshot=snapshot, **self.place(workload), **more), want)
+
+    def listed(self, workload, kind):
+        return [b for b in self.rpc("backup.list")["backups"] if b["workload"] == workload and b["kind"] == kind]
+
+
+def inside(v, workload, script, check=True):
+    return sh("docker", "exec", "-i", f"vessel-{v.project}-production-{workload}", "sh", "-c", script, check=check).stdout.strip()
+
+
+# For each kind: write a value, read it, make enough data for a restore to take a moment, and a client that
+# uses an address as an app would.
+Q = {
+    "postgres": dict(
+        run='psql -X -q -t -A -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"',
+        write="CREATE TABLE IF NOT EXISTS t(id int primary key, v text); INSERT INTO t VALUES (1, '{0}') ON CONFLICT (id) DO UPDATE SET v = excluded.v;",
+        read="SELECT v FROM t WHERE id = 1",
+        bulk="CREATE TABLE IF NOT EXISTS bulk AS SELECT g, md5(g::text) AS m, md5((g+1)::text) AS n FROM generate_series(1, 2000000) g; CREATE INDEX ON bulk(m);",
+        client='psql -X -t -A "$URL" -c "SELECT v FROM t WHERE id = 1"'),
+    "mysql": dict(
+        run='MYSQL_PWD="$(cat /run/secrets/MYSQL_ROOT_PASSWORD)" mysql -N -B -h 127.0.0.1 -u root "$MYSQL_DATABASE"',
+        write="CREATE TABLE IF NOT EXISTS t(id int primary key, v text); REPLACE INTO t VALUES (1, '{0}');",
+        read="SELECT v FROM t WHERE id = 1",
+        bulk="CREATE TABLE IF NOT EXISTS bulk(id int auto_increment primary key, m char(64)); SET SESSION cte_max_recursion_depth = 2000000; INSERT INTO bulk(m) WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 800000) SELECT SHA2(n, 256) FROM s; ALTER TABLE bulk ADD INDEX (m);",
+        client=None),
+    "mongodb": dict(
+        run="""export P="$(cat /run/secrets/MONGO_PASSWORD)"
+{ echo 'var db = new Mongo("mongodb://" + process.env.MONGO_INITDB_ROOT_USERNAME + ":" + process.env.P + "@127.0.0.1/?authSource=admin").getDB(process.env.MONGO_INITDB_DATABASE);'; cat; } > /tmp/q.js
+mongosh --quiet --nodb /tmp/q.js""",
+        write="db.t.replaceOne({{_id: 1}}, {{v: '{0}'}}, {{upsert: true}});",
+        read="print((db.t.findOne({_id: 1}) || {}).v)",
+        bulk="for (let i = 0; i < 60; i++) db.bulk.insertMany(Array.from({length: 10000}, (_, j) => ({a: i * 10000 + j, s: 'x'.repeat(200) + j}))); db.bulk.createIndex({s: 1});",
+        client='mongosh --quiet "$URL" --eval "db.t.findOne({_id: 1}).v"'),
+    "valkey": dict(
+        run='export VALKEYCLI_AUTH="$(cat /run/secrets/VALKEY_PASSWORD)" REDISCLI_AUTH="$(cat /run/secrets/VALKEY_PASSWORD)"; valkey-cli',
+        write="SET t {0}",
+        read="GET t",
+        bulk="EVAL \"for i = 1, 1500000 do redis.call('SET', 'bulk:' .. i, string.rep('x', 60) .. i) end\" 0",
+        client='valkey-cli --no-auth-warning -u "$URL" GET t'),
+}[KIND]
+
+
+def q(v, workload, text, check=True):
+    return sh("docker", "exec", "-i", f"vessel-{v.project}-production-{workload}", "sh", "-c", Q["run"], input=text + "\n", check=check).stdout.strip()
+
+
+def write(v, w, value): q(v, w, Q["write"].format(value))
+
+
+def reads(v, w, value, why):
+    got = ""
+    for _ in range(40):
+        got = q(v, w, Q["read"], check=False)
+        if got == value:
+            return
+        time.sleep(0.5)
+    fail(f"{why}: '{w}' has '{got}' and not '{value}'")
+
+
+def when_loading(what):
+    """Runs `what` with the name of the container that loads a backup, as soon as it has begun."""
+    for _ in range(12000):
+        n = sh("docker", "ps", "--format", "{{.Names}}", "--filter", "name=-load").stdout.strip()
+        if n:
+            time.sleep(1.2)
+            what(n)
+            return
+        time.sleep(0.05)
+    fail("no container loads a backup")
+
+
+threading.Thread(target=watch_args, daemon=True).start()
+sh("docker", "volume", "create", "vessel-e2edb-s3")
+sh("docker", "run", "--rm", "-v", "vessel-e2edb-s3:/data", "--entrypoint", "mkdir", RCLONE, "-p", "/data/backups")
+sh("docker", "run", "-d", "--name", S3, "-v", "vessel-e2edb-s3:/data", "-e", f"RCLONE_AUTH_KEY=\"{KEY},{SECRET}\"", RCLONE, "serve", "s3", "--addr", ":8080", "/data")
+ADDR = sh("docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", S3).stdout.strip()
+
+v = Vessel("one", "here", "e2edb")
+made = v("db", "create", KIND, "main", *v.at, "--memory", "1g")
+if made["job"]["state"] != "done" or not made["new_key"].endswith("age.key"):
+    fail(made)
+if v("db", "list")["databases"][0]["kind"] != KIND:
+    fail("db list")
+passwords = [inside(v, "main", f"cat /run/secrets/{n}") for n in inside(v, "main", "ls /run/secrets").split()]
+if not passwords or any(not re.fullmatch("[0-9a-f]{64}", p) for p in passwords) or len(set(passwords)) != len(passwords):
+    fail("the passwords are not random")
+write(v, "main", "first")
+ok("a database is created, answers and stores data")
+
+TARGET = ["backup", "target", "add", "s3", "--server", "here", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--access-key", KEY]
+began = time.time()
+bad = v(*TARGET, input="wrong-secret-key-1234567890\n", check=False)
+if bad["job"]["state"] != "failed" or "signature" not in bad["job"]["result"] or time.time() - began > 100:
+    fail(f"a wrong key: {time.time() - began:.0f}s {bad}")
+repo_password = bad["password"]
+good = v(*TARGET, input=SECRET + "\n")
+if good["job"]["state"] != "done" or good["password"] or len(repo_password) != 64:
+    fail(good)
+secrets = passwords + [SECRET, repo_password]
+ok("a wrong key is reported soon, the right one connects")
+
+# An app, and a second database that comes from a manifest with a password and names of its own.
+spec = json.loads(v.sql("SELECT spec FROM workloads WHERE name = 'main'")[0][0])
+other = json.loads(json.dumps(spec).replace("main-data", "other-data"))
+other["name"] = "other"
+for e in other["env"]:
+    if e["name"] in ("POSTGRES_DB", "MYSQL_DATABASE", "MONGO_INITDB_DATABASE"):
+        e["value"] = "second_db"
+open(f"{TMP}/m.json", "w").write(json.dumps({"project": "e2edb", "destination": "here", "workloads": [other, {"name": "web", "image": APP, "port": 80, "host_port": 18491, "routes": [{"host": "web.example.com", "exposure": "public"}]}]}))
+v("apply", "--plan", str(v("plan", "--file", f"{TMP}/m.json")["plan_id"]))
+for i, name in enumerate(other["secrets"]):
+    v("secrets", "set", name, *v.at, "--workload", "other", input=f"otherpassword{i}x")
+    secrets.append(f"otherpassword{i}x")
+if v("deploy", "other", *v.at, "--image", other["image"])["state"] != "done":
+    fail("the second database")
+write(v, "other", "of the other")
+
+v.start()
+v.rpc("db.connect", server="here", project="e2edb", database="main", workload="web")
+v.rpc("db.connect", want=False, server="here", project="e2edb", database="main", workload="web")
+image = sh("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", APP, check=False).stdout.strip()
+if not image:
+    sh("docker", "pull", "-q", APP)
+    image = sh("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", APP).stdout.strip()
+v.wait(v.rpc("deploy", image=image, **v.place("web")))
+page = sh("curl", "-fsS", "--retry", "10", "--retry-all-errors", "http://127.0.0.1:18491/?env=true").stdout
+url = re.search(r"^DATABASE_URL=(\S+)", page, re.M)[1]
+if Q["client"]:
+    got = sh("docker", "run", "--rm", "--network", "vessel-e2edb-production", "-e", f"URL={url}", "--entrypoint", "sh", spec["image"], "-c", Q["client"]).stdout.strip()
+else:
+    user, pw, host, port, db = re.fullmatch(r"mysql://(.+):(.+)@(.+):(\d+)/(.+)", url).groups()
+    got = sh("docker", "run", "--rm", "--network", "vessel-e2edb-production", "-e", f"MYSQL_PWD={pw}", "--entrypoint", "mysql", spec["image"], "-N", "-B", "-h", host, "-P", port, "-u", user, db, "-e", "SELECT v FROM t WHERE id = 1").stdout.strip()
+if got != "first":
+    fail(f"the address of the app leads to '{got}'")
+seen_args.clear()  # The two clients above are this test's own.
+ok("an app reaches the database with the address it was given")
+
+first = v.backup("main")
+write(v, "main", "second")
+_, result = v.restore("main", first)
+reads(v, "main", "first", "after a restore")
+v.restore("main", result["snapshot"])
+reads(v, "main", "second", "after a restore of the safety backup")
+v.restore("other", first)
+reads(v, "other", "first", "after a restore into a database with another name")
+if v("deploy", "main", *v.at, "--image", spec["image"])["state"] != "done":
+    fail("deploying a restored database again")
+reads(v, "main", "second", "after a new container")
+ok("restores work, also into another database, and survive a new container")
+
+for w in ("main", "other"):
+    v.rpc("backup.plan", keep_daily=1, keep_weekly=0, keep_monthly=0, **v.place(w))
+for round in range(2):
+    v.sql("UPDATE backup_plans SET next_run = 0")
+    for _ in range(600):
+        rows = v.sql("SELECT state, result FROM jobs WHERE principal = 'scheduler' ORDER BY id")
+        if len(rows) == 2 * (round + 1) and all(r[0] in ("done", "failed") for r in rows):
+            break
+        time.sleep(0.2)
+    if len(rows) != 2 * (round + 1) or any(r[0] != "done" for r in rows):
+        fail(f"scheduled backups: {rows}")
+if len(v.listed("main", "scheduled")) != 1 or len(v.listed("other", "scheduled")) != 1 or len(v.listed("main", "manual")) != 1 or len(v.listed("main", "safety")) != 2 or len(v.listed("other", "safety")) != 1:
+    fail(f"what is kept: {v.rpc('backup.list')}")
+v.restore("other", v.listed("other", "scheduled")[0]["snapshot"])
+for w in ("main", "other"):
+    v.rpc("backup.plan", every="off", **v.place(w))  # Or the real hour could come during the rest of this test.
+ok("the schedule runs, and thins out only its own backups of each database")
+
+q(v, "main", Q["bulk"])
+write(v, "main", "big")
+big = v.backup("main")
+write(v, "main", "later")
+keeps = KIND in ("postgres", "valkey")
+job = v.rpc("restore", snapshot=big, **v.place("main"))
+v.rpc("deploy", want=False, image=spec["image"], **v.place("main"))
+when_loading(lambda n: sh("docker", "kill", n))
+j, result = v.wait(job, "failed")
+status = v.sql("SELECT status FROM placements WHERE workload = 'main'")[0][0]
+if keeps:
+    if "keeps the data from before" not in result["error"] or status != "deployed":
+        fail(f"{result} {status}")
+    reads(v, "main", "later", "after a restore that was killed")
+    write(v, "main", "later")  # It must take writes again.
+else:
+    if "incomplete" not in result["error"] or status != "interrupted" or not result["snapshot"]:
+        fail(f"{result} {status}")
+    v.restore("main", result["snapshot"], skip_safety=True)
+    reads(v, "main", "later", "after the safety backup of a restore that was killed")
+if v.sql("SELECT status FROM placements WHERE workload = 'main'")[0][0] != "deployed":
+    fail("the database must count as deployed again")
+ok("a restore that dies half way loses nothing")
+
+job = v.rpc("restore", snapshot=big, **v.place("main"))
+when_loading(lambda n: daemon.kill())
+daemon.wait()
+v.start()
+j, result = v.wait(job, "failed")
+if keeps:
+    reads(v, "main", "later", "after the daemon was killed in a restore")
+    write(v, "main", "later")
+elif "may be incomplete" not in result["error"]:
+    fail(result)
+v.restore("main", big, skip_safety=True)
+reads(v, "main", "big", "after another restore")
+left = sh("docker", "ps", "-aq", "--filter", "label=vessel.job").stdout + sh("docker", "volume", "ls", "-q", "--filter", "label=vessel.job").stdout
+if left.strip():
+    fail(f"left behind: {left}")
+ok("a daemon that was killed in a restore cleans up and says so")
+
+v.rpc("settings.set", want=False, secret=True, values=[{"name": spec["secrets"][0], "value": "x"}], **v.place("main"))
+v.rpc("deploy", want=False, image=re.sub(r":\d+\.", ":99.", spec["image"]), **v.place("main"))
+stop.set()
+for a in seen_args:
+    for s in secrets:
+        if s in a:
+            fail(f"a secret is in the process list: {a.replace(s, '<SECRET>')[:300]}")
+for root, _, files in os.walk(v.dir):
+    for f in files:
+        try:
+            data = open(f"{root}/{f}", "rb").read()
+        except OSError:
+            continue
+        for s in secrets:
+            if s.encode() in data:
+                fail(f"a secret is readable in {root}/{f}")
+ok("no password or key in the process list, the database, the logs or the state directory")
+daemon.kill()
+daemon.wait()
+
+two = Vessel("two", "there", "e2edb2")
+r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\nnot-the-password\n", check=False)
+if "another password" not in r["job"]["result"]:
+    fail(r)
+r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\n{repo_password}\n")
+if big not in [b["snapshot"] for b in two("backup", "list")["backups"]]:
+    fail("the second installation does not see the backups")
+two("db", "create", KIND, "fresh", *two.at)
+two("restore", big, "--into", "fresh", *two.at)
+reads(two, "fresh", "big", "on a second installation")
+ok("a new server restores with nothing but the bucket and the password")
+print(f"e2e-databases {KIND}: ALL OK")

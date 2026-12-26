@@ -169,9 +169,9 @@ const p = (cls, ...kids) => el('p', { className: cls }, ...kids);
 const button = (text, onclick, className) => el('button', { type: 'button', onclick, className: className || '' }, text);
 const tag = (environment) => el('span', { className: 'tag ' + (environment === PROD ? PROD : '') }, environment);
 const TONE = {
-  done: 'ok', active: 'ok', deployed: 'ok', ok: 'ok', running: 'ok',
+  done: 'ok', ready: 'ok', active: 'ok', deployed: 'ok', ok: 'ok', running: 'ok',
   failed: 'bad', interrupted: 'bad', denied: 'bad', exited: 'bad', dead: 'bad',
-  queued: 'busy', pending: 'busy', planned: 'busy', restarting: 'busy', created: 'busy', paused: 'busy',
+  setup: 'busy', queued: 'busy', pending: 'busy', planned: 'busy', restarting: 'busy', created: 'busy', paused: 'busy',
 };
 const state = (s, tone) => el('span', { className: 'state ' + (tone || TONE[s] || 'muted') }, s || 'unknown');
 const jobState = (s) => state(s, s === 'running' ? 'busy' : '');
@@ -297,9 +297,12 @@ const pages = {
     const mine = routes.routes.filter((r) => r.workload === workload && r.environment === environment);
     const stale = vars.redeploy_needed.find((r) => r.workload === workload);
     const settings = vars.settings.filter((s) => !s.workload || s.workload === workload);
+    const kind = info.spec.database;
+    const b = kind ? await backups(a, kind) : null;
     const releases = [...h.releases].sort((x, y) => y.id - x.id);
     return [
-      top(workload, [project, ' · ', server, ' ', tag(environment)],
+      top(workload, [kind ? KINDS[kind] + ' · ' : '', project, ' · ', server, ' ', tag(environment)],
+        kind && changes && active ? button('Connect an app', () => connect(a)) : null,
         changes && active ? button('Restart', () => restart(a)) : null,
         changes ? button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main') : null),
       stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.')) : null,
@@ -309,6 +312,7 @@ const pages = {
       mine.length ? [section('Addresses'), table(['Address', 'Who may open it', 'State'], mine.map((r) => [
         el('a', { href: 'https://' + r.host + r.path, target: '_blank', rel: 'noreferrer' }, r.host + (r.path === '/' ? '' : r.path)),
         r.exposure === 'public' ? 'everyone' : 'people that Cloudflare Access lets in', state(r.state)]))] : null,
+      b,
       section('Releases'),
       table(['Release', 'State', 'Image', 'Made', ''], releases.map((r) => ['#' + r.id, state(r.state), el('code', { title: r.image }, image(r.image)), when(r.created_at),
         changes && r.id !== info.placement.active_release && r.state !== 'failed' && r.state !== 'pending' && active ? button('Roll back', () => rollback(a, r)) : null]), 'Nothing was deployed yet.'),
@@ -320,9 +324,27 @@ const pages = {
     ];
   },
 
+  async databases() {
+    if (!me.servers.length) return [top('Databases'), noServers()];
+    return [top('Databases', 'Only apps of the same project and environment can reach them.', admin() ? button('New database', newDatabase, 'main') : null),
+      ...perServer(async (server) => {
+        const [d, b, t] = await Promise.all([call(server, 'db.list'), call(server, 'backup.list'), call(server, 'backup.targets')]);
+        const same = (x, y) => x.server === y.server && x.project === y.project && x.environment === y.environment && x.workload === y.workload;
+        return [table(['Database', 'Kind', 'Project', 'Environment', 'State', 'Last backup', 'Schedule'], d.databases.map((x) => {
+          const last = b.backups.find((y) => same(x, y)), plan = b.plans.find((y) => same(x, y));
+          return [el('a', { className: 'name', href: path(...appPath(server, x)) }, x.workload), KINDS[x.kind], x.project, tag(x.environment), state(x.status), last ? when(last.at) : state('none', 'busy'), plan ? every(plan) : 'none'];
+        }), 'No databases on this server.'),
+        el('div', { className: 'top' }, section('Backups of ' + server + ' go to'), admin() ? el('div', { className: 'row' }, button('Add a bucket', () => target(server))) : null),
+        table(['Name', 'Bucket', 'State', ''], t.targets.map((x) => [el('span', { className: 'name' }, x.name), [code(x.bucket + '/' + x.path), el('div', { className: 'muted' }, x.endpoint)], [state(x.state), x.error ? el('div', { className: 'bad' }, x.error) : null],
+          admin() ? [button('Change', () => target(server, x), 'quiet'), button('Remove', () => ask('Remove ' + x.name + '?', p('', 'Vessel forgets the bucket and its keys. The backups stay in it, and the password still opens them.'), 'Remove', async () => {
+            await call(server, 'backup.target.remove', { server: x.server, name: x.name }); close(); show(true);
+          }), 'quiet')] : null]), 'Nowhere yet. Without a bucket there are no backups.')];
+      })];
+  },
+
   async jobs() {
     if (!me.servers.length) return [top('Activity'), noServers()];
-    return [top('Activity', 'Deploys, rollbacks and restarts, newest first.'), ...perServer(async (server) => older(
+    return [top('Activity', 'Deploys, rollbacks, restarts, backups and restores, newest first.'), ...perServer(async (server) => older(
       async (before) => (await call(server, 'jobs.list', { before_id: before })).jobs,
       ['Job', 'What', 'App', 'State', 'By', 'When'],
       (j) => [link('#' + j.id, 'job', server, j.id), j.kind, j.target, jobState(j.state), who(j.principal), when(j.created_at)], 'Nothing happened yet.'))];
@@ -332,13 +354,15 @@ const pages = {
     const j = await call(server, 'job.get', { id: Number(id) });
     let r = {};
     try { r = JSON.parse(j.result); } catch { /* jobs of older versions have none */ }
+    const setup = j.kind === 'backup-setup';
     const [alias, project, environment, workload] = j.target.split('/');
     const busy = j.state === 'queued' || j.state === 'running';
     if (busy) soon();
-    return [top({ deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart' }[j.kind] || j.kind, [workload + ' · ', server, ' ', tag(environment)],
-      workload ? link('Go to ' + workload, 'app', server, alias, project, environment, workload) : null),
+    return [top({ deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart', backup: 'Backup', restore: 'Restore', 'backup-setup': 'Connect a bucket' }[j.kind] || j.kind, setup ? environment + ' · ' + server : [workload + ' · ', server, ' ', tag(environment)],
+      setup ? link('Go to databases', 'databases') : workload ? link('Go to ' + workload, 'app', server, alias, project, environment, workload) : null),
       el('dl', null, el('dt', null, 'State'), el('dd', null, jobState(j.state), busy ? ' (' + (j.stage || 'waiting') + ')' : j.state === 'failed' ? ' at ' + j.stage : ''),
-        el('dt', null, 'Release'), el('dd', null, r.release ? '#' + r.release : '–'), el('dt', null, 'Image'), el('dd', null, code(r.image || '–')),
+        r.snapshot ? [el('dt', null, j.kind === 'restore' ? 'Data from before' : 'Backup'), el('dd', null, code(r.snapshot.slice(0, 12)))] : null,
+        setup ? null : [el('dt', null, 'Release'), el('dd', null, r.release ? '#' + r.release : '–'), el('dt', null, 'Image'), el('dd', null, code(r.image || '–'))],
         el('dt', null, 'By'), el('dd', null, who(j.principal) + ', ', when(j.created_at))),
       r.error ? [section('What went wrong'), p('bad', r.error)] : null,
       section('Output'), j.output ? el('pre', null, j.output) : p('muted', busy ? 'It appears here when the job has ended.' : 'None.')];
@@ -421,6 +445,133 @@ const pages = {
         (e) => [when(e.at), e.principal, e.action, e.target, state(e.outcome), e.detail], 'Nothing yet.'))];
   },
 };
+
+// ---- databases
+
+const KINDS = { postgres: 'PostgreSQL', mysql: 'MySQL', mongodb: 'MongoDB', valkey: 'Valkey (Redis)' };
+const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const every = (x) => (x.every === '6h' ? 'every 6 hours' : x.every === 'weekly' ? DAYS[x.weekday] + 's' : 'daily') + ' at ' + String(x.every === '6h' ? x.hour % 6 : x.hour).padStart(2, '0') + ':00 UTC';
+const random = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('');
+function size(n) {
+  let i = 0;
+  while (n >= 1000 && i < 4) { n /= 1000; i++; }
+  return (i ? n.toFixed(1) : n) + ' ' + ['bytes', 'kB', 'MB', 'GB', 'TB'][i];
+}
+const aliasOf = async (server) => { const known = (await call(server, 'servers.list')).servers; return (known.find((s) => s.alias === server) || known[0] || { alias: server }).alias; };
+// Opening another page closes dialogs, so what has to be read waits for that.
+const afterwards = (heading, body) => addEventListener('hashchange', () => told(heading, ...body), { once: true });
+
+function newDatabase() {
+  const kids = [
+    el('div', { className: 'pair' }, field('kind', 'Kind', { tag: 'select', options: Object.entries(KINDS) }), field('server', 'Server', { tag: 'select', options: me.servers.map((s) => [s.name, s.name]) }),
+      field('project', 'Project', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }, 'The one of the apps that use it.'), field('environment', 'Environment', { value: PROD, className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }),
+      field('name', 'Name', { className: 'code', required: true, maxLength: 40, pattern: '[a-z0-9][a-z0-9\\-]*', placeholder: 'db' }, 'Also its host name.'), field('memory', 'Memory limit', { className: 'code', placeholder: '512m' }, 'Optional.')),
+    p('muted', 'The server makes the password and keeps it encrypted. You give it to an app with “Connect an app”.'),
+    field('confirm', 'Type the name again to change production', { className: 'code' }),
+  ];
+  ask('New database', kids, 'Create', async (v) => {
+    const r = await api('db.create', { ...v, destination: await aliasOf(v.server) });
+    if (r.new_key) afterwards('Back up this file', keyNote(r.new_key));
+    follow(v.server, r.job.id);
+  });
+  const f = dialog.querySelector('form'), box = f.elements.confirm.closest('label');
+  f.elements.environment.oninput = () => { box.hidden = f.elements.environment.value !== PROD; };
+}
+
+async function connect(a) {
+  try {
+    const [all, d] = await Promise.all([call(a.on, 'placements.list'), call(a.on, 'db.list')]);
+    const near = (x) => x.server === a.alias && x.project === a.project && x.environment === a.environment;
+    const apps = all.placements.filter((x) => near(x) && !d.databases.some((y) => near(y) && y.workload === x.workload)).map((x) => [x.workload, x.workload]);
+    if (!apps.length) return told('No app to connect', p('', 'An app reaches this database only from the project ' + a.project + ' in ' + a.environment + '. Create it there first.'));
+    ask('Connect an app to ' + a.workload, [
+      field('app', 'App', { tag: 'select', options: apps }),
+      field('name', 'Name of the variable', { className: 'code', required: true, value: 'DATABASE_URL', pattern: '[A-Za-z_][A-Za-z0-9_]*' }, 'The address with user and password, stored as a secret of this app.'),
+      field('replace', 'Replace it if the app has one already', { type: 'checkbox' }),
+    ], 'Connect', async (v) => {
+      const r = await call(a.on, 'db.connect', { server: a.alias, project: a.project, environment: a.environment, database: a.workload, workload: v.app, name: v.name, replace: v.replace });
+      afterwards('Connected', [p('', v.app + ' gets ' + v.name + ' with its next deploy.'), r.new_key ? keyNote(r.new_key) : null].flat().filter(Boolean));
+      close();
+      location.hash = path('app', a.on, a.alias, a.project, a.environment, v.app);
+    });
+  } catch (e) { complain(e); }
+}
+
+async function backups(a, kind) {
+  const [b, t] = await Promise.all([call(a.on, 'backup.list', { server: a.alias }), call(a.on, 'backup.targets', { server: a.alias })]);
+  const own = (x) => x.source === a.alias && x.project === a.project && x.environment === a.environment && x.workload === a.workload;
+  const mine = b.backups.filter(own), others = b.backups.filter((x) => !own(x) && x.engine === kind);
+  const plan = b.plans.find((x) => x.project === a.project && x.environment === a.environment && x.workload === a.workload);
+  const changes = mayChange(a.environment), ready = t.targets.filter((x) => x.state === 'ready');
+  const now = async () => { try { follow(a.on, (await call(a.on, 'backup.run', place(a))).id); } catch (e) { complain(e); } };
+  return [
+    el('div', { className: 'top' }, section('Backups'), el('div', { className: 'row' },
+      admin() && others.length ? button('Restore from elsewhere', () => restore(a, null, others)) : null,
+      changes && ready.length ? [button('Schedule', () => schedule(a, plan, ready)), button('Back up now', ready.length > 1 && !plan ? () => ask('Back up ' + a.workload, field('target', 'To', { tag: 'select', options: ready.map((x) => [x.name, x.name]) }), 'Back up', async (v) => follow(a.on, (await call(a.on, 'backup.run', { ...place(a), target: v.target })).id)) : now)] : null)),
+    plan ? p('muted', 'Runs ' + every(plan) + ' to ' + plan.target + ', next ' + new Date(plan.next_run / 1e6).toLocaleString() + '. Keeps ' + [[plan.keep_daily, 'daily'], [plan.keep_weekly, 'weekly'], [plan.keep_monthly, 'monthly']].filter((x) => x[0]).map((x) => x.join(' ')).join(', ') + '.')
+      : p('note warn', ready.length ? 'This database has no backup schedule.' : ['Backups need a bucket first. ', link('Set one up', 'databases')]),
+    table(['Backup', 'Made', 'Why', 'Size', ''], mine.slice(0, 30).map((x) => [code(x.snapshot.slice(0, 12)), when(x.at), { scheduled: 'schedule', manual: 'by hand', safety: 'before a restore' }[x.kind] || x.kind, size(x.size),
+      admin() ? button('Restore', () => restore(a, x)) : null]), 'None yet.'),
+    mine.length > 30 ? p('muted', 'The newest 30 of ' + mine.length + '. The others: vessel backup list.') : null,
+  ];
+}
+
+function schedule(a, plan, ready) {
+  const n = plan || { every: 'daily', hour: 3, weekday: 0, keep_daily: 7, keep_weekly: 4, keep_monthly: 6, target: ready[0].name };
+  const number = (name, label, max) => field(name, label, { type: 'number', min: name === 'keep_daily' ? 1 : 0, max, required: true, value: String(n[name]) });
+  ask('Backup schedule of ' + a.workload, [
+    el('div', { className: 'pair' }, field('every', 'How often', { tag: 'select', value: n.every, options: [['daily', 'Every day'], ['6h', 'Every 6 hours'], ['weekly', 'Every week'], ...(plan ? [['off', 'Never: end the schedule']] : [])] }),
+      field('target', 'To', { tag: 'select', value: n.target, options: ready.map((x) => [x.name, x.name]) }), number('hour', 'Hour (UTC)', 23), field('weekday', 'Day, when weekly', { tag: 'select', value: String(n.weekday), options: DAYS.map((d, i) => [String(i), d]) })),
+    el('div', { className: 'pair' }, number('keep_daily', 'Keep daily', 1000), number('keep_weekly', 'Keep weekly', 1000), number('keep_monthly', 'Keep monthly', 1000)),
+    p('muted', 'Older backups of this schedule are removed. Those made by hand stay.'),
+  ], 'Save', async (v) => {
+    await call(a.on, 'backup.plan', { ...place(a), every: v.every, target: v.target, hour: Number(v.hour), weekday: Number(v.weekday), keep_daily: Number(v.keep_daily), keep_weekly: Number(v.keep_weekly), keep_monthly: Number(v.keep_monthly) });
+    close();
+    show(false);
+  });
+}
+
+function restore(a, x, others) {
+  ask('Restore into ' + a.workload, [
+    x ? p('', 'The data of ', el('strong', null, a.workload), ' is replaced by the backup made ', when(x.at), ' (' + new Date(x.at / 1e6).toLocaleString() + ').')
+      : field('snapshot', 'Backup', { tag: 'select', options: others.map((y) => [y.snapshot, new Date(y.at / 1e6).toLocaleString() + ' · ' + [y.source, y.project, y.environment, y.workload].join('/')]) }),
+    p('muted', 'Vessel backs up the present data first, so that you can go back. Apps lose their connections for a moment.'),
+    field('skip_safety', 'Skip that backup', { type: 'checkbox' }, 'Only for a database that is too broken to be backed up. The present data is lost.'),
+    field('confirm', 'Type ' + a.workload + ' to replace its data', { className: 'code', required: true, pattern: a.workload.replace(/[.\-]/g, '\\$&') }),
+  ], 'Replace the data', async (v) => follow(a.on, (await call(a.on, 'restore', { ...place(a), snapshot: x ? x.snapshot : v.snapshot, skip_safety: v.skip_safety }, v.confirm)).id));
+}
+
+function target(server, x) {
+  const where = el('select', { name: 'kind' }, el('option', { value: 'r2' }, 'Cloudflare R2'), el('option', { value: 'aws' }, 'Amazon S3'), el('option', { value: 's3' }, 'Another S3 service'));
+  if (x) where.value = x.kind === 'r2' ? 'r2' : 's3';
+  const box = el('div');
+  const draw = () => box.replaceChildren(where.value === 'aws' ? field('region', 'Region', { className: 'code', required: true, placeholder: 'eu-central-1' })
+    : where.value === 's3' ? el('div', { className: 'pair' }, field('endpoint', 'Endpoint', { className: 'code', required: true, placeholder: 'https://s3.example.com', value: x ? x.endpoint : '' }), field('region', 'Region', { className: 'code', value: x ? x.region : '' }, 'If the service has them.'))
+      : x && x.kind === 'r2' ? field('endpoint', 'Endpoint', { className: 'code', required: true, value: x.endpoint }) : field('account', 'Cloudflare account id', { className: 'code', required: true, pattern: '[0-9a-fA-F]{32}' }, 'It is in the address of the Cloudflare dashboard.'));
+  where.onchange = draw;
+  draw();
+  const send = async (v, password) => {
+    const r = await call(server, 'backup.target.set', { server: await aliasOf(server), name: v.name, kind: v.kind === 'r2' ? 'r2' : 's3', account: v.account || '', endpoint: v.endpoint || '', region: v.region || '', bucket: v.bucket, path: v.path, access_key: v.access_key.trim(), secret_key: v.secret_key.trim(), password });
+    if (r.new_key) afterwards('Back up this file', keyNote(r.new_key));
+    follow(server, r.job.id);
+  };
+  ask(x ? 'Change ' + x.name : 'A bucket for the backups of ' + server, [
+    el('label', null, 'Where', where), box,
+    el('div', { className: 'pair' }, field('name', 'Name', { className: 'code', required: true, readOnly: !!x, value: x ? x.name : 'backups', pattern: '[a-z0-9_][a-z0-9_\\-]*' }), field('bucket', 'Bucket', { className: 'code', required: true, value: x ? x.bucket : '' })),
+    field('path', 'Directory in it', { className: 'code', value: x ? x.path : '' }, 'Empty for vessel/' + server + '. For backups of another server, use its directory.'),
+    field('access_key', 'Access key id', { className: 'code', required: !x }, x ? 'Leave both keys empty to keep them.' : null),
+    field('secret_key', 'Secret access key', { type: 'password', autocomplete: 'new-password', required: !x }, 'Give it access to this bucket only. It is stored encrypted.'),
+    field('password', 'Password of the backups there', { type: 'password', autocomplete: 'new-password' }, x ? 'Empty keeps the one there is.' : 'Only when there are some already. For an empty directory, Vessel makes one and shows it next.'),
+  ], x ? 'Save' : 'Next', async (v) => {
+    if (x || v.password) return send(v, v.password);
+    // Shown before it is sent: an answer can get lost, and nobody can read it back.
+    const made = random();
+    ask('Write this password down', [
+      p('', 'It encrypts the backups. If the server is lost, the bucket alone is worthless: a new server needs this password too.'), copyable(made), el('p', null),
+      field('saved', 'I stored it in a safe place outside this server', { type: 'checkbox', required: true }),
+    ], 'Connect the bucket', () => send(v, made));
+  });
+}
 
 // A list with a button for older rows. `load(before)` gives the rows older than that number.
 async function older(load, heads, row, empty) {
@@ -739,7 +890,7 @@ async function show(fresh) {
     if (mine !== turn) return;
     bar.hidden = false;
     $('who').textContent = me.name + ' (' + ROLES[me.role] + ')';
-    const links = [['Apps', ''], ['Activity', 'jobs'], ['Servers', 'servers'], ...(admin() ? [['People', 'people'], ['Log', 'log']] : [])];
+    const links = [['Apps', ''], ['Databases', 'databases'], ['Activity', 'jobs'], ['Servers', 'servers'], ...(admin() ? [['People', 'people'], ['Log', 'log']] : [])];
     if (fresh) nav.replaceChildren(...links.map(([t, to]) => el('a', { href: '#/' + to, 'aria-current': to === (GROUP[page] ?? page) ? 'page' : undefined }, t)));
     const parts = (await pages[page](...args)).flat(9).filter(Boolean);
     // On a refresh the old rows stay until every server has answered, so nothing jumps.
