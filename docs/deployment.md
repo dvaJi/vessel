@@ -4,6 +4,14 @@
 
 This page covers host prerequisites, building/releasing the binary and container image, the GitHub Actions workflows, the server-side wiring recipe, the Cloudflare edge provider, secrets/backup operations and the ingress/proxy decision. It also states the current automation boundaries so you know what is tested today versus what remains a recipe.
 
+## Install
+
+```sh
+curl -fsSL https://vesselops.dev/install.sh | sudo sh
+```
+
+This installs the newest release in `/usr/local/bin` on Linux x86-64 or ARM64, after a check of its SHA-256. Without root it goes to `~/.local/bin`; `INSTALL_DIR` names another directory. The sections about Blood and building are for people who change the code, or who use Windows or macOS.
+
 ## Host prerequisites
 
 | Target | Requirements |
@@ -61,6 +69,7 @@ Two workflows live in `.github/workflows/`:
 - **`build`** (beside `check`): builds `vessel.main`, smoke-runs `vessel help` and keeps the binary for the jobs below.
 - **`integration`** (needs `build`): runs `scripts/e2e-linux.sh` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), `scripts/e2e-relay.py`, `scripts/e2e-settings.sh`, `scripts/e2e-sshd.sh` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user), `scripts/e2e-panel.py` and `scripts/e2e-builds.py app`, one after another.
 - **`gapless`** (needs `build`): runs `scripts/e2e-gapless.sh` on a runner of its own, because it restarts Docker and measures gaps.
+- **`update`** (needs `build`): runs `scripts/e2e-update.sh` on a runner of its own, because it installs Vessel as systemd services.
 - **`databases`** (needs `build`): runs `scripts/e2e-databases.py`, split into `restores` and `crashes`; SQLite always, the four database servers only in the full set.
 - **`apps`** (needs `build`, only in the full set): runs `scripts/e2e-apps.sh`.
 - **`builds`** (needs `build`): runs `scripts/e2e-builds.py` (`dockerfile`, `interrupted`, `railpack`) for apps of this repository, built from the real GitHub with real Docker, and `preview`, which gives the pull request itself a [preview](previews.md).
@@ -68,7 +77,7 @@ Two workflows live in `.github/workflows/`:
 
 ### `release.yml` — tags `v*` only
 
-Triggered by pushing a tag like `v0.1.0` (`git tag v0.1.0 && git push origin v0.1.0`).
+Set the new version in `update.blood` (`VERSION`) and `package.blood`, merge that, then push the tag: `git tag v0.2.0 && git push origin v0.2.0`. The release stops if the binary says another version than the tag.
 
 - **`build-linux`** matrix on `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` (arm64): installs Blood 0.0.23, relocks/fetches, runs check, lint and the full test suite, builds `dist/vessel-linux-<arch>`, runs `scripts/e2e-linux.sh` on the built binary, packages `vessel-linux-<arch>.tar.gz`, and uploads it as an artifact. If your account does not have arm64-hosted runners, remove the `ubuntu-24.04-arm` entry from the matrix and build arm64 elsewhere.
 - **`docker`** (beside `build-linux`): builds the image for `linux/amd64` and `linux/arm64`, each on a runner of that architecture, and pushes both to `ghcr.io/<lowercase-owner>/vessel` by digest, without a tag.
@@ -118,7 +127,7 @@ Caveats:
 
 The full system spans trust boundaries outside this repository (Cloudflare account, cloudflared connectors, OpenSSH, Docker). This is the intended wiring; the parts this MVP implements are marked.
 
-1. **Install the binary and directories** (tested: build/CLI on Linux): copy `vessel` to `/usr/local/bin/vessel`; create user/group `vessel`; create `/var/lib/vessel` (state/db) and `/etc/vessel/secrets` (0600, not managed by Vessel).
+1. **Install the binary and directories** (tested: build/CLI on Linux): install `vessel` in `/usr/local/bin` ([Install](#install)); create user/group `vessel`; create `/var/lib/vessel` (state/db) and `/etc/vessel/secrets` (0600, not managed by Vessel).
 2. **systemd unit** ([Daemon & RPC](daemon-rpc.md#host-wiring) has the full unit): `vessel --db /var/lib/vessel/vessel.db daemon --socket /run/vessel/daemon.sock --state-dir /var/lib/vessel/state` as `vessel:vessel`, `UMask=0007`, `RuntimeDirectory=vessel` (0750). Add `--provider cloudflare --cloudflare-config /etc/vessel/cloudflare-curl.conf` if RPC `apply` should use the Cloudflare adapter (default `memory`). Verified in a Linux container: daemon socket, peer-uid identity resolution, DB-free RPC bridge, read timeout, and an sshd forced-command path with two distinct OS users (`scripts/e2e-sshd.sh`); systemd itself is not available in the container, so the unit remains a recipe.
 3. **Principals** (tested): `vessel --db /var/lib/vessel/vessel.db principal add admin --role administrator --uid <uid>` etc.; one OS user per principal in group `vessel`. Verify with `id -u <user>`.
 4. **SSH ingress** (forced-command path exercised in a container with local sshd, not via Cloudflare Access): sshd binds loopback; a per-host management tunnel (`cloudflared`) with Cloudflare Access terminates at sshd; each principal's key has `command="/usr/local/bin/vessel rpc --socket /run/vessel/daemon.sock",no-port-forwarding,no-X11-forwarding,no-pty`; clients use `ssh -o ProxyCommand="cloudflared access ssh --hostname %h"` with `BatchMode=yes` and `StrictHostKeyChecking=yes`. Cloudflare Access service tokens for unattended CI, SSO for humans. `scripts/e2e-sshd.sh` proved the sshd forced command → `vessel rpc` → daemon peer-uid mapping with administrator (status ok) and observer (audit/deploy `forbidden`) OS users. See [Vessel-Architecture.md](../Vessel-Architecture.md) and Cloudflare's references.
@@ -131,7 +140,26 @@ The full system spans trust boundaries outside this repository (Cloudflare accou
 
 ### Upgrade
 
-- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`6`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (6)`), so never downgrade against a newer DB. Version 2 added two columns to `releases`, version 3 one more and the table `settings`, version 4 the three tables for backups, version 5 the tables for builds, version 6 one more column of `releases` and the table for previews. The first start of a newer binary does this, and older binaries then refuse the database, so back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
+```sh
+vessel update --check             # is there a newer release?
+sudo vessel update --restart      # install it and restart the services
+sudo vessel update auto on        # do that every day; `off` ends it
+```
+
+`vessel update` changes nothing before the new binary has the published SHA-256, says the expected version, and has opened a copy of your control database. Then:
+
+- The old binary stays as `/usr/local/bin/vessel.old`, and a copy of the database from before as `/var/lib/vessel/vessel.db.before-update`. The next update replaces both.
+- `--restart` restarts the daemon and the panel. Your apps keep running. While a deploy, backup or other job is unfinished it stops with `conflict`, because a restart would end that job.
+- If a service does not stay up, the old binary comes back, and the services start again with it. Only when the new version has a new database version it stays, because the old one could not open the database: stop the service, put both copies back, delete `vessel.db-wal` and `vessel.db-shm`, and start it.
+- **The proxy is not restarted**, as all apps behind it would be unreachable for a moment. The answer names it in `needs_restart`; run `systemctl restart vessel-proxy` when it suits you.
+- It finds services by the path of the binary in `ExecStart`. Without systemd, restart what runs Vessel yourself. For the container image, pull the new tag instead.
+- The panel's own database (`panel.db`) is not copied. Back it up yourself.
+
+With `auto on`, a timer runs this once a day at a random time after midnight, and tries again every 15 minutes, eight times at most, when a job was running. See `journalctl -u vessel-update`. It trusts whoever can publish a release of Vessel on GitHub: the checksums protect against a damaged download, not against a release by somebody who took over the account. Leave it off if you want to read the release notes first.
+
+v0.1.0 and older have no `vessel update`: run the install script once more and restart the services.
+
+- By hand: replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`. Schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`6`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (6)`), so never downgrade against a newer DB. Version 2 added two columns to `releases`, version 3 one more and the table `settings`, version 4 the three tables for backups, version 5 the tables for builds, version 6 one more column of `releases` and the table for previews. The first start of a newer binary does this, and older binaries then refuse the database, so back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
 - If you use [the proxy](#updates-without-a-gap), restart it too when you want [previews](previews.md): `systemctl restart vessel-proxy`. An older one keeps serving your apps, but knows no previews.
 - Code changes should follow the pinned Blood snapshot; re-run the full gate ([Development guide](development.md)) and the container checks.
 

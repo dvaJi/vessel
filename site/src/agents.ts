@@ -66,8 +66,8 @@ ${background.map(linkLine).join("\n")}
 - Live Cloudflare Access success path is not enabled on the public test account; DNS, conflict refusal, compensation and tunnel delivery are verified. No API tokens appear in this file.
 - macOS is untested. Windows supports local CLI; socket daemon mode is Linux and macOS only.
 - The daemon serializes connections; reads have a 10 second timeout.
-- On master, not in ${RELEASE_TAG}: \`vessel mcp\` serves the same operations as Model Context Protocol tools on stdio, with the role of the OS user who runs it.
-- On master, not in ${RELEASE_TAG}: RPC \`deploy\` and \`rollback\` return a queued job, so poll \`job.get\` until it is \`done\` or \`failed\`. The raw docs describe master.
+- \`vessel mcp\` serves the same operations as Model Context Protocol tools on stdio, with the role of the OS user who runs it.
+- RPC \`deploy\` and \`rollback\` return a queued job, so poll \`job.get\` until it is \`done\` or \`failed\`.
 `;
 }
 
@@ -104,10 +104,10 @@ Ask the human before running installers or changing a host if your harness requi
 
 ## Safe operating flow
 
-1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 6\` on master.
+1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 6\`.
 2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. For the Cloudflare provider, the inventory JSON also carries \`zones[].zone_id\` and \`servers[].tunnel_id\`.
 3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload. For n8n, Uptime Kuma, Umami, Grafana, Vaultwarden or Forgejo, \`vessel app new NAME --server ALIAS --host HOSTNAME --exposure public|access\` writes the manifest and prints the steps.
-4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states. On master, not in ${RELEASE_TAG}: a hostname that the app has and the manifest no longer names is taken away with its DNS record. The plan lists it as \`unroute\`; ask a person before you apply that. 
+4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states. A hostname that the app has and the manifest no longer names is taken away with its DNS record. The plan lists it as \`unroute\`; ask a person before you apply that.
 5. Deploy: \`vessel deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV]\`. Production requires an immutable \`@sha256:\` digest. A workload with \`git\` in its manifest has no image: use \`vessel build WORKLOAD --server ALIAS\` instead. Use idempotency keys for retries.
 6. Verify: \`vessel job get ID\`, \`vessel history WORKLOAD --server ALIAS\`, \`vessel routes list\`, \`vessel logs WORKLOAD --server ALIAS\`. Audit via RPC \`audit.list\` or local \`vessel audit list\` (administrator only).
 7. Roll back: \`vessel rollback WORKLOAD --server ALIAS --to RELEASE_ID [--dry-run]\`.
@@ -130,7 +130,7 @@ Payloads are JSON-encoded strings. Response:
 
 Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`db.list\`, \`db.create\`, \`db.connect\`, \`backup.list\`, \`backup.targets\`, \`backup.target.set\`, \`backup.target.remove\`, \`backup.plan\`, \`backup.run\`, \`restore\`, \`build\`, \`build.list\`, \`build.log\`, \`build.auto\`, \`preview.list\`, \`preview.approve\`, \`preview.remove\`, \`app.stop\`, \`app.start\`, \`app.remove\`, \`builder.get\`, \`builder.set\`, \`github.status\`, \`github.app\`, \`github.token\`, \`github.disconnect\`, \`github.repos\`, \`github.branches\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
 
-On master, not in ${RELEASE_TAG}: the \`db.*\`, \`backup.*\` and \`restore\` ops create databases and back them up. Also, \`build\` builds an app from its GitHub repository and ends with a line \`deploy: job N\` in its output; poll that job as well. The \`preview.*\` ops show the previews of an app's pull requests, allow one commit of a fork, or remove one; they name the app, not the preview. Also, \`app.stop\` and \`app.start\` stop and start an app or database, and \`app.remove\` removes it for good (administrators; its volume stays unless \`delete_data\` is true, so ask a person first). Also, the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
+The \`db.*\`, \`backup.*\` and \`restore\` ops create databases and back them up. Also, \`build\` builds an app from its GitHub repository and ends with a line \`deploy: job N\` in its output; poll that job as well. The \`preview.*\` ops show the previews of an app's pull requests, allow one commit of a fork, or remove one; they name the app, not the preview. Also, \`app.stop\` and \`app.start\` stop and start an app or database, and \`app.remove\` removes it for good (administrators; its volume stays unless \`delete_data\` is true, so ask a person first). Also, the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
 
 Roles and capabilities (checked before payload decode on mutating ops):
 

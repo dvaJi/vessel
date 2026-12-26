@@ -48,6 +48,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `Makefile` | Optional convenience targets for Linux/macOS |
 | `scripts/e2e-linux.sh`, `scripts/e2e-sshd.sh` | Linux integration checks: daemon socket/RPC/audit/secrets sync; sshd forced-command identity path (run as root) |
 | `scripts/e2e-apps.sh` | Deploys the [ready-made apps](apps.md) with real Docker and checks each one (run as root; name apps to run only those) |
+| `scripts/e2e-update.sh` | `vessel update` with real systemd services; as root, on a machine without Vessel |
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
@@ -65,7 +66,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 177 tests; inner loop: blood test -k 'name'
+blood test                          # 185 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -123,6 +124,7 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
 | `panel_tests.blood` (13) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
 | `lifecycle_tests.blood` (11) | stop, start, remove and change: rights, what stays, failures, DNS, ports |
+| `update_tests.blood` (8) | versions, checksums, which services, what stops an update, putting the old binary back, the timer |
 | `runtime_tests.blood` (6) | live state, output without secrets, restart, role `panel` |
 | `daemon_tests.blood` (4, Linux/macOS only) | socketpair frame reads + read timeout (`connection read timed out`), `handle_conn` peer-uid admin status over a real socketpair, malformed-frame `bad_request` |
 

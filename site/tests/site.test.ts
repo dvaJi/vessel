@@ -348,7 +348,7 @@ describe("agent-first surfaces", () => {
     const facts = JSON.parse(read(".well-known/vessel.json"));
     expect(facts.schema).toBe("vessel.well-known/v1");
     expect(facts.name).toBe("Vessel");
-    expect(facts.version).toBe("v0.0.1");
+    expect(facts.version).toBe("v0.1.0");
     expect(facts.license).toBe("MIT");
     expect(facts.agent.llmsTxt).toBe("https://vesselops.dev/llms.txt");
     expect(facts.agent.brief).toBe("https://vesselops.dev/agents.md");

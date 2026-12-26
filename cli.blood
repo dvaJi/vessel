@@ -78,6 +78,8 @@ pub struct Args {
     pub dry_run: bool = false,
     pub json: bool = false,
     pub read_only: bool = false,
+    pub check: bool = false,
+    pub restart: bool = false,
     pub help: bool = false,
 }
 
@@ -171,6 +173,9 @@ Commands:
             [--access-team TEAM --access-aud AUD]      (the web panel, for several servers)
   panel user add NAME --role administrator|deployment_agent|observer [--email ADDRESS] [--dir DIR]
   panel user reset NAME | panel user remove NAME | panel user list
+  version
+  update [--check] [--to v0.2.0] [--restart]   (replaces this binary with the newest release; Linux)
+  update auto on|off|status                    (does that every day, with --restart)
   daemon [--socket PATH] [--state-dir DIR] [--provider memory|cloudflare] [--cloudflare-config PATH]
 
 Defaults: --db .vessel/vessel.db, --inventory vessel-inventory.json,
@@ -301,6 +306,12 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             i = i + 1u64
         } else if t == "--read-only" {
             args.read_only = true
+            i = i + 1u64
+        } else if t == "--check" {
+            args.check = true
+            i = i + 1u64
+        } else if t == "--restart" {
+            args.restart = true
             i = i + 1u64
         } else if t == "--help" || t == "-h" {
             args.help = true
@@ -1066,6 +1077,47 @@ pub fn run_app(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             Result.Err(e) => fail e,
         }
         Result.Ok(vessel.cli.handle_app(args)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
+}
+
+/// `vessel update`: no database of its own; it looks into those of the running daemons.
+priv fn handle_update(args: vessel.cli.Args) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { vessel.err.VError } {
+    if std.os.target() != .Linux { fail vessel.err.VError.Unsupported { message: "there are releases for Linux only; build a new version from its source" } }
+    let exe: str = try { std.sys.Fs.resolve("/proc/self/exe")? } catch { _ => fail vessel.err.VError.Execution { message: "cannot find this binary" } }
+    let word: str = args.words.get_cloned(1u64) ?? ""
+    if word == "auto" {
+        let _ = vessel.cli.output(vessel.update.auto(args.words.get_cloned(2u64) ?? "", exe, { spec => vessel.exec.live_run(spec) })?)
+        return 0u8
+    }
+    if word.len() > 0u64 { fail vessel.err.VError.BadRequest { message: "unknown update subcommand '${word}'" } }
+    let machine: str = vessel.exec.live_run(vessel.exec.RunSpec { argv: ["uname", "-m"] }).stdout.trim()
+    let arch: str = if machine == "x86_64" { "x64" } else if machine == "aarch64" || machine == "arm64" { "arm64" } else { fail vessel.err.VError.Unsupported { message: "there is no release for '${machine}'" } }
+    let releases: str = std.sys.Env.var("VESSEL_RELEASES_URL") ?? vessel.update.RELEASES_URL.clone()
+    let report = vessel.update.update(
+        vessel.update.Request { exe, releases, arch, to: args.to.clone(), check: args.check, restart: args.restart },
+        { spec => vessel.exec.live_run(spec) },
+        { db, copy => vessel.update.look(db, copy, { spec => vessel.exec.live_run(spec) }) },
+    )?
+    let _ = vessel.cli.output(report)
+    0u8
+}
+
+pub fn run_update(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let outcome: Result<u8, vessel.err.VError> = try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) {
+            Result.Ok(a) => a,
+            Result.Err(e) => fail e,
+        }
+        Result.Ok(vessel.cli.handle_update(args)?)
     } catch {
         e => Result.Err(e),
     }

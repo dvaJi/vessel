@@ -23,6 +23,9 @@ Exit codes: `0` success; `1` a deploy/rollback job executed and failed (job JSON
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `vessel update`: `forbidden`, `cannot write to /usr/local/bin/` | The binary belongs to root. | `sudo vessel update` |
+| `vessel update --restart`: `conflict`, `... unfinished job(s)` | The daemon is deploying, building or backing up. | Wait for it (`vessel job get ID`) and try again. |
+| `vessel update`: `... does not stay up with v...` | The new version did not start. The message says which version is installed now. | `journalctl -u vessel`; then see [Upgrade](deployment.md#upgrade). |
 | `pkg: package hash mismatch before parse: bsqlite`, or `package.lock: bsqlite (blake3:...): missing or invalid package provenance receipt for bsqlite; run blood pkg fetch` | `package.lock` was generated on another OS or Blood release (0.0.23 pre-alpha lock keys are platform/version-sensitive). | Run `blood pkg lock && blood pkg fetch` on the platform/toolchain you are building/testing on. See [Development guide](development.md#cross-platform-packagelock-caveat). Do not copy locks between platforms. |
 | `package mount .blood/pkgs/<hash> differs from its locked tree; remove it (chmod -R u+w first) to remount; run blood pkg fetch` | Files inside the mounted dependency were modified — most commonly `blood lint --fix` wrote into dependency sources. | Remove the directory the error names (since Blood 0.0.23 it is in Blood's user cache, before that in `.blood/pkgs/`; make files writable first, e.g. `chmod -R u+w` / PowerShell attribute reset) and run `blood pkg fetch`. Avoid `blood lint --fix` over dependency mounts; lint your own files explicitly. |
 | `blood test` refuses with `no matching tests` and exits 2 | A test filter/target matched nothing (`-k`, a test name, or path). `blood test` exits `2` on zero matches by design. | Check `blood test --list` / the exact name; run `blood test` without a filter. |

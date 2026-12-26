@@ -12,6 +12,10 @@ pub fn main() -> u8 {
         if vessel.cli.is_help(argv.clone()) {
             let wrote: bool = vessel.cli.emit(vessel.cli.usage())
             if wrote { 0u8 } else { 1u8 }
+        } else if cmd_name == "version" || argv.get_cloned(0u64) == Option.Some("--version") {
+            if vessel.cli.output(vessel.update.info()) { 0u8 } else { 1u8 }
+        } else if cmd_name == "update" {
+            vessel.cli.run_update(argv.clone())
         } else if cmd_name == "rpc" {
             vessel.cli.run_rpc(argv.clone())
         } else if cmd_name == "mcp" {

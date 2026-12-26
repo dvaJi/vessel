@@ -129,6 +129,26 @@ jobs:
           chmod +x dist/vessel
           RESTART_DOCKER="sudo systemctl restart docker" bash scripts/e2e-gapless.sh dist/vessel
 
+  # On a runner of its own: it installs Vessel in /usr/local/bin with systemd services.
+  update:
+    name: Update of Vessel itself
+    runs-on: ubuntu-24.04
+    needs: [build]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Get the binary
+        uses: actions/download-artifact@v4
+        with:
+          name: vessel-linux-x64-ci
+          path: dist
+
+      - name: "Integration test: vessel update (real systemd, a release server, GitHub)"
+        run: |
+          chmod +x dist/vessel
+          sudo timeout 180 bash scripts/e2e-update.sh dist/vessel
+
   apps:
     name: Deploy the ready-made apps
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}

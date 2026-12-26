@@ -45,6 +45,9 @@ jobs:
           blood build vessel.main -o "dist/vessel-linux-${{ matrix.arch }}"
           chmod +x "dist/vessel-linux-${{ matrix.arch }}"
           "dist/vessel-linux-${{ matrix.arch }}" help | head -2
+          # `vessel update` refuses a binary that says another version than its tag.
+          says="v$("dist/vessel-linux-${{ matrix.arch }}" version | jq -r .version)"
+          [ "$says" = "$GITHUB_REF_NAME" ] || { echo "::error::the binary says $says; set VERSION in update.blood and package.blood"; exit 1; }
           tar -czf "dist/vessel-linux-${{ matrix.arch }}.tar.gz" -C dist "vessel-linux-${{ matrix.arch }}"
 
       - name: "Integration test: daemon socket, RPC, audit, secrets sync"
