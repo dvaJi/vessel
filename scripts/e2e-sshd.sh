@@ -87,12 +87,14 @@ U2="$(id -u vesselobserver)"
 
 ssh-keygen -q -t ed25519 -N '' -f "$TMP/host_key"
 ssh-keygen -q -t ed25519 -N '' -f "$TMP/client_key"
+ssh-keygen -q -t ed25519 -N '' -f "$TMP/mcp_key"
 PUB="$(cat "$TMP/client_key.pub")"
 for u in "${USERS[@]}"; do
   home="$TMP/home-$u"
   mkdir -p "$home/.ssh"
   chmod 700 "$home/.ssh"
   printf 'command="%s rpc --socket %s",no-port-forwarding,no-X11-forwarding,no-pty,no-user-rc %s\n' "$RUNBIN" "$SOCK" "$PUB" > "$home/.ssh/authorized_keys"
+  printf 'command="%s mcp --socket %s",no-port-forwarding,no-X11-forwarding,no-pty,no-user-rc %s\n' "$RUNBIN" "$SOCK" "$(cat "$TMP/mcp_key.pub")" >> "$home/.ssh/authorized_keys"
   chmod 600 "$home/.ssh/authorized_keys"
   chown -R "$u":"$u" "$home/.ssh"
 done
@@ -133,9 +135,9 @@ for _ in $(seq 1 100); do
 done
 sleep 0.2
 
-run_ssh() {
-  local user="$1" payload="$2"
-  printf '%s\n' "$payload" | ssh -i "$TMP/client_key" \
+run_ssh() { # user, payload, key
+  local user="$1" payload="$2" key="${3:-client_key}"
+  printf '%s\n' "$payload" | ssh -i "$TMP/$key" -o IdentitiesOnly=yes \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes \
     -o LogLevel=ERROR -o ConnectTimeout=10 -p "$PORT" "$user@127.0.0.1" ignored
 }
@@ -151,5 +153,13 @@ assert_contains "$OBS_ADMIN" '"error_code":"forbidden"' "observer audit forbidde
 OBS_DEPLOY="$(run_ssh vesselobserver '{"v":1,"id":"d1","op":"deploy","payload":"{}"}')" || fail "observer ssh deploy failed"
 assert_contains "$OBS_DEPLOY" '"ok":false' "observer deploy denied"
 assert_contains "$OBS_DEPLOY" '"error_code":"forbidden"' "observer deploy forbidden"
+
+# The MCP server behind its own forced command: an observer sees no tool that changes something, and cannot call one.
+MCP_META='"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}'
+OBS_MCP="$(run_ssh vesselobserver "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$MCP_META}}
+{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{$MCP_META,\"name\":\"apply_plan\",\"arguments\":{\"plan_id\":1}}}" mcp_key)" || fail "observer mcp"
+assert_contains "$OBS_MCP" '"name":"list_placements"' "observer mcp tools"
+case "$OBS_MCP" in *'"readOnlyHint":false'*) fail "observer mcp lists a tool that changes something" ;; esac
+assert_contains "$OBS_MCP" "forbidden: role 'observer' cannot apply plans" "observer mcp denied"
 
 echo "e2e-sshd: PASS"

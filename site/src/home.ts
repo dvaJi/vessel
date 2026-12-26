@@ -186,7 +186,7 @@ function trustBoundary(): string {
     <ol class="rail">
       <li>
         <div class="rail-tag">Caller</div>
-        <div class="rail-body"><h3>Agent or CI over a forced command</h3><p>A key-only sshd command runs <code>vessel rpc</code>. No shell, no PTY, no port forwarding. Every principal is a separate OS uid.</p></div>
+        <div class="rail-body"><h3>Agent or CI over a forced command</h3><p>A key-only sshd command runs <code>vessel rpc</code>, or <a href="/docs/mcp.html"><code>vessel mcp</code></a> for assistants that speak MCP. No shell, no PTY, no port forwarding. Every principal is a separate OS uid.</p></div>
       </li>
       <li>
         <div class="rail-tag">Bridge</div>
@@ -292,7 +292,7 @@ function proof(): string {
       <h3>Still open</h3>
       <ul>
         <li>Cloudflare Access has only been verified refusing. The success path needs a paid setting on the test account.</li>
-        <li>Background jobs, crash recovery and the <a href="/docs/panel.html">panel</a> are on master, not in ${RELEASE_TAG}. The panel has not been tried with a real Cloudflare Access account. Every change runs them against real Docker in CI; they have not run on a server for a longer time yet.</li>
+        <li>Background jobs, crash recovery, the <a href="/docs/mcp.html">MCP server</a> and the <a href="/docs/panel.html">panel</a> are on master, not in ${RELEASE_TAG}. The panel has not been tried with a real Cloudflare Access account. CI tests every change, against real Docker except for the MCP server; they have not run on a server for a longer time yet.</li>
         <li>Updates without a gap need the optional <a href="/docs/deployment.html#updates-without-a-gap">proxy</a> and an app without a volume. They are not in ${RELEASE_TAG}.</li>
         <li>The daemon answers one connection at a time and runs one deploy at a time.</li>
         <li>macOS is untested. Windows runs the local CLI only.</li>

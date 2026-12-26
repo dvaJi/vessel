@@ -14,6 +14,8 @@ pub fn main() -> u8 {
             if wrote { 0u8 } else { 1u8 }
         } else if cmd_name == "rpc" {
             vessel.cli.run_rpc(argv.clone())
+        } else if cmd_name == "mcp" {
+            vessel.cli.run_mcp(argv.clone())
         } else if cmd_name == "proxy" && sub_name == "run" {
             vessel.cli.run_proxy(argv.clone())
         } else if cmd_name == "ui" {

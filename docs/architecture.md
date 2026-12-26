@@ -27,6 +27,7 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.fleet` (`fleet.blood`) | Inventory file IO/edit helpers and fleet status fan-out via a transport callback. | `FleetStatus`, `FleetServerResult`, `add_server`, `add_zone`, `status` |
 | `vessel.rpc` (`rpc.blood`) | Framed request/response envelope, role-checked op dispatch, response encoding. | `Request`, `Response`, `Identity`, `handle` |
 | `vessel.daemon` (`daemon.blood`) | Unix-socket accept loop, peer-uid identity resolution, bounded frame reads with timeout, provider-selected connection handling, the job worker with its own DB connection, and the DB-free `vessel rpc` stdio bridge. | `serve`, `handle_conn`, `resolve_identity`, `read_line_within`, `rpc_bridge` |
+| `vessel.mcp` (`mcp.blood`) | Model Context Protocol server on stdio; a client of the daemon socket. See [MCP server](mcp.md). | `serve`, `answer`, `tools`, `check_args` |
 | `vessel.ui` (`ui.blood`, `ui_assets.blood`) | Optional read-only page on `127.0.0.1`; a client of the daemon socket. See [Web page](ui.md). | `serve`, `Page`, `host_allowed` |
 | `vessel.build` (`build.blood`, `build_store.blood`) | [Builds](builds.md): gets the source, builds it in a limited BuildKit container, hands the image to a deploy, follows branches, removes old images. | `prepare`, `execute`, `tick`, `problem_with` |
 | `vessel.github` (`github.blood`) | The connection to GitHub, as an App or with a token, and what Vessel asks there. | `connect_app`, `token_for`, `head`, `contains` |

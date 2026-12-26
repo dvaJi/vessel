@@ -22,6 +22,7 @@ Start at the documentation index: **[docs/index.md](docs/index.md)**.
 | [Databases and backups](docs/databases.md) | PostgreSQL, MySQL, MongoDB and Valkey: create, connect, back up to S3 or R2, restore |
 | [Builds from GitHub](docs/builds.md) | Connect GitHub, Dockerfile or Railpack, build every commit, secrets for builds, limits |
 | [Panel](docs/panel.md) | `vessel panel`: sign-in, roles, several servers, Cloudflare Access, what a stolen key means |
+| [MCP server](docs/mcp.md) | `vessel mcp`: setup for assistants, tools per role, what protects you |
 | [Web page](docs/ui.md) | `vessel ui`: what it shows, who may see it, remote hosts |
 | [Comparison](docs/comparison.md) | Vessel next to Gocker, Dokploy and Coolify, with sources |
 | [Deployment and releases](docs/deployment.md) | Host prerequisites, build/release workflows, Docker image, CI flow, host recipe, Cloudflare edge provider, secrets sync + Restic runbook, ingress/proxy choice, automation boundaries |
@@ -45,7 +46,8 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 - **Agent identity & roles:** RPC principals resolved from Unix peer uid in the `principals` table; roles `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator` with environment and digest restrictions. RPC authorization is checked before payload parsing; audit events export via `vessel audit list` / RPC `audit.list` (administrator only).
 - **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 5`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
 - **Background jobs:** the daemon answers a deploy at once with a job ID and keeps answering while it runs; jobs cut off by a crash end as `failed` at the next start.
-- **Panel:** `vessel panel run` serves a page where people sign in, deploy, roll back, set variables and secrets, start new apps, build them from GitHub, and create, back up and restore databases on one or more servers. Each server's daemon applies their role; see [Panel](docs/panel.md).
+- **Panel:** `vessel panel run` serves a page where people sign in, deploy, roll back, set variables and secrets, and start new apps on one or more servers. Each server's daemon applies their role; see [Panel](docs/panel.md).
+- **MCP server for assistants:** `vessel mcp` gives Claude Code and others tools to look, plan, deploy and roll back, with the role of the OS user who runs it. It never shows or takes secret values.
 - **Read-only web page:** `vessel ui` shows workloads, releases, jobs, routes and audit events on `127.0.0.1`, with the role of the OS user who runs it.
 - **Documentation & workflow:** full docs set with index, manual escape guide, troubleshooting, multi-stage `Dockerfile`, `Makefile`, and GitHub Actions CI/release workflows.
 
@@ -66,7 +68,7 @@ Vessel is a pre-alpha MVP for agents, CI and small teams. The others are finishe
 | Update without a gap | yes, without volumes (optional proxy) | yes, without volumes | with a Swarm health check | rolling, not for Compose |
 | Rollback | yes | yes | yes | yes |
 | Several servers | one panel, a daemon per host | one panel | one panel | one panel |
-| For assistants | JSON CLI and RPC | MCP, CLI, API | MCP, CLI, API | MCP, CLI, API |
+| For assistants | MCP, JSON CLI and RPC | MCP, CLI, API | MCP, CLI, API | MCP, CLI, API |
 | Idle memory (PSS) | 7.5 MB | 42 MB | 354 MB | 649 MB |
 | Licence | MIT | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 |
 
@@ -145,6 +147,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | `main.blood`, `cli.blood` | Entry point, argument parser, per-command CLI handlers, JSON envelopes |
 | `panel*.blood` | `vessel panel`: people, sessions, servers over SSH, the page |
 | `runtime.blood` | live state, output and restart of an app |
+| `mcp.blood` | `vessel mcp`: Model Context Protocol server as a client of the daemon socket |
 | `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only web page as a client of the daemon socket |
 | `daemon.blood`, `rpc.blood` | Unix-socket daemon, peer-uid identity, RPC protocol/dispatch, `vessel rpc` bridge |
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |

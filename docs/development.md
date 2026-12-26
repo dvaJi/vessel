@@ -21,6 +21,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `rpc.blood` | Request/response envelope, role-checked (before payload decode) op dispatch |
 | `panel.blood`, `panel_auth.blood`, `panel_store.blood`, `panel_ssh.blood`, `panel_assets.blood` | `vessel panel`: requests, sign-in, its database, servers over SSH, and the page as raw strings |
 | `runtime.blood` | live state, output and restart of a workload |
+| `mcp.blood` | `vessel mcp`: tool list, both protocol generations, argument checks; `answer` is pure and takes the daemon as a function |
 | `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only page as a client of the daemon socket; its HTML, CSS and JS as raw strings |
 | `deploy.blood` | Deploy/rollback pipeline, readiness helper, idempotency, compensation, secret-value output redaction |
 | `plan.blood` | Plan creation (provider metadata) and apply (ordered route provisioning, compensation) |
