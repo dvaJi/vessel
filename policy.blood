@@ -21,11 +21,11 @@ priv fn can_read(role: str, op: str) -> bool {
 
 pub fn allowed(role: str, op: str) -> bool {
     if role == ROLE_ADMINISTRATOR { return true }
-    if op == "whoami" || op == "placements.list" || op == "jobs.list" || op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" {
+    if op == "whoami" || op == "placements.list" || op == "jobs.list" || op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" || op == "settings.list" {
         return can_read(role, op)
     }
     if role == ROLE_DEPLOYMENT_AGENT {
-        return op == "plan.create" || op == "deploy" || op == "rollback"
+        return op == "plan.create" || op == "deploy" || op == "rollback" || op == "settings.set"
     }
     if role == ROLE_PRODUCTION_CI {
         return op == "deploy" || op == "rollback"
@@ -37,7 +37,7 @@ pub fn allowed(role: str, op: str) -> bool {
 }
 
 pub fn env_allowed(role: str, op: str, environment: str) -> bool {
-    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create") {
+    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create" || op == "settings.set") {
         return environment != "production"
     }
     true

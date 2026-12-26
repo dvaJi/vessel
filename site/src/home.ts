@@ -198,14 +198,14 @@ function trustBoundary(): string {
       </li>
       <li>
         <div class="rail-tag">Actuator</div>
-        <div class="rail-body"><h3>vessel daemon on your host</h3><p>Fixed-argv Docker Compose, curl probes, and Cloudflare API calls. SQLite with WAL, <code>synchronous=FULL</code>, and schema version 2.</p></div>
+        <div class="rail-body"><h3>vessel daemon on your host</h3><p>Fixed-argv Docker Compose, curl probes, and Cloudflare API calls. SQLite with WAL, <code>synchronous=FULL</code>, and schema version 3.</p></div>
       </li>
     </ol>
     <ul class="invariants">
       <li><strong>Identity is never caller-supplied.</strong> Payloads cannot choose a role.</li>
       <li><strong>No shell interpolation.</strong> Every process is an argv list.</li>
       <li><strong>Production is digest-only.</strong> Tags are rejected for production deploys.</li>
-      <li><strong>Secrets are references.</strong> Values stay in files; output is scrubbed before persistence.</li>
+      <li><strong>Secrets go in, not out.</strong> They are encrypted with age, handed over at the start, and no command reads one back.</li>
       <li><strong>Unmanaged state stays untouched.</strong> Conflicting DNS is refused; compensation reverses only Vessel-owned changes.</li>
       <li><strong>Every mutation leaves a receipt.</strong> Audit events export as JSON, admin-only.</li>
     </ul>
@@ -279,7 +279,7 @@ function proof(): string {
         <thead><tr><th scope="col">Check</th><th scope="col">Where</th><th scope="col">Result</th></tr></thead>
         <tbody>
           <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
-          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("74/74")} with background jobs, <code>vessel ui</code> and the proxy</td></tr>
+          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("82/82")} with background jobs, <code>vessel ui</code>, the proxy and secrets</td></tr>
           <tr><th scope="row">CI end to end</th><td>GitHub Actions, Ubuntu 24.04</td><td>${stamp("pass")} daemon socket, RPC, audit, secrets sync, sshd forced command, Docker build</td></tr>
           <tr><th scope="row">Release</th><td>GitHub and GHCR</td><td>${stamp("shipped")} x86-64 and ARM64 binaries, multi-arch image</td></tr>
           <tr><th scope="row">Real host, ${RELEASE_TAG}</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>
