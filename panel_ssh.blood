@@ -110,7 +110,10 @@ pub fn scan(dir: str, s: vessel.panel.store.ServerRow, run: (vessel.exec.RunSpec
     let argv: Vec<str> = vessel.panel.ssh.base(dir, s.clone(), file.clone(), "scanned", "accept-new")
     for w in ["-o", "PreferredAuthentications=none", "-n", "--", s.host.clone(), "true"] { argv.push(w.clone()) }
     let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv, timeout_ns: 15_000_000_000u64 })
-    let text: str = try { std.sys.Fs.read_text(file.clone())? } catch { _ => "" }
+    // Without a file ssh got no key, and what it said tells why.
+    let have: bool = try { std.sys.Fs.exists(file.clone())? } catch { _ => false }
+    if !have { fail vessel.err.VError.Execution { message: "cannot read the host key of '${s.host}': ${vessel.panel.ssh.reason(res)}" } }
+    let text: str = try { std.sys.Fs.read_text(file.clone())? } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${file}'" } }
     let print: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["ssh-keygen", "-l", "-f", file.clone()], timeout_ns: 5_000_000_000u64 })
     let _ = try { std.sys.Fs.remove(file)?; true } catch { _ => false }
     let fields: Vec<str> = text.trim().split(" ")

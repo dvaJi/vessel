@@ -7,7 +7,7 @@ As of 25 December 2026. **Choose one of the other three if you want a finished p
 | | Vessel | Gocker 0.3 | Dokploy | Coolify |
 |---|---|---|---|---|
 | Made for | agents, CI and terminals | people, in a web panel | people and teams, in a web panel | people and teams, in a web panel |
-| Web page | read-only, optional | full panel | full panel | full panel |
+| Web page | yes, an optional panel; no builds, databases or backups yet | full panel | full panel | full panel |
 | Builds from Git | no, images only | yes | yes | yes |
 | Preview for pull requests | no | yes | yes (automatic for GitHub) | yes |
 | Update without a gap | yes, for apps without volumes, with the optional proxy | yes, for apps without volumes | yes, with a Swarm health check | rolling; not for Compose, and not guaranteed |
@@ -18,11 +18,11 @@ As of 25 December 2026. **Choose one of the other three if you want a finished p
 | Domains and certificates | Cloudflare Access and DNS; tunnel set up by hand | built-in proxy, automatic | Traefik, automatic | Traefik or Caddy, automatic |
 | Variables per environment | yes | yes | yes | yes, with a separate set for previews |
 | Secrets that nobody can read back | yes, encrypted with `age` | yes, encrypted | not checked; can use an external secret manager | yes, a variable can be locked |
-| Ready-made apps | 6 templates, from the command line | yes | yes | yes |
+| Ready-made apps | 6 templates | yes | yes | yes |
 | Managed databases | no | yes | yes | yes |
 | Database backups to S3 | no, Restic runbook | yes | yes | yes |
-| Several servers | one daemon per host, no central panel | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
-| Who may do what | 5 fixed roles, by OS user | people, roles, API keys | owner, admin, member; custom roles are Enterprise | teams with roles |
+| Several servers | one panel over SSH, with a daemon on each | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
+| Who may do what | 5 fixed roles by OS user, 3 for people in the panel | people, roles, API keys | owner, admin, member; custom roles are Enterprise | teams with roles |
 | For assistants | JSON CLI and JSON RPC over SSH | MCP server, CLI, API | MCP server, CLI, API | MCP server, CLI, API |
 | Runs on | Linux (macOS untested; Windows CLI only) | Linux, macOS, Windows, FreeBSD | Linux | Linux |
 | Licence | MIT | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 |
@@ -38,6 +38,8 @@ As of 25 December 2026. **Choose one of the other three if you want a finished p
 
 **These numbers do not come from the same machine or script.** We measured Vessel on a laptop with Ubuntu 24.04 on 24 December 2026: this version's daemon, a small database, 15 seconds of rest, then 8 samples in 40 seconds. The other numbers are from [Gocker's own benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md) on fresh GitHub runners after ten minutes of rest; we did not repeat them.
 
+**The optional [panel](panel.md) is not in these numbers.** It is a process of its own that needed 15 MB right after our end-to-end test (25 December 2026, one sample), once for all servers.
+
 It is also not a like-for-like comparison. The others include a web server for your apps, and Dokploy and Coolify a database server and more. Vessel leaves that work to `cloudflared`, which needs memory of its own that is not counted here. **Updates without a gap need Vessel's optional proxy**, a second small process. It adds about 5 MB, measured on the same laptop with one app; the table shows Vessel without it.
 
 ## Sources
@@ -51,4 +53,4 @@ Something wrong or out of date? Please open an issue.
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

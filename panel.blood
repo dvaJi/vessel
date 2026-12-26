@@ -256,8 +256,12 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
     let now: i64 = vessel.store.now_ns()
     let base: str = if cfg.public_url.len() > 0u64 { cfg.public_url.clone() } else { "http://127.0.0.1:${cfg.port}" }
     if action == "servers" {
-        let public_key: str = try { std.sys.Fs.read_text("${vessel.panel.ssh.key_path(cfg.dir.clone())}.pub")? } catch { _ => "" }
-        let line: str = if public_key.len() > 0u64 { vessel.panel.ssh.authorized_line(public_key) } else { "" }
+        // Without ssh-keygen there is no key; the page says so.
+        let key: str = "${vessel.panel.ssh.key_path(cfg.dir.clone())}.pub"
+        let have: bool = try { std.sys.Fs.exists(key.clone())? } catch { _ => false }
+        let line: str = if have {
+            vessel.panel.ssh.authorized_line(try { std.sys.Fs.read_text(key.clone())? } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${key}'" } })
+        } else { "" }
         return std.json.encode(ServersPage { servers: vessel.panel.store.servers()?, zones: vessel.panel.store.zones()?, authorized_line: line })
     }
     if action == "server.scan" {

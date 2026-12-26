@@ -1,6 +1,6 @@
 # Daemon and RPC
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 The daemon owns the per-host control database and executes deployments. Agents and CI reach it through `vessel rpc`, a DB-free stdio bridge that forwards one request line over a Unix-domain socket. Identity comes from the socket peer's **uid**, never from the request payload.
 
@@ -45,8 +45,15 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 | `production_ci` | those reads + `deploy`, `rollback` | no plan/apply; placements must already exist; production requires an image digest |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
 | `administrator` | everything | — |
+| `panel` | nothing of its own except `whoami`; acts for a person with the role in `actor_role` | that role's |
 
 Denied calls return `{"ok":false,...,"error_code":"forbidden","error_message":"role '<role>' cannot ..."}`. Ops that mutate policy/state check the matrix inside the operation as well (`plan.create`, `apply`, `deploy`, `rollback`), so a direct RPC call cannot bypass role checks. RPC dispatch checks the role **before** decoding payloads for those ops, so an unauthorized caller always receives `forbidden` rather than a payload validation error.
+
+### The role `panel`
+
+The [panel](panel.md) signs people in and tells the daemon who is asking, in `actor` and `actor_role`. The daemon applies that role and notes the person as `panel/NAME` in jobs and audit events. Only a principal with the role `panel` may send these fields; anybody else gets `forbidden`. `actor_role` can be `observer`, `deployment_agent` or `administrator`.
+
+**So whoever controls this principal can act as an administrator.** Register it only for the OS user of the panel.
 
 ## Protocol
 
@@ -60,6 +67,7 @@ One request per line, one response per line (NDJSON). Maximum frame size is 64 K
 | `id` | `""` | correlation id echoed in the response |
 | `op` | required | operation name (see table) |
 | `payload` | `""` | JSON-encoded op request as a **string** (e.g. `"{\"plan_id\":1}"`) |
+| `actor`, `actor_role` | `""` | the person a [`panel`](#the-role-panel) asks for, and their role |
 
 **Response** (`vessel.rpc.Response`):
 
@@ -89,6 +97,9 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `settings.list` | `ListRequest {server, project, environment="production"}` | `ListResult {settings, redeploy_needed}` | observer+; the `value` of a secret is always empty |
 | `settings.set` | `SetRequest {server, project, environment="production", workload="", secret=false, values=[{name, value}], dotenv=""}` | `ChangeResult {changed, redeploy_needed, new_key}` | deployment_agent (non-production), administrator; `dotenv` takes the text of a `.env` file; the whole request has to fit in 64 KiB |
 | `settings.unset` | `UnsetRequest {server, project, environment="production", workload="", names}` | `ChangeResult` | same as `settings.set` |
+| `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
+| `app.logs` | `AppQuery` with `lines=200` | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
+| `app.restart` | `RestartRequest {server, project, environment="production", workload, idempotency_key=""}` | `JobRow` | same as `app.logs`; a job like `deploy` |
 | `audit.list` | optional `PageRequest {limit=0, before_id=0}` | `{"events":[EventRow...]}` | administrator only. Without payload: everything, oldest first. With `limit` (up to 200) or `before_id`: newest first |
 | any other | — | — | `bad_request`: `unknown op '<op>'` |
 

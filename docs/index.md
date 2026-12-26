@@ -9,6 +9,7 @@ This directory is the documentation set for the Vessel functional MVP. Every doc
 | [Manifests and Compose](manifest.md) | Inventory and manifest JSON schemas, validation rules, generated Compose, secrets layout and hashing | are authoring `vessel-inventory.json` / `vessel.json` or debugging a validation error |
 | [Ready-made apps](apps.md) | n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo from built-in templates: setup, first sign-in, secrets, updates | want one of these apps running |
 | [Daemon and RPC](daemon-rpc.md) | Daemon socket lifecycle, peer-uid identity, principals, role matrix, protocol envelope, every RPC op, `vessel rpc` bridge and host wiring | are integrating an agent/CI client or running the daemon |
+| [Panel](panel.md) | `vessel panel`: sign-in, roles, several servers, Cloudflare Access, what a stolen key means | want to manage apps in a browser |
 | [Web page](ui.md) | `vessel ui`: what it shows, who may see it, remote hosts | want to look at a host in a browser |
 | [Comparison](comparison.md) | Vessel next to Gocker, Dokploy and Coolify, with sources | are choosing a tool |
 | [Deployment and releases](deployment.md) | Host prerequisites, build/release workflow (GitHub Actions), Docker image, systemd/sshd/cloudflared host recipe, Cloudflare edge provider, secrets sync + Restic runbook, ingress/proxy choice (direct cloudflared vs Caddy vs Traefik), automation boundaries | are installing on a server, configuring the Cloudflare provider, handling secrets/backups, or cutting a release |
@@ -33,4 +34,4 @@ The MVP implements the proposal in [Vessel-Architecture.md](../Vessel-Architectu
 - Every command path is verified by `blood test` (55 tests) and — where noted in [Development](development.md) — by Linux container checks, the `scripts/e2e-linux.sh` / `scripts/e2e-sshd.sh` integration scripts, live Docker checks and a Restic backup/restore drill. Cloudflare API behavior is covered by fake-runner tests only (no live API calls).
 - Links are relative; each document carries the navigation bar below so the set stays connected.
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

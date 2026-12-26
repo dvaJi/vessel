@@ -1,6 +1,6 @@
 # Troubleshooting
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Use this page when a command fails. Every section follows **Symptom → Cause → Fix** and points at the related doc. For anything that isn't fixed here, [Manual escape path](escape.md) lets you operate and roll back without Vessel, and the [CLI reference](cli.md) plus [Daemon and RPC](daemon-rpc.md) describe the exact expected behavior.
 
@@ -137,6 +137,11 @@ Manual recovery commands for any failed deploy live in [Manual escape path](esca
 | Daemon slow to answer | Connections are answered one at a time: an `apply` waiting for Cloudflare or a stalled client (up to 10 s) holds up the next one. Deploys and rollbacks run in the background and do not. | Wait for the `apply`; restart the daemon if it stays stuck. |
 | Job `failed` with `interrupted: the daemon stopped before this job finished`, placement `interrupted` | The daemon was restarted or killed during the job. | Check the container (`docker ps`), then deploy again with a new idempotency key. |
 | Job stays `queued` | An earlier job is still running; one worker runs them in order. | See `jobs.list` for the running one. |
+| Panel: `unknown role 'panel'` | The server runs an older Vessel. | Update it there, then check the server again. |
+| Panel: `the panel's key opens a shell` | The line in `authorized_keys` lacks `restrict,command=…`. | Use the whole line from **Add a server**. |
+| Panel: `cannot reach '<server>'`, `Host key verification failed` | The server has another host key than the one you confirmed. | Find out why. If it was reinstalled, remove the server from the panel and add it again. |
+| Panel: `bad_host` or `proxied` | It was opened under another name, or a proxy is in front. | Use `127.0.0.1`, or start it with [`--public-url`](panel.md#cloudflare-access). |
+| Panel: `431` from the browser | More than 32 headers or 8 KiB of them. | See [Cloudflare Access](panel.md#cloudflare-access). |
 | `vessel ui`: `bad_token` / `bad_host` | Old tab or address, or the page was opened under another name. | Open the address that the running `vessel ui` printed. |
 | `storage`: `cannot open database` when running `vessel` as a non-owner user | Local CLI mode opens the SQLite DB; remote principals should not use local CLI. | Remote agents should call `vessel rpc` (no DB); only admin/console users run local CLI, or fix DB permissions. |
 
