@@ -70,5 +70,5 @@ Do not move Umami's Postgres to another major version this way. That needs a dum
 
 - Volumes are not backed up for you. See [Secrets, backups and restore](deployment.md#secrets-backups-and-restore).
 - Forgejo has no SSH, because Vessel publishes HTTP on loopback only.
-- No email is set up. Add the app's own settings to `env`, and put passwords in `secrets`.
+- No email is set up. Add the app's own settings with `vessel vars set` and its passwords with `vessel secrets set`, then deploy again. See [Variables and secrets](deployment.md#variables-and-secrets).
 - `scripts/e2e-apps.sh` deploys all six with real Docker on x86-64, twice each, and checks that they work. It does not cover arm64 or Cloudflare.

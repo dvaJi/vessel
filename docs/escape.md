@@ -11,7 +11,8 @@ Vessel is removable. Everything it applies is ordinary files and Docker resource
 | Control database | `--db` path, default `.vessel/vessel.db` (daemon: `/var/lib/vessel/vessel.db`) |
 | Release artifacts | `<state-dir>/releases/<release-id>/compose.yaml` (default `.vessel/data`, daemon `/var/lib/vessel/state`) |
 | Containers/networks/volumes | Docker objects labelled `vessel.*` and prefixed `vessel-<project>-<environment>*` |
-| Secret files | Referenced paths under `/etc/vessel/secrets/<project>/<environment>/<NAME>` (prepared by the operator via `vessel secrets sync` / SOPS+age or equivalent; Vessel never stores values) |
+| Secret files | Referenced paths under `/etc/vessel/secrets/<project>/<environment>/<NAME>` (prepared by the operator via `vessel secrets sync` / SOPS+age or equivalent) |
+| Secrets set with Vessel | Table `settings` in the control database, encrypted; the key is `<state-dir>/keys/age.key` |
 | Routing state | `vessel routes list` (SQLite `routes` table): host, path, exposure, zone, provider ids (`access_app_id`, `dns_record_id`), state |
 | Audit | SQLite `events` table; export/off-host copy with `vessel --db … audit list` (administrator) or RPC `audit.list`; scheduling copies is operator-managed |
 
@@ -42,10 +43,26 @@ curl -fsS http://127.0.0.1:<host_port><readiness>
 Notes:
 - The top-level Compose project name is `vessel-<project>-<environment>`, so different release files recreate the same containers/network/volumes.
 - A release behind the [proxy](deployment.md#updates-without-a-gap) has its own container, `vessel-<project>-<environment>-<workload>-r<id>`, and starting its file does not move traffic. To move it by hand, start the file, set `upstream` in `<state-dir>/proxy/routes.json` to the port in that file, and run `curl --unix-socket <state-dir>/proxy/control.sock http://proxy/reload`. Vessel writes that file again at its next deploy.
+- A file whose second line is `# Secrets from Vessel: ...` needs those values first, see [Secrets](#secrets). Without them Compose only warns and starts the app with empty ones. Containers that already run keep theirs, also after a restart of Docker or the server.
 - A rollback restores image and configuration references only; it does not undo database or volume data changes. Restore data from backups or run a reviewed migration instead.
 - Readiness failures can leave an unhealthy container running; bring the previous release's Compose file back up as above and inspect `docker logs`.
 
 ## Secrets
+
+Secrets set with `vessel secrets set` are in the control database, encrypted with [age](https://age-encryption.org). To start a release by hand, decrypt the ones that its Compose file names and pass them as `VESSEL_SECRET_<NAME>`:
+
+```sh
+secret() {
+  sqlite3 /var/lib/vessel/vessel.db "SELECT value FROM settings WHERE server='hel-1' AND project='shop'
+    AND environment='production' AND name='$1' AND workload IN ('', 'api') AND secret=1 AND deleted=0
+    ORDER BY workload DESC LIMIT 1" | age -d -i /var/lib/vessel/state/keys/age.key
+}
+VESSEL_SECRET_DB_URL="$(secret DB_URL)" docker compose -f <state-dir>/releases/<release-id>/compose.yaml up -d
+```
+
+Without the key nobody can read them: keep a copy of it away from the server.
+
+For secrets that come from files instead:
 
 Decrypt host/environment secrets into `/etc/vessel/secrets/<project>/<environment>/<NAME>` with file mode 0600, owned by the daemon/container user group. `vessel secrets sync --file vessel.json --source DIR [--base DIR] [--dry-run]` runs fixed-argv `sops --decrypt --output <dest> <source>` for each unique manifest secret (`<source>/<project>/<environment>/<NAME>.sops.yaml`); SOPS/age keys remain in the host's standard sops/age configuration and are never read by Vessel. You can also decrypt manually with existing tooling. Compose mounts them as Docker Compose `secrets` (read-only files under `/run/secrets/<NAME>` inside the container). Never place secret values in manifests, environment flags, command arguments, plans, release history or job logs; Vessel scrubs declared secret-file values (≥4 chars → `***`) from captured job output before persistence.
 
@@ -58,8 +75,8 @@ Decrypt host/environment secrets into `/etc/vessel/secrets/<project>/<environmen
 ## Control database backup and restore
 
 - Preferred: stop the daemon (or ensure no writes), then copy `vessel.db` (and any `-wal`/`-shm` files) to encrypted off-host storage with Restic. A consistent hot-copy alternative is `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` or `VACUUM INTO`. A consistent copy requires no active writer unless you use those SQLite backup methods.
-- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 2`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
-- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 2`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
+- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 3`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
+- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 3`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
 
 ## Removing Vessel while keeping workloads running
 
@@ -74,6 +91,6 @@ Decrypt host/environment secrets into `/etc/vessel/secrets/<project>/<environmen
 - [ ] Determine the last good release/placement (`vessel history`, `jobs` table or Docker labels).
 - [ ] Bring the known-good Compose file up (`docker compose -f ... up -d`) and confirm readiness/HTTP.
 - [ ] Confirm tunnel/Access state matches exposure policy (`Drift`: compare `vessel routes list` with Cloudflare DNS/Access).
-- [ ] Verify secrets are present at the referenced paths and mounted.
+- [ ] Verify secrets are present at the referenced paths and mounted, and that `<state-dir>/keys/age.key` is there.
 - [ ] Check the DB/journal integrity if the control DB is suspect (`PRAGMA integrity_check`).
 - [ ] Record what happened in the audit log/off-host copy (`vessel --db … audit list > audit.json` or RPC `audit.list` as administrator).

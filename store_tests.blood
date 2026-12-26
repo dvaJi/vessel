@@ -139,11 +139,11 @@ test "store routes, events, principals and stats" {
 test "store schema version, durability pragma and newer-schema refusal" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         vessel.store.init_schema()?
-        assert vessel.store.schema_version()? == 2i64
+        assert vessel.store.schema_version()? == 3i64
         assert vessel.store.synchronous_mode()? == 2i64
-        assert vessel.store.stats()?.schema_version == 2i64
+        assert vessel.store.stats()?.schema_version == 3i64
         vessel.store.init_schema()?
-        assert vessel.store.schema_version()? == 2i64
+        assert vessel.store.schema_version()? == 3i64
         let _ = sql.exec("UPDATE meta SET value = '99' WHERE key = 'schema_version'", [])?
         let blocked: bool = try {
             vessel.store.init_schema()?

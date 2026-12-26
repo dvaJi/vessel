@@ -351,6 +351,11 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
     vessel.proxy.require_free_port(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), listen_port.to_i64())?
 
     let created_at: i64 = vessel.store.now_ns()
+    let variables: Vec<vessel.settings.NamedValue> = []
+    let secret_names: Vec<str> = []
+    for s in vessel.settings.effective(vessel.store.list_settings(req.server.clone(), project.clone(), req.environment.clone())?, req.workload.clone()) {
+        if s.secret == 1i64 { secret_names.push(s.name.clone()) } else { variables.push(vessel.settings.NamedValue { name: s.name.clone(), value: s.value.clone() }) }
+    }
     let prev_release: i64 = placement.active_release
     let target: str = vessel.deploy.job_target(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())
     let release_id: i64 = vessel.store.insert_release(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), req.image.clone(), prev_release, created_at)?
@@ -367,6 +372,8 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
         workload: spec.clone(),
         image: req.image.clone(),
         release_id,
+        variables,
+        secret_names,
     }
     let compose_text: str = vessel.compose.render(params.clone())
     let config_hash: str = vessel.compose.config_hash(params.clone())
@@ -404,6 +411,27 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
     vessel.deploy.Prepared { job: vessel.deploy.require_job(job_id)?, work: Option.Some(work) }
 }
 
+/// Starts a release. Only this command ever sees the secrets, so only its output can hold one.
+priv fn up(rel: vessel.store.ReleaseRow, secrets: Vec<vessel.settings.NamedValue>, keep: bool, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
+    let res: vessel.exec.RunResult = run(vessel.exec.compose_up(rel.compose_path.clone(), vessel.settings.entries(secrets.clone()), keep))
+    res.stdout = vessel.settings.redact(res.stdout.clone(), secrets.clone())
+    res.stderr = vessel.settings.redact(res.stderr.clone(), secrets)
+    res
+}
+
+/// Brings back the release that served before. One with its own container may still be running, and then
+/// it stays exactly as it is. It gets the secrets it had, not today's: a wrong new one may be why the
+/// deploy failed.
+priv fn up_again(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db } {
+    let keep: bool = rel.listen_port > 0i64
+    let opened: Result<Vec<vessel.settings.NamedValue>, vessel.err.VError> = try { Result.Ok(vessel.settings.unlock(vessel.settings.started_with(rel.id)?, run)?) } catch { e => Result.Err(e) }
+    let secrets: Vec<vessel.settings.NamedValue> = match opened {
+        Result.Ok(v) => v.clone(),
+        Result.Err(e) => return vessel.exec.RunResult { error: vessel.err.detail(e.clone()).message },
+    }
+    vessel.deploy.up(rel.clone(), secrets, keep, run)
+}
+
 /// Stops and removes the container of `rel`, unless `rel` is what serves now. The answer can change
 /// while a job waits, so it is read under the lease and the lease is held until the container is gone.
 /// Returns a line for the job output. The caller gives the lease back.
@@ -438,8 +466,24 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
     // What the steps below took away from the old release, and so what a failure has to give back.
     let old_stopped: bool = false
     let proxy_moved: bool = false
+    // Before anything starts or stops, so that a missing key or secret changes nothing.
+    let secrets: Vec<vessel.settings.NamedValue> = []
+    let sealed: Vec<vessel.settings.NamedValue> = []
+    let opened: Result<Vec<vessel.settings.NamedValue>, vessel.err.VError> = try {
+        sealed = vessel.settings.needed_now(next.clone())?
+        Result.Ok(vessel.settings.unlock(sealed.clone(), run)?)
+    } catch { e => Result.Err(e) }
+    match opened {
+        Result.Ok(v) => secrets = v.clone(),
+        Result.Err(e) => {
+            stage = "secrets"
+            message = vessel.err.detail(e.clone()).message
+        }
+    }
 
-    if beside {
+    if stage.len() > 0u64 {
+        ()
+    } else if beside {
         let dir: str = vessel.store.get_meta(vessel.proxy.DIR_KEY.clone())?
         let res: vessel.exec.RunResult = run(vessel.proxy.ping(dir))
         if !res.ok {
@@ -469,7 +513,7 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
     if stage.len() == 0u64 {
         // Compose replaces the old container here, except when each release has its own.
         if !beside { old_stopped = true }
-        let up_res: vessel.exec.RunResult = run(vessel.exec.compose_up(next.compose_path.clone()))
+        let up_res: vessel.exec.RunResult = vessel.deploy.up(next.clone(), secrets.clone(), false, run)
         log.push_str("up: ${vessel.deploy.step_line(up_res.clone())}\n")
         vessel.store.set_job_progress(work.job_id, "running", up_stage.clone(), pending.clone(), vessel.deploy.output_for_job(log, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
         if !up_res.ok {
@@ -546,7 +590,7 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
         match old.clone() {
             Option.Some(o) => {
                 if old_stopped {
-                    log.push_str("compensate: ${vessel.deploy.step_line(run(vessel.exec.compose_up(o.compose_path.clone())))}\n")
+                    log.push_str("compensate: ${vessel.deploy.step_line(vessel.deploy.up_again(o.clone(), run))}\n")
                 } else {
                     log.push_str("release ${o.id} kept serving\n")
                 }
@@ -557,7 +601,7 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
     }
 
     let previous: i64 = match old.clone() { Option.Some(o) => o.id, Option.None => 0i64 }
-    vessel.store.activate_release(next.clone(), previous, vessel.store.now_ns())?
+    vessel.store.activate_release(next.clone(), previous, if sealed.len() > 0u64 { std.json.encode(sealed) } else { "" }, vessel.store.now_ns())?
     vessel.proxy.unlock(owner.clone())
     match old {
         Option.Some(o) => {
@@ -789,7 +833,7 @@ priv fn put_back(id: i64, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.
             let _ = vessel.deploy.remove_idle(next.clone(), owner.clone(), run)?
             if next.listen_port == 0i64 { loaded = vessel.proxy.load(Option.None, run)?.ok }
             match old {
-                Option.Some(o) => run(vessel.exec.compose_up(o.compose_path.clone())).ok && loaded,
+                Option.Some(o) => vessel.deploy.up_again(o.clone(), run).ok && loaded,
                 Option.None => loaded,
             }
         }

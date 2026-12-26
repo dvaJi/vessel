@@ -50,7 +50,7 @@ ${docsSorted.map(linkLine).join("\n")}
 - RPC: one NDJSON request line per connection through \`vessel rpc --socket PATH\`; the daemon derives identity from Unix peer uid. Roles: observer, deployment_agent, production_ci, edge_operator, administrator.
 - REST: none. Edge state lives in Cloudflare and is reconciled by fixed-argv \`curl\` using a 0600 curl config file.
 - Plans: immutable payload with generation, FNV-1a hash and expiry; apply refuses stale plans and compensates ordered changes on failure.
-- Production deploys require immutable image digests (\`@sha256:\`); secrets are file references only, never stored.
+- Production deploys require immutable image digests (\`@sha256:\`); secrets are encrypted with age or referenced as files, and never returned.
 
 ## Background
 
@@ -98,7 +98,7 @@ Ask the human before running installers or changing a host if your harness requi
 
 ## Safe operating flow
 
-1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 2\`.
+1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 3\`.
 2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. For the Cloudflare provider, the inventory JSON also carries \`zones[].zone_id\` and \`servers[].tunnel_id\`.
 3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload. For n8n, Uptime Kuma, Umami, Grafana, Vaultwarden or Forgejo, \`vessel app new NAME --server ALIAS --host HOSTNAME --exposure public|access\` writes the manifest and prints the steps.
 4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states.
@@ -119,19 +119,19 @@ Request line (one per connection, maximum 64 KiB):
 Payloads are JSON-encoded strings. Response:
 
 \`\`\`json
-{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":2,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
+{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":3,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
 \`\`\`
 
-Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
+Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
 
-On master, not in ${RELEASE_TAG}: \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
+On master, not in ${RELEASE_TAG}: the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
 
 Roles and capabilities (checked before payload decode on mutating ops):
 
 | Role | Allowed ops | Environment rule |
 | --- | --- | --- |
-| observer | status, servers.list, routes.list, job.get, logs, history | none |
-| deployment_agent | reads + plan.create, deploy, rollback | not production |
+| observer | status, servers.list, routes.list, job.get, logs, history, settings.list | none |
+| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset | not production |
 | production_ci | reads + deploy, rollback | production requires digest; cannot plan/apply |
 | edge_operator | reads + plan.create, apply | none |
 | administrator | everything, including audit.list | none |
@@ -140,7 +140,7 @@ Identity comes from the Unix socket peer uid and the \`principals\` table. Paylo
 
 ## Hard rules
 
-- Never put secret values in manifests, environment flags, argv, plans, release history, or job logs. Reference secret names only; files live under \`/etc/vessel/secrets/<project>/<environment>/<NAME>\` and Vessel scrubs declared values from job output before storage.
+- Never put secret values in manifests, environment flags, argv, plans, release history, or job logs. Set one with \`vessel secrets set NAME\` (value on standard input) or the op \`settings.set\` with \`secret: true\`, or reference a file under \`/etc/vessel/secrets/<project>/<environment>/<NAME>\`. Vessel scrubs the values from job output before storage.
 - Never interpolate input into a shell. Vessel executes fixed argv lists (\`docker compose\`, \`curl\`, \`sops\`, \`ssh\`). Do not propose shell pipelines around Vessel operations.
 - Never overwrite or delete Cloudflare records Vessel does not own. The provider refuses conflicting DNS and only deletes records whose content matches the server's tunnel target.
 - Do not bypass plan staleness, expiry, or generation checks. Create a fresh plan if the server generation moved.
@@ -195,7 +195,7 @@ Roles: observer, deployment_agent (non-production), production_ci (deploy/rollba
 Errors: bad_request, not_found, conflict, forbidden, storage, execution, unsupported. HTTP is not used by the daemon.
 
 Hard rules:
-  - Never put secret values anywhere; secrets are file references under /etc/vessel/secrets/... and are scrubbed from job output.
+  - Never put secret values in manifests, argv, variables or logs. Use vessel secrets set (value on stdin), or files under /etc/vessel/secrets/...
   - Never overwrite/delete unmanaged Cloudflare DNS; conflicts fail.
   - Production images must use @sha256: digests. Use idempotency keys for retries.
   - Do not bypass stale/expired plan checks. On apply failure inspect routes (access_only, rolled_back) and compensate.

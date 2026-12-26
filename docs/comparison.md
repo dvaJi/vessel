@@ -16,6 +16,8 @@ As of 25 December 2026. **Choose one of the other three if you want a finished p
 | Digest required in production | yes | not checked | not checked | not checked |
 | Plan, then apply, for routes | yes | not checked | not checked | not checked |
 | Domains and certificates | Cloudflare Access and DNS; tunnel set up by hand | built-in proxy, automatic | Traefik, automatic | Traefik or Caddy, automatic |
+| Variables per environment | yes | yes | yes | yes, with a separate set for previews |
+| Secrets that nobody can read back | yes, encrypted with `age` | yes, encrypted | not checked; can use an external secret manager | yes, a variable can be locked |
 | Ready-made apps | 6 templates, from the command line | yes | yes | yes |
 | Managed databases | no | yes | yes | yes |
 | Database backups to S3 | no, Restic runbook | yes | yes | yes |
@@ -42,8 +44,8 @@ It is also not a like-for-like comparison. The others include a web server for y
 
 - Vessel: this repository, and [Architecture](architecture.md#boundaries-of-the-mvp).
 - Gocker: [README](https://github.com/boracomet/gocker), [how it is built](https://github.com/boracomet/gocker/blob/main/docs/ARCHITECTURE.md), [benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md).
-- Dokploy: [overview](https://docs.dokploy.com/docs/core), [previews](https://docs.dokploy.com/docs/core/applications/preview-deployments), [zero downtime](https://docs.dokploy.com/docs/core/applications/zero-downtime), [backups](https://docs.dokploy.com/docs/core/databases/backups), [remote servers](https://docs.dokploy.com/docs/core/remote-servers), [README](https://github.com/Dokploy/dokploy).
-- Coolify: [README](https://github.com/coollabsio/coolify), [rolling updates](https://coolify.io/docs/applications/deployments/rolling-updates), [rollbacks](https://coolify.io/docs/applications/deployments/rollbacks), [domains](https://coolify.io/docs/knowledge-base/domains), [databases](https://coolify.io/docs/databases), [API](https://coolify.io/docs/api/overview), [MCP](https://coolify.io/docs/mcp/what-is-mcp).
+- Dokploy: [overview](https://docs.dokploy.com/docs/core), [previews](https://docs.dokploy.com/docs/core/applications/preview-deployments), [zero downtime](https://docs.dokploy.com/docs/core/applications/zero-downtime), [backups](https://docs.dokploy.com/docs/core/databases/backups), [remote servers](https://docs.dokploy.com/docs/core/remote-servers), [variables](https://docs.dokploy.com/docs/core/variables), [README](https://github.com/Dokploy/dokploy).
+- Coolify: [README](https://github.com/coollabsio/coolify), [rolling updates](https://coolify.io/docs/applications/deployments/rolling-updates), [rollbacks](https://coolify.io/docs/applications/deployments/rollbacks), [domains](https://coolify.io/docs/knowledge-base/domains), [databases](https://coolify.io/docs/databases), [variables](https://coolify.io/docs/knowledge-base/environment-variables), [API](https://coolify.io/docs/api/overview), [MCP](https://coolify.io/docs/mcp/what-is-mcp).
 
 Something wrong or out of date? Please open an issue.
 

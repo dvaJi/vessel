@@ -169,20 +169,6 @@ pub fn valid_secret_name(s: str) -> bool {
     true
 }
 
-pub fn valid_env_name(s: str) -> bool {
-    if s.len() == 0u64 { return false }
-    if s.byte(0u64) >= '0' && s.byte(0u64) <= '9' { return false }
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
-        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
-            ()
-        } else {
-            return false
-        }
-    }
-    true
-}
-
 pub fn valid_volume_name(s: str) -> bool {
     if s.len() == 0u64 || s.len() > 63u64 { return false }
     for i in 0..s.len() {
@@ -348,7 +334,7 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
         }
         let env_names: Vec<str> = []
         for e in w.env.clone() {
-            if !valid_env_name(e.name.clone()) {
+            if !vessel.settings.valid_name(e.name.clone()) {
                 issues.push("workload '${wname}' env name '${e.name}' is invalid")
             } else if env_names.contains(e.name.clone()) {
                 issues.push("workload '${wname}' sets env '${e.name}' twice")

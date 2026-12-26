@@ -11,7 +11,7 @@
 - **Deploy/rollback outcome:** a deployment or rollback that executes and fails prints its **job JSON** (or rollback outcome JSON) and exits `1`. Policy/validation errors (before side effects) still exit `2` with the error envelope.
 - **Flags:** `--flag value` pairs may appear before, between or after positional words. Unknown flags fail with `bad_request`. `--dry-run`, `--json`, `--help`/`-h` take no value.
 - **Defaults:** `--db .vessel/vessel.db`, `--inventory vessel-inventory.json`, `--state-dir .vessel/data`, `--socket /run/vessel/daemon.sock`, `--provider memory`, `--cloudflare-config /etc/vessel/cloudflare-curl.conf`.
-- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 2`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
+- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 3`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
 - **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
 - **Project resolution:** `deploy`, `rollback`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
 
@@ -35,6 +35,9 @@
 | `logs` | Recent jobs (with outputs) for a workload | yes | observer+ |
 | `history` | Releases for a workload, newest first | yes | observer+ |
 | `principal add` | Register a daemon principal (`uid` → role) | yes | local only |
+| `vars list` | Variables with their value, secrets without, and what waits for a deploy | yes | observer+ |
+| `vars set`, `import`, `unset` | Change variables | yes | deployment_agent (non-prod), administrator |
+| `secrets set`, `import`, `unset` | Change secrets | yes | deployment_agent (non-prod), administrator |
 | `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
@@ -96,7 +99,7 @@ For each server in the inventory, runs the fixed argv `ssh -o BatchMode=yes -o C
 Prints the control DB schema version and counters:
 
 ```json
-{"schema_version":2,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
+{"schema_version":3,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
 ```
 
 ### `vessel plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]`
@@ -219,6 +222,36 @@ Prints `{"workload":"api","releases":[ReleaseRow...]}` newest first. `ReleaseRow
 
 Registers/updates a daemon principal (used by RPC identity resolution) and prints `{"name":"...","role":"...","uid":0}`. Roles: `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator`. `--uid` may be omitted (stored as `-1`, matches no local user). See [Daemon and RPC](daemon-rpc.md).
 
+### `vessel vars` and `vessel secrets`
+
+```sh
+AT="--server hel-1 --project shop --env production"
+vessel vars set LOG_LEVEL=info REGION=eu $AT          # for every workload of the environment
+vessel vars set LOG_LEVEL=debug $AT --workload api    # only for this one, and it wins
+vessel secrets set DATABASE_URL $AT < url.txt         # the value comes from standard input
+vessel secrets import --file .env $AT                 # a whole .env file; - reads standard input
+vessel vars import --file app.env $AT
+vessel vars list $AT
+vessel vars unset REGION $AT
+vessel secrets unset DATABASE_URL $AT
+```
+
+What they are and how they reach a container: [Variables and secrets](deployment.md#variables-and-secrets).
+
+- `--env` defaults to `production`. With `--workload`, that workload has to exist.
+- Names are letters, digits and `_`, not starting with a digit. A value may have 32 KiB and one command 200 names. All of them are stored, or none.
+- A secret is never taken from an argument, because arguments show up in `ps` and in the shell's history. One line break at the end of the input is dropped.
+- In a `.env` file, `export`, comments, quotes and values over several lines work as usual. `$NAME` is kept as it is, not filled in. An error names the line, never its text.
+- A variable cannot replace a secret of the same name and level: unset the secret first. The other way round works.
+
+`set`, `import` and `unset` print what changed and which workloads need a deploy to get it. `new_key` is set by the first secret of a server: the path of the key that you have to back up.
+
+```json
+{"changed":["DATABASE_URL"],"redeploy_needed":[{"workload":"api","release":7,"names":["DATABASE_URL"]}],"new_key":"/var/lib/vessel/state/keys/age.key"}
+```
+
+`vars list` prints `{"settings":[{"name","workload","secret","value","updated_at","updated_by"}...],"redeploy_needed":[...]}`. `value` is always empty for a secret, and an empty `workload` means the whole environment.
+
 ### `vessel secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]`
 
 Decrypts each unique secret declared in the manifest into `/etc/vessel/secrets/<project>/<environment>/<NAME>` (or `--base DIR`) using fixed argv `sops --decrypt --output <dest> <source>`. Expected encrypted sources: `<source>/<project>/<environment>/<NAME>.sops.yaml`. Missing source files are reported as failures; `--dry-run` checks sources and lists planned names without running `sops` or creating directories. SOPS/age keys stay in the host's standard sops/age configuration.
@@ -233,7 +266,7 @@ Exit code `1` when `failed` is non-empty (the JSON is still printed); otherwise 
 
 ### `vessel audit list [--json]`
 
-Exports all audit events (`plan.create`, `apply`, `deploy`, `rollback`) newest-last as `{"events":[EventRow...]}`. `EventRow` fields: `id, at, principal, role, action, target, outcome, detail`. Local CLI runs as administrator; over RPC the op is `audit.list` and is restricted to `administrator` (`observer` gets `forbidden`). Use it to copy the audit trail off-host for retention.
+Exports all audit events (`plan.create`, `apply`, `deploy`, `rollback`, `settings.set`, `settings.unset`) newest-last as `{"events":[EventRow...]}`. `EventRow` fields: `id, at, principal, role, action, target, outcome, detail`. Local CLI runs as administrator; over RPC the op is `audit.list` and is restricted to `administrator` (`observer` gets `forbidden`). Use it to copy the audit trail off-host for retention.
 
 ### `vessel rpc [--socket PATH]`
 
@@ -257,16 +290,17 @@ Prints usage text (no database touched).
 |---|---|---|
 | `--db PATH` | all DB commands, `daemon` | SQLite control DB path (default `.vessel/vessel.db`) |
 | `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
-| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable` | release Compose file root (default `.vessel/data`) |
-| `--server ALIAS` | `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list` | server alias / destination |
-| `--project NAME` | `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list` | project name / disambiguation / filter |
-| `--env ENV` | `app new`, `deploy`, `rollback`, `logs`, `history` | environment (default `production`) |
+| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable`, `secrets` | root of the release Compose files and the key for secrets (default `.vessel/data`) |
+| `--workload NAME` | `vars`, `secrets` | only this workload instead of the whole environment |
+| `--server ALIAS` | `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | server alias / destination |
+| `--project NAME` | `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | project name / disambiguation / filter; required for `vars` and `secrets` |
+| `--env ENV` | `app new`, `deploy`, `rollback`, `logs`, `history`, `vars`, `secrets` | environment (default `production`) |
 | `--image IMAGE` | `deploy` | image reference (`name@sha256:...` required for production) |
 | `--ssh HOST` | `server add` | SSH destination hostname |
 | `--arch amd64\|arm64` | `server add` | server architecture (default `amd64`) |
 | `--labels a,b` | `server add` | comma-separated labels |
 | `--account ID` | `zone add` | Cloudflare account identifier (syndicated into plan metadata) |
-| `--file PATH` | `app new`, `plan`, `secrets sync` | manifest JSON path (required, except for `app new`) |
+| `--file PATH` | `app new`, `plan`, `secrets sync`, `vars import`, `secrets import` | manifest JSON path, or a `.env` file for `import` (required, except for `app new`) |
 | `--host HOSTNAME` | `app new` | public hostname of the app (required) |
 | `--exposure public\|access` | `app new` | exposure of its route (required) |
 | `--source DIR` | `secrets sync` | directory containing `<project>/<environment>/<NAME>.sops.yaml` (required) |

@@ -56,7 +56,7 @@ priv fn run_now(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vesse
 
 priv fn call(ident: vessel.rpc.Identity, op: str, payload: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     let req = vessel.rpc.Request { id: "req-1", op: op.clone(), payload: payload.clone() }
-    vessel.rpc.handle(ident.clone(), req, state_dir.clone(), { work => run_now(work, run) }, { op2 => vessel.edge.memory_provider(op2) })
+    vessel.rpc.handle(ident.clone(), req, state_dir.clone(), { work => run_now(work, run) }, { op2 => vessel.edge.memory_provider(op2) }, { spec => runner_ok(spec) })
 }
 
 test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
@@ -133,17 +133,17 @@ test "rpc plan, apply, deploy, job, logs, history and routes obey roles" {
         assert r9.error_code == "bad_request"
 
         let bad_ver = vessel.rpc.Request { v: 2u64, id: "x", op: "status" }
-        let r10 = vessel.rpc.handle(obs.clone(), bad_ver, "/state", { work => run_now(work, { spec => runner_ok(spec) }) }, { op2 => vessel.edge.memory_provider(op2) })
+        let r10 = vessel.rpc.handle(obs.clone(), bad_ver, "/state", { work => run_now(work, { spec => runner_ok(spec) }) }, { op2 => vessel.edge.memory_provider(op2) }, { spec => runner_ok(spec) })
         assert !r10.ok
         assert r10.error_code == "bad_request"
 
         let status_req = vessel.rpc.Request { id: "s", op: "status" }
-        let r11 = vessel.rpc.handle(obs.clone(), status_req, "/state", { work => run_now(work, { spec => runner_ok(spec) }) }, { op2 => vessel.edge.memory_provider(op2) })
+        let r11 = vessel.rpc.handle(obs.clone(), status_req, "/state", { work => run_now(work, { spec => runner_ok(spec) }) }, { op2 => vessel.edge.memory_provider(op2) }, { spec => runner_ok(spec) })
         assert r11.ok
         let info: vessel.store.StatusInfo = result_of<vessel.store.StatusInfo>(r11.clone())?
         assert info.routes == 2i64
         assert info.jobs == 1i64
-        assert info.schema_version == 2i64
+        assert info.schema_version == 3i64
 
         let audit_denied = call(obs.clone(), "audit.list", "", "/state", { spec => runner_ok(spec) })
         assert !audit_denied.ok
@@ -171,7 +171,7 @@ priv fn seed_placements() needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ve
 /// Like `call`, but nothing runs the submitted job: the daemon with a busy worker.
 priv fn call_queued(op: str, payload: str) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     let req = vessel.rpc.Request { id: "q", op: op.clone(), payload: payload.clone() }
-    vessel.rpc.handle(identity("ci", "production_ci"), req, "/state", { _ => () }, { op2 => vessel.edge.memory_provider(op2) })
+    vessel.rpc.handle(identity("ci", "production_ci"), req, "/state", { _ => () }, { op2 => vessel.edge.memory_provider(op2) }, { spec => runner_ok(spec) })
 }
 
 priv fn api_deploy(key: str) -> str {

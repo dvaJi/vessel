@@ -60,6 +60,11 @@ jobs:
       - name: "Integration test: updates without a gap (real Docker, constant traffic)"
         run: RESTART_DOCKER="sudo systemctl restart docker" bash scripts/e2e-gapless.sh dist/vessel
 
+      - name: "Integration test: variables and secrets (real Docker, real age)"
+        run: |
+          sudo apt-get install -y -qq age
+          timeout 300 bash scripts/e2e-settings.sh dist/vessel
+
       - name: Install OpenSSH server
         run: |
           sudo apt-get update -qq

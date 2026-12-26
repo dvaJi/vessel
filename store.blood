@@ -49,6 +49,18 @@ pub struct ReleaseRow {
     pub upstream_port: i64,
 }
 
+/// A variable or secret. `value` is encrypted when `secret` is 1. No Show: it must not end up in a message.
+@derive(sql.Row, Eq)
+pub struct SettingRow {
+    pub workload: str,
+    pub name: str,
+    pub secret: i64,
+    pub value: str,
+    pub deleted: i64,
+    pub updated_at: i64,
+    pub updated_by: str,
+}
+
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct SpecRow {
     pub spec: str,
@@ -133,7 +145,7 @@ pub struct JobSummaryRow {
     pub updated_at: i64,
 }
 
-pub const SCHEMA_VERSION: i64 = 2i64
+pub const SCHEMA_VERSION: i64 = 3i64
 
 @derive(std.Json, Eq, Show, Copy)
 pub struct StatusInfo {
@@ -205,7 +217,21 @@ CREATE TABLE IF NOT EXISTS releases(
     created_at INTEGER NOT NULL DEFAULT 0,
     prev_release INTEGER NOT NULL DEFAULT 0,
     listen_port INTEGER NOT NULL DEFAULT 0,
-    upstream_port INTEGER NOT NULL DEFAULT 0
+    upstream_port INTEGER NOT NULL DEFAULT 0,
+    secrets TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS settings(
+    server TEXT NOT NULL,
+    project TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    workload TEXT NOT NULL,
+    name TEXT NOT NULL,
+    secret INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT NOT NULL,
+    PRIMARY KEY(server, project, environment, workload, name)
 );
 CREATE TABLE IF NOT EXISTS routes(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -295,8 +321,9 @@ priv fn bound(s: str, params: [sql.Val]) -> sql.Query {
     b.finish()
 }
 
-/// Version 2 adds the two port columns to `releases`. CREATE TABLE above already gives them to a new
-/// database, so the step looks for the column instead of trusting the recorded version.
+/// Version 2 adds the two port columns to `releases`, version 3 `secrets` and the table `settings`.
+/// CREATE TABLE above already gives them to a new database, so a step looks for its column instead of
+/// trusting the recorded version.
 priv fn migrate() needs { sql.Db } fails { vessel.err.VError } {
     let has_ports: bool = try {
         let _ = sql.scalar<i64>("SELECT count(upstream_port) FROM releases", [])?
@@ -304,8 +331,17 @@ priv fn migrate() needs { sql.Db } fails { vessel.err.VError } {
     } catch {
         _ => false,
     }
+    let has_secrets: bool = try {
+        let _ = sql.scalar<i64>("SELECT count(secrets) FROM releases", [])?
+        true
+    } catch {
+        _ => false,
+    }
     try {
         sql.tx_write({ mut tx =>
+            if !has_secrets {
+                let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN secrets TEXT NOT NULL DEFAULT ''", []))?
+            }
             if !has_ports {
                 let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN listen_port INTEGER NOT NULL DEFAULT 0", []))?
                 let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN upstream_port INTEGER NOT NULL DEFAULT 0", []))?
@@ -552,15 +588,54 @@ pub fn set_release_ports(id: i64, listen_port: i64, upstream_port: i64) needs { 
     }
 }
 
+/// Removed settings are included, with `deleted` = 1.
+pub fn list_settings(server: str, project: str, environment: str) -> Vec<SettingRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<SettingRow>(
+            "SELECT workload, name, secret, value, deleted, updated_at, updated_by FROM settings WHERE server = ? AND project = ? AND environment = ? ORDER BY name, workload",
+            [sql.text(server), sql.text(project), sql.text(environment)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Writes all rows or none.
+pub fn put_settings(server: str, project: str, environment: str, rows: Vec<SettingRow>) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.tx_write({ mut tx =>
+            for r in rows {
+                let _ = tx.exec(vessel.store.bound(
+                    "INSERT INTO settings(server, project, environment, workload, name, secret, value, deleted, updated_at, updated_by) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(server, project, environment, workload, name) DO UPDATE SET secret = excluded.secret, value = excluded.value, deleted = excluded.deleted, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+                    [sql.text(server.clone()), sql.text(project.clone()), sql.text(environment.clone()), sql.text(r.workload.clone()), sql.text(r.name.clone()), sql.int(r.secret), sql.text(r.value.clone()), sql.int(r.deleted), sql.int(r.updated_at), sql.text(r.updated_by.clone())],
+                ))?
+            }
+        })?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// The encrypted secrets that an active release started with, as JSON; "" for any other release.
+pub fn release_secrets(id: i64) -> str needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.scalar<str>("SELECT COALESCE((SELECT secrets FROM releases WHERE id = ?), '')", [sql.int(id)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
 /// Makes `next` the active release of its placement in one commit. The proxy follows this row, so
 /// there must be no moment at which it names a release that is half activated.
-pub fn activate_release(next: vessel.store.ReleaseRow, previous: i64, at: i64) needs { sql.Db } fails { vessel.err.VError } {
+/// `secrets` is what it started with. A later deploy that fails needs them to bring it back, so they stay
+/// exactly as long as the release is active.
+pub fn activate_release(next: vessel.store.ReleaseRow, previous: i64, secrets: str, at: i64) needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.tx_write({ mut tx =>
             if previous > 0i64 && previous != next.id {
-                let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'superseded' WHERE id = ?", [sql.int(previous)]))?
+                let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'superseded', secrets = '' WHERE id = ?", [sql.int(previous)]))?
             }
-            let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'active' WHERE id = ?", [sql.int(next.id)]))?
+            let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'active', secrets = ? WHERE id = ?", [sql.text(secrets.clone()), sql.int(next.id)]))?
             let _ = tx.exec(vessel.store.bound(
                 "UPDATE placements SET active_release = ?, status = 'deployed', updated_at = ? WHERE server = ? AND project = ? AND environment = ? AND workload = ?",
                 [sql.int(next.id), sql.int(at), sql.text(next.server.clone()), sql.text(next.project.clone()), sql.text(next.environment.clone()), sql.text(next.workload.clone())],

@@ -1,0 +1,443 @@
+// vessel.settings - variables and secrets of an environment: storage, encryption with age, and what a release gets.
+//
+// A variable is plain text and part of a release's Compose file, so it rolls back with the release. A secret
+// is stored encrypted and never leaves through the CLI or RPC. It is decrypted right before `docker compose
+// up` and handed over in that process's environment only, so no file on the host ever holds its text.
+namespace vessel.settings;
+
+pub const KEY_PATH: str = "secrets.key"
+pub const RECIPIENT: str = "secrets.recipient"
+/// Prefix in the environment of `docker compose`. Without it a secret named PATH or DOCKER_HOST would
+/// change what Docker itself does.
+pub const PREFIX: str = "VESSEL_SECRET_"
+/// Line of a Compose file that names the secrets it needs.
+pub const NEEDS_LINE: str = "# Secrets from Vessel:"
+pub const MAX_VALUE: u64 = 32768u64
+pub const MAX_NAMES: u64 = 200u64
+
+@derive(std.Json, std.Eq)
+pub struct NamedValue {
+    pub name: str,
+    pub value: str,
+}
+
+/// `workload` "" means every workload of the environment. `dotenv` takes the text of a `.env` file.
+@derive(std.Json, std.Eq)
+pub struct SetRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str = "",
+    pub secret: bool = false,
+    pub values: Vec<vessel.settings.NamedValue> = [],
+    pub dotenv: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UnsetRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str = "",
+    pub names: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+}
+
+/// `value` is always "" for a secret.
+@derive(std.Json, std.Eq, std.Show)
+pub struct SettingView {
+    pub name: str,
+    pub workload: str,
+    pub secret: bool,
+    pub value: str,
+    pub updated_at: i64,
+    pub updated_by: str,
+}
+
+/// A workload whose active release does not have these changes yet.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Redeploy {
+    pub workload: str,
+    pub release: i64,
+    pub names: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListResult {
+    pub settings: Vec<vessel.settings.SettingView>,
+    pub redeploy_needed: Vec<vessel.settings.Redeploy>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChangeResult {
+    pub changed: Vec<str>,
+    pub redeploy_needed: Vec<vessel.settings.Redeploy>,
+    /// Set by the first secret of a server, which creates its key: the one file that has to be backed up elsewhere.
+    pub new_key: str = "",
+}
+
+/// Letters, digits and `_`, not starting with a digit: what every shell and Compose accept.
+pub fn valid_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 128u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let letter: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+        if !letter && !(i > 0u64 && c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+pub fn slice(s: str, from: u64, to: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to { out.push_byte(s.byte(i)) }
+    out.to_str() ?? ""
+}
+
+/// Reads a `.env` file: comments, `export`, quotes, values over several lines. `$NAME` stays as it is.
+/// An error names the line and never its text, which may be a secret.
+pub fn parse_dotenv(text: str) -> Vec<vessel.settings.NamedValue> fails { vessel.err.VError } {
+    let out: Vec<vessel.settings.NamedValue> = []
+    let n: u64 = text.len()
+    let i: u64 = if text.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let line: u64 = 1u64
+    while i < n {
+        let c: u8 = text.byte(i)
+        if c == '\n' { line = line + 1u64; i = i + 1u64; continue }
+        if c == ' ' || c == '\t' || c == '\r' { i = i + 1u64; continue }
+        if c == '#' {
+            while i < n && text.byte(i) != '\n' { i = i + 1u64 }
+            continue
+        }
+        let start: u64 = i
+        while i < n && text.byte(i) != '=' && text.byte(i) != '\n' { i = i + 1u64 }
+        if i >= n || text.byte(i) != '=' { fail vessel.err.VError.BadRequest { message: "line ${line} has no '='" } }
+        let name: str = vessel.settings.slice(text, start, i).trim().clone()
+        if name.starts_with("export ") { name = vessel.settings.slice(name, 7u64, name.len()).trim().clone() }
+        if !vessel.settings.valid_name(name.clone()) { fail vessel.err.VError.BadRequest { message: "line ${line} does not start with a valid name" } }
+        i = i + 1u64
+        while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t') { i = i + 1u64 }
+        let value: std.bytes.Bytes = std.bytes.Bytes.new()
+        let quote: u8 = if i < n && (text.byte(i) == '"' || text.byte(i) == '\'') { text.byte(i) } else { 0u8 }
+        if quote != 0u8 {
+            let first: u64 = line
+            i = i + 1u64
+            while i < n && text.byte(i) != quote {
+                let d: u8 = text.byte(i)
+                if d == '\n' { line = line + 1u64 }
+                if quote == '"' && d == '\\' && i + 1u64 < n {
+                    let e: u8 = text.byte(i + 1u64)
+                    if e == 'n' { value.push_byte('\n') }
+                    else if e == 'r' { value.push_byte('\r') }
+                    else if e == 't' { value.push_byte('\t') }
+                    else if e == '"' || e == '\\' || e == '$' { value.push_byte(e) }
+                    else { value.push_byte(d); value.push_byte(e) }
+                    if e == '\n' { line = line + 1u64 }
+                    i = i + 2u64
+                } else {
+                    value.push_byte(d)
+                    i = i + 1u64
+                }
+            }
+            if i >= n { fail vessel.err.VError.BadRequest { message: "the quote on line ${first} is never closed" } }
+            i = i + 1u64
+            while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\r') { i = i + 1u64 }
+            if i < n && text.byte(i) != '\n' && text.byte(i) != '#' { fail vessel.err.VError.BadRequest { message: "line ${line} has text after the closing quote" } }
+            while i < n && text.byte(i) != '\n' { i = i + 1u64 }
+        } else {
+            let from: u64 = i
+            // A comment needs a space before it: `a#b` is a value.
+            while i < n && text.byte(i) != '\n' && !(text.byte(i) == '#' && (i == from || text.byte(i - 1u64) == ' ' || text.byte(i - 1u64) == '\t')) { i = i + 1u64 }
+            value.push_str(vessel.settings.slice(text, from, i).trim())
+            while i < n && text.byte(i) != '\n' { i = i + 1u64 }
+        }
+        out.push(NamedValue { name, value: value.to_str() ?? "" })
+    }
+    out
+}
+
+priv fn age_failed(what: str, res: vessel.exec.RunResult) -> vessel.err.VError {
+    if res.error.len() > 0u64 { return vessel.err.VError.Execution { message: "cannot run ${what}; install the 'age' package on this server" } }
+    vessel.err.VError.Execution { message: "${what} failed: ${vessel.deploy.clip(res.stderr.trim(), 300u64)}" }
+}
+
+/// The public half of this server's key. The first secret creates the key, and returns its path too. So does
+/// a retry after a crash in between: the user has not heard of the key yet.
+priv fn recipient(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let known: str = vessel.store.get_meta(vessel.settings.RECIPIENT.clone())?
+    let path: str = if known.len() > 0u64 { vessel.store.get_meta(vessel.settings.KEY_PATH.clone())? } else { "${state_dir}/keys/age.key" }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    if known.len() > 0u64 {
+        // Encrypting would still work, but nobody could ever read the result.
+        if !exists { fail vessel.err.VError.Conflict { message: "the key '${path}' is missing; put it back from your backup" } }
+        return (known, "")
+    }
+    if !exists {
+        let made: bool = try { std.sys.Fs.make_dir_all("${state_dir}/keys")?; true } catch { _ => false }
+        if !made { fail vessel.err.VError.Storage { message: "cannot create '${state_dir}/keys'" } }
+        // age-keygen makes the file readable for its owner only and never overwrites one.
+        let made_key: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["age-keygen", "-o", path.clone()], timeout_ns: 15_000_000_000u64 })
+        if !made_key.ok { fail vessel.settings.age_failed("age-keygen", made_key) }
+    }
+    let shown: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["age-keygen", "-y", path.clone()], timeout_ns: 15_000_000_000u64 })
+    let public: str = shown.stdout.trim().clone()
+    if !shown.ok || !public.starts_with("age1") { fail vessel.settings.age_failed("age-keygen", shown) }
+    vessel.store.set_meta(vessel.settings.KEY_PATH.clone(), path.clone())?
+    vessel.store.set_meta(vessel.settings.RECIPIENT.clone(), public.clone())?
+    (public, path)
+}
+
+priv fn encrypt(to: str, value: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["age", "-r", to.clone(), "-a"], stdin: value.clone(), timeout_ns: 15_000_000_000u64 })
+    if !res.ok || !res.stdout.starts_with("-----BEGIN AGE") { fail vessel.settings.age_failed("age", res) }
+    res.stdout.clone()
+}
+
+priv fn require_change(role: str, environment: str) fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "settings.set") {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot change variables or secrets" }
+    }
+    if !vessel.policy.env_allowed(role.clone(), "settings.set", environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot change variables or secrets of '${environment}'" }
+    }
+}
+
+priv fn require_place(server: str, project: str, environment: str, workload: str) needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.model.valid_name(server.clone()) { fail vessel.err.VError.BadRequest { message: "a server is required" } }
+    if !vessel.model.valid_name(project.clone()) { fail vessel.err.VError.BadRequest { message: "a project is required" } }
+    if !vessel.model.valid_name(environment.clone()) { fail vessel.err.VError.BadRequest { message: "environment name '${environment}' is invalid" } }
+    // Before the first `apply` there is nothing to compare an environment with. A workload that was mistyped
+    // would never get its value, so that one is checked.
+    if workload.len() > 0u64 {
+        match vessel.store.get_workload(server.clone(), project.clone(), environment.clone(), workload.clone())? {
+            Option.Some(_) => (),
+            Option.None => fail vessel.err.VError.NotFound { what: "workload '${workload}' in '${server}/${project}/${environment}'" },
+        }
+    }
+}
+
+priv fn joined(names: Vec<str>) -> str {
+    let out: str = ""
+    for n in names { out = if out.len() == 0u64 { n.clone() } else { "${out}, ${n}" } }
+    out
+}
+
+priv fn place_text(server: str, project: str, environment: str, workload: str) -> str {
+    if workload.len() > 0u64 { vessel.deploy.job_target(server, project, environment, workload) } else { "${server}/${project}/${environment}" }
+}
+
+priv fn find(rows: Vec<vessel.store.SettingRow>, workload: str, name: str) -> Option<vessel.store.SettingRow> {
+    for r in rows { if r.workload == workload && r.name == name { return Option.Some(r.clone()) } }
+    Option.None
+}
+
+/// Stores variables or secrets. All of them or none. They reach a container with its next deploy.
+pub fn set(req: vessel.settings.SetRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.settings.ChangeResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.settings.require_change(role.clone(), req.environment.clone())?
+    vessel.settings.require_place(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
+    let values: Vec<vessel.settings.NamedValue> = req.values.clone()
+    if req.dotenv.len() > 0u64 {
+        for v in vessel.settings.parse_dotenv(req.dotenv.clone())? { values.push(v.clone()) }
+    }
+    if values.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "nothing to set" } }
+    if values.len() > vessel.settings.MAX_NAMES { fail vessel.err.VError.BadRequest { message: "at most ${vessel.settings.MAX_NAMES} names at once" } }
+    let rows: Vec<vessel.store.SettingRow> = vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())?
+    let seen: Vec<str> = []
+    for v in values {
+        if !vessel.settings.valid_name(v.name.clone()) { fail vessel.err.VError.BadRequest { message: "name '${vessel.deploy.clip(v.name.clone(), 60u64)}' is invalid; use letters, digits and _" } }
+        if seen.contains(v.name.clone()) { fail vessel.err.VError.BadRequest { message: "'${v.name}' is given twice" } }
+        seen.push(v.name.clone())
+        if v.value.len() > vessel.settings.MAX_VALUE { fail vessel.err.VError.BadRequest { message: "the value of '${v.name}' is longer than ${vessel.settings.MAX_VALUE} bytes" } }
+        if v.value.contains("\u{0}") { fail vessel.err.VError.BadRequest { message: "the value of '${v.name}' contains a zero byte" } }
+        if req.secret && v.value.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "secret '${v.name}' is empty" } }
+        match vessel.settings.find(rows.clone(), req.workload.clone(), v.name.clone()) {
+            // Else a slip would put the new value in the open, in the list and in Compose files.
+            Option.Some(r) => { if r.secret == 1i64 && r.deleted == 0i64 && !req.secret { fail vessel.err.VError.Conflict { message: "'${v.name}' is a secret; unset it first to make it a variable" } } }
+            Option.None => (),
+        }
+    }
+    let new_key: str = ""
+    let to: str = ""
+    if req.secret {
+        let (public, path) = vessel.settings.recipient(state_dir, run)?
+        to = public
+        new_key = path
+    }
+    let at: i64 = vessel.store.now_ns()
+    let next: Vec<vessel.store.SettingRow> = []
+    let changed: Vec<str> = []
+    for v in values {
+        let same: bool = !req.secret && match vessel.settings.find(rows.clone(), req.workload.clone(), v.name.clone()) {
+            Option.Some(r) => r.secret == 0i64 && r.deleted == 0i64 && r.value == v.value,
+            Option.None => false,
+        }
+        if !same {
+            changed.push(v.name.clone())
+            next.push(vessel.store.SettingRow {
+                workload: req.workload.clone(),
+                name: v.name.clone(),
+                secret: if req.secret { 1i64 } else { 0i64 },
+                value: if req.secret { vessel.settings.encrypt(to.clone(), v.value.clone(), run)? } else { v.value.clone() },
+                deleted: 0i64,
+                updated_at: at,
+                updated_by: principal.clone(),
+            })
+        }
+    }
+    if next.len() > 0u64 {
+        vessel.store.put_settings(req.server.clone(), req.project.clone(), req.environment.clone(), next)?
+        let what: str = if req.secret { "secrets" } else { "variables" }
+        vessel.store.insert_event(at, principal, role, "settings.set", vessel.settings.place_text(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone()), "ok", "${what}: ${vessel.settings.joined(changed.clone())}")?
+    }
+    ChangeResult { changed, redeploy_needed: vessel.settings.redeploy_needed(req.server.clone(), req.project.clone(), req.environment.clone())?, new_key }
+}
+
+pub fn unset(req: vessel.settings.UnsetRequest, principal: str, role: str) -> vessel.settings.ChangeResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.settings.require_change(role.clone(), req.environment.clone())?
+    vessel.settings.require_place(req.server.clone(), req.project.clone(), req.environment.clone(), "")?
+    if req.names.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "nothing to unset" } }
+    let rows: Vec<vessel.store.SettingRow> = vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())?
+    let at: i64 = vessel.store.now_ns()
+    let next: Vec<vessel.store.SettingRow> = []
+    for name in req.names.clone() {
+        match vessel.settings.find(rows.clone(), req.workload.clone(), name.clone()) {
+            Option.Some(r) => {
+                if r.deleted == 1i64 { fail vessel.err.VError.NotFound { what: "'${name}'" } }
+                // The row stays, without its value, so that `redeploy_needed` can tell what changed.
+                next.push(vessel.store.SettingRow { workload: r.workload.clone(), name: r.name.clone(), secret: r.secret, value: "", deleted: 1i64, updated_at: at, updated_by: principal.clone() })
+            }
+            Option.None => fail vessel.err.VError.NotFound { what: "'${vessel.deploy.clip(name.clone(), 60u64)}'" },
+        }
+    }
+    vessel.store.put_settings(req.server.clone(), req.project.clone(), req.environment.clone(), next)?
+    vessel.store.insert_event(at, principal, role, "settings.unset", vessel.settings.place_text(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone()), "ok", vessel.settings.joined(req.names.clone()))?
+    ChangeResult { changed: req.names.clone(), redeploy_needed: vessel.settings.redeploy_needed(req.server.clone(), req.project.clone(), req.environment.clone())? }
+}
+
+pub fn list(req: vessel.settings.ListRequest, role: str) -> vessel.settings.ListResult needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "settings.list") {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read variables" }
+    }
+    vessel.settings.require_place(req.server.clone(), req.project.clone(), req.environment.clone(), "")?
+    let settings: Vec<vessel.settings.SettingView> = []
+    for r in vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())? {
+        if r.deleted == 0i64 {
+            settings.push(SettingView { name: r.name.clone(), workload: r.workload.clone(), secret: r.secret == 1i64, value: if r.secret == 1i64 { "" } else { r.value.clone() }, updated_at: r.updated_at, updated_by: r.updated_by.clone() })
+        }
+    }
+    ListResult { settings, redeploy_needed: vessel.settings.redeploy_needed(req.server.clone(), req.project.clone(), req.environment.clone())? }
+}
+
+/// Live values for one workload. Its own value wins over the environment's.
+pub fn effective(rows: Vec<vessel.store.SettingRow>, workload: str) -> Vec<vessel.store.SettingRow> {
+    let out: Vec<vessel.store.SettingRow> = []
+    for r in rows { if r.deleted == 0i64 && r.workload == workload { out.push(r.clone()) } }
+    let own: Vec<vessel.store.SettingRow> = out.clone()
+    for r in rows {
+        if r.deleted == 0i64 && r.workload.len() == 0u64 && vessel.settings.find(own.clone(), workload.clone(), r.name.clone()) is Option.None { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn value_of(values: Vec<vessel.settings.NamedValue>, name: str) -> str {
+    for v in values { if v.name == name { return v.value.clone() } }
+    ""
+}
+
+/// The encrypted secrets that an active release started with.
+pub fn started_with(release: i64) -> Vec<vessel.settings.NamedValue> needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.release_secrets(release)?
+    if text.len() == 0u64 { return [] }
+    match vessel.model.decode_json<Vec<vessel.settings.NamedValue>>(text) { Result.Ok(v) => v, Result.Err(e) => fail e }
+}
+
+/// Active releases that miss a change. Variables count from when the release was made, because a rollback
+/// brings back its own. Secrets are compared with what it started with: an old release may not even ask
+/// for a newer one.
+pub fn redeploy_needed(server: str, project: str, environment: str) -> Vec<vessel.settings.Redeploy> needs { sql.Db } fails { vessel.err.VError } {
+    let rows: Vec<vessel.store.SettingRow> = vessel.store.list_settings(server.clone(), project.clone(), environment.clone())?
+    let out: Vec<vessel.settings.Redeploy> = []
+    for p in vessel.store.list_placements(server.clone())? {
+        if p.project == project && p.environment == environment && p.active_release > 0i64 {
+            match vessel.store.get_release(p.active_release)? {
+                Option.Some(rel) => {
+                    let names: Vec<str> = []
+                    let live: Vec<vessel.settings.NamedValue> = []
+                    for r in vessel.settings.effective(rows.clone(), p.workload.clone()) { if r.secret == 1i64 { live.push(NamedValue { name: r.name.clone(), value: r.value.clone() }) } }
+                    let had: Vec<vessel.settings.NamedValue> = vessel.settings.started_with(rel.id)?
+                    for s in live { if vessel.settings.value_of(had.clone(), s.name.clone()) != s.value { names.push(s.name.clone()) } }
+                    for s in had { if vessel.settings.value_of(live.clone(), s.name.clone()) == "" { names.push(s.name.clone()) } }
+                    for r in rows {
+                        let own: bool = r.workload == p.workload
+                        let hidden: bool = !own && match vessel.settings.find(rows.clone(), p.workload.clone(), r.name.clone()) { Option.Some(o) => o.deleted == 0i64, Option.None => false }
+                        if r.secret == 0i64 && (own || r.workload.len() == 0u64) && !hidden && r.updated_at > rel.created_at && !names.contains(r.name.clone()) { names.push(r.name.clone()) }
+                    }
+                    if names.len() > 0u64 { out.push(Redeploy { workload: p.workload.clone(), release: rel.id, names }) }
+                }
+                Option.None => (),
+            }
+        }
+    }
+    out
+}
+
+/// Names on the `NEEDS_LINE` of a release's Compose file.
+priv fn needed_by(compose_path: str) -> Vec<str> needs { std.sys.Fs } fails { vessel.err.VError } {
+    let text: str = try { std.sys.Fs.read_text(compose_path.clone())? } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${compose_path}'" } }
+    let names: Vec<str> = []
+    for line in text.split("\n") {
+        if line.starts_with(vessel.settings.NEEDS_LINE.clone()) {
+            for name in line.replace(vessel.settings.NEEDS_LINE.clone(), "").split(" ") {
+                if name.trim().len() > 0u64 { names.push(name.trim().clone()) }
+            }
+            return names
+        }
+    }
+    names
+}
+
+/// Today's encrypted values of the secrets that a release needs.
+pub fn needed_now(rel: vessel.store.ReleaseRow) -> Vec<vessel.settings.NamedValue> needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let names: Vec<str> = vessel.settings.needed_by(rel.compose_path.clone())?
+    let out: Vec<vessel.settings.NamedValue> = []
+    if names.len() == 0u64 { return out }
+    let rows: Vec<vessel.store.SettingRow> = vessel.settings.effective(vessel.store.list_settings(rel.server.clone(), rel.project.clone(), rel.environment.clone())?, rel.workload.clone())
+    for name in names {
+        let sealed: str = ""
+        for r in rows { if r.name == name && r.secret == 1i64 { sealed = r.value.clone() } }
+        if sealed.len() == 0u64 { fail vessel.err.VError.Conflict { message: "release ${rel.id} needs the secret '${name}', which was removed; set it again or deploy a new release" } }
+        out.push(NamedValue { name: name.clone(), value: sealed })
+    }
+    out
+}
+
+/// Decrypts secrets for a start.
+pub fn unlock(sealed: Vec<vessel.settings.NamedValue>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<vessel.settings.NamedValue> needs { sql.Db } fails { vessel.err.VError } {
+    let out: Vec<vessel.settings.NamedValue> = []
+    if sealed.len() == 0u64 { return out }
+    let key: str = vessel.store.get_meta(vessel.settings.KEY_PATH.clone())?
+    for s in sealed {
+        let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["age", "-d", "-i", key.clone()], stdin: s.value.clone(), timeout_ns: 15_000_000_000u64 })
+        if !res.ok { fail vessel.err.VError.Execution { message: "cannot decrypt '${s.name}' with '${key}': ${vessel.err.detail(vessel.settings.age_failed("age", res)).message}" } }
+        out.push(NamedValue { name: s.name.clone(), value: res.stdout.clone() })
+    }
+    out
+}
+
+/// The environment entries for `docker compose up`.
+pub fn entries(values: Vec<vessel.settings.NamedValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values { out.push("${vessel.settings.PREFIX}${v.name}=${v.value}") }
+    out
+}
+
+pub fn redact(text: str, values: Vec<vessel.settings.NamedValue>) -> str {
+    let out: str = text.clone()
+    for v in values { out = vessel.deploy.redact_text(out.clone(), v.value.clone()) }
+    out
+}

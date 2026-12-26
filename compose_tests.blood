@@ -126,3 +126,22 @@ test "env names and the readiness timeout are checked" {
     assert text.contains("env name '1BAD: x' is invalid")
     assert text.contains("readiness_timeout must be at most 900")
 }
+
+test "one environment block: what is set with Vessel replaces the manifest's value" {
+    let p = base_params()
+    p.workload = vessel.model.WorkloadSpec {
+        name: "api",
+        image: "img",
+        env: [
+            vessel.model.EnvVar { name: "LEVEL", value: "manifest" },
+            vessel.model.EnvVar { name: "TOKEN", value: "manifest" },
+            vessel.model.EnvVar { name: "KEPT", value: "yes" },
+        ],
+    }
+    p.variables = [vessel.settings.NamedValue { name: "LEVEL", value: "set" }]
+    p.secret_names = ["TOKEN"]
+    let text = vessel.compose.render(p)
+    assert text.split("    environment:\n").len() == 2u64
+    assert text.contains("    environment:\n      KEPT: \"yes\"\n      LEVEL: \"set\"\n      TOKEN: ")
+    assert !text.contains("manifest\"")
+}

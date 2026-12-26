@@ -165,6 +165,7 @@ pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_conf
                                     state_dir.clone(),
                                     submit,
                                     { op => vessel.edge.cloudflare_op(op, cloudflare_config.clone(), { spec => vessel.exec.live_run(spec) }) },
+                                    { spec => vessel.exec.live_run(spec) },
                                 )
                             } else if provider.len() == 0u64 || provider == "memory" {
                                 vessel.rpc.handle(
@@ -173,6 +174,7 @@ pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_conf
                                     state_dir.clone(),
                                     submit,
                                     { op => vessel.edge.memory_provider(op) },
+                                    { spec => vessel.exec.live_run(spec) },
                                 )
                             } else {
                                 let _ = vessel.daemon.write_error(fd, req_id.clone(), vessel.err.VError.BadRequest { message: "unknown provider '${provider}' (use memory or cloudflare)" })
@@ -191,7 +193,7 @@ pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_conf
 
 /// Runs queued jobs one after the other until the queue closes. The worker has its own database
 /// connection, so the accept loop keeps answering while an image is pulled.
-priv fn work_loop(db_path: str, queue: std.sync.Channel<vessel.deploy.JobWork>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn work_loop(db_path: str, queue: std.sync.Channel<vessel.deploy.JobWork>, base: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let open: bool = true
     while open {
         let next: Option<vessel.deploy.JobWork> = try { Option.Some(queue.recv()?) } catch { _ => Option.None }
@@ -201,7 +203,7 @@ priv fn work_loop(db_path: str, queue: std.sync.Channel<vessel.deploy.JobWork>) 
                 let ran: bool = try {
                     provide { sql.sqlite.Open(db_path.clone(), .{}) } {
                         vessel.store.make_durable()?
-                        vessel.deploy.execute(work, { spec => vessel.exec.live_run(spec) })?
+                        vessel.deploy.execute(work, { spec => vessel.exec.live_run_in(base, spec) })?
                     }
                     true
                 } catch {
@@ -232,11 +234,12 @@ priv fn accept_loop(listener: std.os.Fd, state_dir: str, provider: str, cloudfla
     }
 }
 
-pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, cloudflare_config: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.tasks.Tasks } fails { vessel.err.VError } {
+pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, cloudflare_config: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.tasks.Tasks } fails { vessel.err.VError } {
     if !(std.os.target() is .Linux | .MacOs) {
         fail vessel.err.VError.Unsupported { message: "daemon socket mode requires Linux or macOS" }
     }
-    let _ = vessel.deploy.recover_interrupted({ spec => vessel.exec.live_run(spec) })?
+    let base: Vec<str> = vessel.exec.base_env()
+    let _ = vessel.deploy.recover_interrupted({ spec => vessel.exec.live_run_in(base, spec) })?
     let exists: bool = try {
         std.sys.Fs.exists(socket_path.clone())?
     } catch {
@@ -262,7 +265,7 @@ pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, clou
     let queue: std.sync.Channel<vessel.deploy.JobWork> = std.sync.Channel.new<vessel.deploy.JobWork>(0u64)
     defer queue.release()
     scope {
-        let worker = fork { vessel.daemon.work_loop(db_path.clone(), queue) }
+        let worker = fork { vessel.daemon.work_loop(db_path.clone(), queue, base.clone()) }
         vessel.daemon.accept_loop(listener, state_dir, provider, cloudflare_config, queue)
         queue.close()
         worker.join_ok()
