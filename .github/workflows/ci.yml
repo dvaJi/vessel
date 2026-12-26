@@ -73,6 +73,9 @@ jobs:
       - name: "Integration test: sshd forced-command identity path"
         run: sudo bash scripts/e2e-sshd.sh dist/vessel
 
+      - name: "Integration test: panel with two servers (real Docker, real sshd)"
+        run: timeout 300 python3 scripts/e2e-panel.py dist/vessel
+
       - name: Keep the binary for the app tests
         uses: actions/upload-artifact@v4
         with:

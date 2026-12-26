@@ -1,6 +1,6 @@
 # Deployment and releases
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This page covers host prerequisites, building/releasing the binary and container image, the GitHub Actions workflows, the server-side wiring recipe, the Cloudflare edge provider, secrets/backup operations and the ingress/proxy decision. It also states the current automation boundaries so you know what is tested today versus what remains a recipe.
 
@@ -91,7 +91,7 @@ gh release create v0.1.0 dist/*.tar.gz dist/SHA256SUMS.txt --title "Vessel v0.1.
 `Dockerfile` is a multi-stage build:
 
 - **build:** `ubuntu:24.04` + `ca-certificates clang curl git lld`; downloads the pinned Blood archive for `TARGETARCH` (`amd64` → `x86_64`, `arm64` → `arm64`) and verifies its SHA-256 before extracting; copies the source; runs `blood pkg lock && blood pkg fetch && blood check && blood build vessel.main -o /out/vessel` (the relock step handles the platform-specific `bsqlite` hash).
-- **runtime:** `ubuntu:24.04` + `ca-certificates curl` (needed for readiness probes), a non-root `vessel` system user (`/var/lib/vessel` home), the binary at `/usr/local/bin/vessel`, OCI labels (`title`, `description`, `version`), `USER vessel`, `WORKDIR /var/lib/vessel`, `ENTRYPOINT ["vessel"]`.
+- **runtime:** `ubuntu:24.04` + `age ca-certificates curl openssh-client`, a non-root `vessel` system user (`/var/lib/vessel` home), the binary at `/usr/local/bin/vessel`, OCI labels (`title`, `description`, `version`), `USER vessel`, `WORKDIR /var/lib/vessel`, `ENTRYPOINT ["vessel"]`.
 
 ```sh
 docker build -t vessel:local .

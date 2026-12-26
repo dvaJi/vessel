@@ -1,0 +1,462 @@
+// vessel.panel - the web panel: one page for several servers, with people who sign in.
+//
+// It is a client of each server's daemon, like `vessel rpc`: it has no Docker and no control database.
+// It tells the daemon who is asking, and the daemon applies that person's role. What the panel decides
+// itself is who somebody is, and that production needs a typed confirmation.
+namespace vessel.panel;
+
+pub const DEFAULT_PORT: i64 = 7781i64
+pub const DEFAULT_DIR: str = ".vessel/panel"
+pub const MAX_BODY: u64 = 131_072u64
+const WORKERS: u64 = 32u64
+/// How many requests may wait for one server, so that a silent one leaves workers for everybody else.
+const PER_SERVER: u64 = 4u64
+
+const R_INDEX: u32 = 0u32
+const R_CSS: u32 = 1u32
+const R_JS: u32 = 2u32
+const R_API: u32 = 3u32
+
+@derive(std.Eq)
+pub struct Config {
+    pub dir: str,
+    pub socket: str,
+    pub port: i64 = DEFAULT_PORT,
+    /// `https://panel.example.com`, or "" when the panel is only reached as 127.0.0.1.
+    pub public_url: str = "",
+    pub access: vessel.panel.auth.Access = vessel.panel.auth.Access {},
+}
+
+@derive(std.Eq)
+/// What a request to `/api/ACTION` brings along.
+pub struct Asked {
+    pub action: str,
+    pub host: str = "",
+    pub origin: str = "",
+    pub token: str = "",
+    /// Header `Cf-Access-Jwt-Assertion`.
+    pub jwt: str = "",
+    /// It has a header that only a proxy sets.
+    pub proxied: bool = false,
+    pub body: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct Answer {
+    pub status: u16,
+    pub body: str,
+}
+
+@derive(std.Json)
+struct Hello { access: bool }
+@derive(std.Json)
+struct Login { name: str = "", password: str = "" }
+@derive(std.Json)
+struct Accept { link: str = "", password: str = "" }
+@derive(std.Json)
+struct Token { token: str }
+@derive(std.Json)
+struct Done { ok: bool = true }
+@derive(std.Json)
+struct ServerName { name: str, local: bool }
+@derive(std.Json)
+struct Me { name: str, role: str, servers: Vec<ServerName>, zones: Vec<str> }
+@derive(std.Json)
+struct Call { server: str = "", op: str = "", payload: str = "", confirm: str = "" }
+/// The part of a deploy, rollback or restart that decides whether it needs a confirmation. The defaults
+/// are the daemon's.
+@derive(std.Json)
+struct Scope { environment: str = "production", workload: str = "", dry_run: bool = false }
+@derive(std.Json)
+struct PlanRequest { server: str = "", manifest: vessel.model.Manifest }
+@derive(std.Json)
+struct NewServer { name: str = "", host: str = "", port: i64 = 22i64, user: str = "", host_key: str = "", cloudflared: bool = false, arch: str = "amd64", tunnel_id: str = "" }
+@derive(std.Json)
+struct ServersPage { servers: Vec<vessel.panel.store.ServerRow>, zones: Vec<vessel.panel.store.ZoneRow>, authorized_line: str }
+@derive(std.Json)
+struct Named { name: str = "" }
+@derive(std.Json)
+struct Checked { problem: str }
+@derive(std.Json)
+struct Person { name: str = "", role: str = "", email: str = "" }
+@derive(std.Json)
+struct PersonView { name: str, role: str, email: str, has_password: bool, link_open: bool, sessions: i64 }
+@derive(std.Json)
+struct People { people: Vec<PersonView> }
+@derive(std.Json)
+struct Link { link: str }
+@derive(std.Json)
+struct Page { before_id: i64 = 0i64 }
+@derive(std.Json)
+struct Events { events: Vec<vessel.panel.store.EventRow> }
+
+priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart audit.list "
+
+/// The host part of the public address, or "".
+pub fn public_host(cfg: vessel.panel.Config) -> str { cfg.public_url.replace("https://", "") }
+
+/// Where a link for a password leads. Passwords do not work behind Access, so there it is this machine.
+pub fn link_base(cfg: vessel.panel.Config) -> str {
+    if cfg.public_url.len() > 0u64 && !vessel.panel.auth.on(cfg.access.clone()) { cfg.public_url.clone() } else { "http://127.0.0.1:${cfg.port}" }
+}
+
+pub fn valid_public_url(s: str) -> bool {
+    s.starts_with("https://") && vessel.model.valid_hostname(s.replace("https://", "")) && "https://${s.replace("https://", "")}" == s
+}
+
+priv fn decoded<T: std.Json>(body: str) -> T fails { vessel.err.VError } {
+    match vessel.model.decode_json<T>(if body.len() == 0u64 { "{}" } else { body.clone() }) { Result.Ok(v) => v, Result.Err(e) => fail e }
+}
+
+priv fn status_of(code: str) -> u16 {
+    if code == "bad_request" { return 400u16 }
+    if code == "forbidden" { return 403u16 }
+    if code == "not_found" { return 404u16 }
+    if code == "conflict" { return 409u16 }
+    if code == "storage" { return 500u16 }
+    502u16
+}
+
+priv fn refused(status: u16, code: str, message: str) -> vessel.panel.Answer {
+    vessel.panel.Answer { status, body: std.json.encode(vessel.err.ErrorInfo { code: code.clone(), message: message.clone() }) }
+}
+
+/// Answers one request to `/api/ACTION`.
+pub fn respond(cfg: vessel.panel.Config, q: vessel.panel.Asked, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.panel.Answer needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } {
+    let outcome: Result<vessel.panel.Answer, vessel.err.VError> = try { Result.Ok(vessel.panel.checked(cfg, q, run)?) } catch { e => Result.Err(e) }
+    match outcome {
+        Result.Ok(a) => a,
+        Result.Err(e) => {
+            let info = vessel.err.detail(e.clone())
+            vessel.panel.refused(vessel.panel.status_of(info.code.clone()), info.code.clone(), info.message.clone())
+        }
+    }
+}
+
+priv fn checked(cfg: vessel.panel.Config, q: vessel.panel.Asked, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.panel.Answer needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { vessel.err.VError } {
+    let public: bool = cfg.public_url.len() > 0u64 && q.host == vessel.panel.public_host(cfg.clone())
+    if !public {
+        if !vessel.ui.host_allowed(q.host.clone(), cfg.port) { return vessel.panel.refused(421u16, "bad_host", "this panel does not answer under this name; start it with --public-url to give it one") }
+        // Somebody put a proxy in front without saying so. Strangers would look like this machine.
+        if q.proxied { return vessel.panel.refused(403u16, "proxied", "this panel is behind a proxy; start it with --public-url and the address that people use") }
+    }
+    let own: str = if public { cfg.public_url.clone() } else { "http://${q.host}" }
+    if q.origin.len() > 0u64 && q.origin != own { return vessel.panel.refused(403u16, "bad_origin", "this request comes from another page") }
+
+    // With Access every request from outside has to carry its token, so a second way in to the same
+    // tunnel without Access leads nowhere.
+    let gate: bool = public && vessel.panel.auth.on(cfg.access.clone())
+    if q.action == "hello" { return vessel.panel.Answer { status: 200u16, body: std.json.encode(Hello { access: gate }) } }
+    let vouched: Option<vessel.panel.store.PersonRow> = if gate { Option.Some(vessel.panel.auth.access_person(q.jwt.clone(), cfg.access.clone(), run)?) } else { Option.None }
+    if q.action == "access" {
+        let p = match vouched { Option.Some(p) => p, Option.None => fail vessel.err.VError.BadRequest { message: "Cloudflare Access is not in front of this address" } }
+        vessel.panel.store.note(vessel.store.now_ns(), p.name.clone(), "sign-in", "Cloudflare Access", "ok")?
+        return vessel.panel.Answer { status: 200u16, body: std.json.encode(Token { token: vessel.panel.auth.start_session(p.name.clone())? }) }
+    }
+    if q.action == "login" || q.action == "accept" {
+        if gate { fail vessel.err.VError.BadRequest { message: "this address uses Cloudflare Access; passwords work on 127.0.0.1 only" } }
+        let token: str = if q.action == "login" {
+            let l = vessel.panel.decoded<Login>(q.body.clone())?
+            vessel.panel.auth.login(l.name.clone(), l.password.clone())?
+        } else {
+            let a = vessel.panel.decoded<Accept>(q.body.clone())?
+            vessel.panel.auth.accept(a.link.clone(), a.password.clone())?
+        }
+        return vessel.panel.Answer { status: 200u16, body: std.json.encode(Token { token }) }
+    }
+
+    let me: vessel.panel.store.PersonRow = match vessel.panel.auth.person_of(q.token.clone())? {
+        Option.Some(p) => p,
+        Option.None => return vessel.panel.refused(401u16, "signed_out", "sign in first"),
+    }
+    match vouched {
+        Option.Some(v) => if v.name != me.name { return vessel.panel.refused(401u16, "signed_out", "Cloudflare Access knows you as somebody else now") },
+        Option.None => (),
+    }
+    vessel.panel.Answer { status: 200u16, body: vessel.panel.act(cfg, me, q.action.clone(), q.body.clone(), q.token.clone(), run)? }
+}
+
+priv fn require_server(name: str) -> vessel.panel.store.ServerRow needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.panel.store.server(name.clone())? { Option.Some(s) => s, Option.None => fail vessel.err.VError.NotFound { what: "server '${name}'" } }
+}
+
+/// Asks a server's daemon in the name of a person.
+priv fn ask(cfg: vessel.panel.Config, s: vessel.panel.store.ServerRow, me: vessel.panel.store.PersonRow, op: str, payload: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    let line: str = std.json.encode(vessel.rpc.Request { id: "panel", op: op.clone(), payload: payload.clone(), actor: me.name.clone(), actor_role: me.role.clone() })
+    if line.len() >= vessel.rpc.MAX_FRAME_BYTES { fail vessel.err.VError.BadRequest { message: "this is more than a server takes at once (64 KiB)" } }
+    let timeout: u64 = if op == "apply" { vessel.panel.ssh.APPLY_TIMEOUT_NS } else { vessel.panel.ssh.TIMEOUT_NS }
+    let reply: str = vessel.panel.ssh.ask(cfg.dir.clone(), cfg.socket.clone(), s.clone(), line, timeout, run)?
+    let r: vessel.rpc.Response = match vessel.model.decode_json<vessel.rpc.Response>(reply) {
+        Result.Ok(r) => r,
+        Result.Err(_) => fail vessel.err.VError.Execution { message: "'${s.name}' gave no answer from a Vessel daemon" },
+    }
+    if r.ok { return r.result.clone() }
+    let m: str = r.error_message.clone()
+    if r.error_code == "bad_request" { fail vessel.err.VError.BadRequest { message: m } }
+    if r.error_code == "forbidden" { fail vessel.err.VError.Forbidden { message: m } }
+    if r.error_code == "not_found" { fail vessel.err.VError.NotFound { what: m } }
+    if r.error_code == "conflict" { fail vessel.err.VError.Conflict { message: m } }
+    fail vessel.err.VError.Execution { message: m }
+}
+
+/// The inventory for a plan. What the server already knows about itself stays as it is, because a plan
+/// writes it back.
+priv fn inventory(cfg: vessel.panel.Config, s: vessel.panel.store.ServerRow, me: vessel.panel.store.PersonRow, destination: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.model.Inventory needs { sql.Db, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    let known = vessel.panel.decoded<vessel.rpc.ServersResult>(vessel.panel.ask(cfg, s.clone(), me, "servers.list", "", run)?)?
+    let spec = vessel.model.ServerSpec { alias: destination.clone(), ssh: if s.host.len() > 0u64 { s.host.clone() } else { "localhost" }, arch: s.arch.clone(), tunnel_id: s.tunnel_id.clone() }
+    for k in known.servers { if k.alias == destination { spec.ssh = k.ssh.clone(); spec.arch = k.arch.clone() } }
+    let zones: Vec<vessel.model.ZoneSpec> = []
+    for z in vessel.panel.store.zones()? { zones.push(vessel.model.ZoneSpec { name: z.name.clone(), account: z.account.clone(), zone_id: z.zone_id.clone() }) }
+    vessel.model.Inventory { servers: [spec], zones }
+}
+
+priv fn row_of(n: NewServer) -> vessel.panel.store.ServerRow fails { vessel.err.VError } {
+    if !vessel.model.valid_name(n.name.clone()) { fail vessel.err.VError.BadRequest { message: "a server needs a name of lowercase letters, digits, '-' or '_'" } }
+    if n.host.len() > 0u64 {
+        if !vessel.panel.ssh.valid_host(n.host.clone()) { fail vessel.err.VError.BadRequest { message: "'${n.host}' is not a host name or IPv4 address" } }
+        if !vessel.panel.ssh.valid_user(n.user.clone()) { fail vessel.err.VError.BadRequest { message: "'${n.user}' is not a user name" } }
+        if n.port < 1i64 || n.port > 65535i64 { fail vessel.err.VError.BadRequest { message: "the port must be 1..65535" } }
+    }
+    if !vessel.model.valid_arch(n.arch.clone()) { fail vessel.err.VError.BadRequest { message: "the architecture must be amd64 or arm64" } }
+    if n.tunnel_id.len() > 0u64 && !vessel.edge.valid_cf_id(n.tunnel_id.clone()) { fail vessel.err.VError.BadRequest { message: "this is not the id of a Cloudflare tunnel" } }
+    vessel.panel.store.ServerRow { name: n.name.clone(), host: n.host.clone(), port: n.port, user: n.user.clone(), host_key: n.host_key.clone(), cloudflared: if n.cloudflared { 1i64 } else { 0i64 }, arch: n.arch.clone(), tunnel_id: n.tunnel_id.clone() }
+}
+
+pub fn link_url(cfg_url: str, secret: str) -> str { "${cfg_url}/#link=${secret}" }
+
+/// Everything that a signed-in person can do. Returns the JSON of the reply.
+priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: str, body: str, token: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } fails { vessel.err.VError } {
+    let done: str = std.json.encode(Done {})
+    if action == "logout" {
+        vessel.panel.auth.end_session(token)?
+        return done
+    }
+    if action == "me" {
+        let servers: Vec<ServerName> = []
+        for s in vessel.panel.store.servers()? { servers.push(ServerName { name: s.name.clone(), local: s.host.len() == 0u64 }) }
+        let zones: Vec<str> = []
+        for z in vessel.panel.store.zones()? { zones.push(z.name.clone()) }
+        return std.json.encode(Me { name: me.name.clone(), role: me.role.clone(), servers, zones })
+    }
+    if action == "call" {
+        let c = vessel.panel.decoded<Call>(body)?
+        if c.op.contains(" ") || !OPS.contains(" ${c.op} ") { fail vessel.err.VError.BadRequest { message: "the panel does not pass on '${c.op}'" } }
+        if c.op == "deploy" || c.op == "rollback" || c.op == "app.restart" {
+            let scope = vessel.panel.decoded<Scope>(c.payload.clone())?
+            if scope.environment == "production" && !(c.op == "rollback" && scope.dry_run) && (scope.workload.len() == 0u64 || c.confirm != scope.workload) {
+                fail vessel.err.VError.BadRequest { message: "this changes production: type the name of the app to confirm" }
+            }
+        }
+        return vessel.panel.ask(cfg, vessel.panel.require_server(c.server.clone())?, me, c.op.clone(), c.payload.clone(), run)?
+    }
+    if action == "apps" { return std.json.encode(vessel.apps.AppList { apps: vessel.apps.catalog() }) }
+    if action == "app.new" { return std.json.encode(vessel.apps.create(vessel.panel.decoded<vessel.apps.NewApp>(body)?)?) }
+    if action == "plan" {
+        let p = vessel.panel.decoded<PlanRequest>(body)?
+        let s = vessel.panel.require_server(p.server.clone())?
+        let inv = vessel.panel.inventory(cfg.clone(), s.clone(), me.clone(), p.manifest.destination.clone(), run)?
+        return vessel.panel.ask(cfg, s, me, "plan.create", std.json.encode(vessel.plan.CreatePlanRequest { manifest: p.manifest.clone(), inventory: inv }), run)?
+    }
+
+    // The rest changes the panel itself.
+    if me.role != vessel.policy.ROLE_ADMINISTRATOR { fail vessel.err.VError.Forbidden { message: "only administrators manage the panel" } }
+    let now: i64 = vessel.store.now_ns()
+    if action == "servers" {
+        // Without ssh-keygen there is no key; the page says so.
+        let key: str = "${vessel.panel.ssh.key_path(cfg.dir.clone())}.pub"
+        let have: bool = try { std.sys.Fs.exists(key.clone())? } catch { _ => false }
+        let line: str = if have {
+            vessel.panel.ssh.authorized_line(try { std.sys.Fs.read_text(key.clone())? } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${key}'" } })
+        } else { "" }
+        return std.json.encode(ServersPage { servers: vessel.panel.store.servers()?, zones: vessel.panel.store.zones()?, authorized_line: line })
+    }
+    if action == "server.scan" {
+        let s = vessel.panel.row_of(vessel.panel.decoded<NewServer>(body)?)?
+        if s.host.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "a host is required" } }
+        return std.json.encode(vessel.panel.ssh.scan(cfg.dir.clone(), s, run)?)
+    }
+    if action == "server.add" {
+        let s = vessel.panel.row_of(vessel.panel.decoded<NewServer>(body)?)?
+        if s.host.len() > 0u64 && !vessel.panel.ssh.valid_host_key(s.host_key.clone()) { fail vessel.err.VError.BadRequest { message: "the host key has to be confirmed first" } }
+        if vessel.panel.store.server(s.name.clone())?.is_some() { fail vessel.err.VError.Conflict { message: "there is a server '${s.name}' already" } }
+        for other in vessel.panel.store.servers()? { if other.host == s.host && other.port == s.port { fail vessel.err.VError.Conflict { message: "'${other.name}' is the same machine" } } }
+        vessel.panel.ssh.pin(cfg.dir.clone(), s.clone())?
+        let problem: str = vessel.panel.ssh.problem_with(cfg.dir.clone(), cfg.socket.clone(), s.clone(), run)
+        vessel.panel.store.note(now, me.name.clone(), "server.add", s.name.clone(), if problem.len() == 0u64 { "ok" } else { "failed" })?
+        if problem.len() > 0u64 { fail vessel.err.VError.Conflict { message: problem } }
+        vessel.panel.store.add_server(s)?
+        return done
+    }
+    if action == "server.check" {
+        let s = vessel.panel.require_server(vessel.panel.decoded<Named>(body)?.name.clone())?
+        return std.json.encode(Checked { problem: vessel.panel.ssh.problem_with(cfg.dir.clone(), cfg.socket.clone(), s, run) })
+    }
+    if action == "server.remove" {
+        let s = vessel.panel.require_server(vessel.panel.decoded<Named>(body)?.name.clone())?
+        let _ = vessel.panel.store.change("DELETE FROM servers WHERE name = ?", [sql.text(s.name.clone())])?
+        let _ = try { std.sys.Fs.remove(vessel.panel.ssh.known_path(cfg.dir.clone(), s.name.clone()))?; true } catch { _ => false }
+        vessel.panel.store.note(now, me.name.clone(), "server.remove", s.name.clone(), "ok")?
+        return done
+    }
+    if action == "zone.set" {
+        let z = vessel.panel.decoded<vessel.panel.store.ZoneRow>(body)?
+        if !vessel.model.valid_hostname(z.name.clone()) { fail vessel.err.VError.BadRequest { message: "'${z.name}' is not a domain" } }
+        for id in [z.account.clone(), z.zone_id.clone()] { if id.len() > 0u64 && !vessel.edge.valid_cf_id(id.clone()) { fail vessel.err.VError.BadRequest { message: "'${id}' is not an id of Cloudflare" } } }
+        let _ = vessel.panel.store.change("INSERT INTO zones(name, account, zone_id) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET account = excluded.account, zone_id = excluded.zone_id", [sql.text(z.name.clone()), sql.text(z.account.clone()), sql.text(z.zone_id.clone())])?
+        vessel.panel.store.note(now, me.name.clone(), "domain.set", z.name.clone(), "ok")?
+        return done
+    }
+    if action == "zone.remove" {
+        let name: str = vessel.panel.decoded<Named>(body)?.name.clone()
+        let _ = vessel.panel.store.change("DELETE FROM zones WHERE name = ?", [sql.text(name.clone())])?
+        vessel.panel.store.note(now, me.name.clone(), "domain.remove", name, "ok")?
+        return done
+    }
+    if action == "people" {
+        let people: Vec<PersonView> = []
+        for p in vessel.panel.store.people()? {
+            let open: i64 = vessel.panel.store.number("SELECT count(*) FROM sessions WHERE person = ? AND seen_at > ? AND created_at > ?", [sql.text(p.name.clone()), sql.int(now - vessel.panel.auth.SESSION_IDLE), sql.int(now - vessel.panel.auth.SESSION_MAX)])?
+            people.push(PersonView { name: p.name.clone(), role: p.role.clone(), email: p.email.clone(), has_password: p.password.len() > 0u64, link_open: p.invite.len() > 0u64 && p.invite_until > now, sessions: open })
+        }
+        return std.json.encode(People { people })
+    }
+    if action == "person.add" || action == "person.link" {
+        let p = vessel.panel.decoded<Person>(body)?
+        if action == "person.add" { vessel.panel.auth.add_person(p.name.clone(), p.role.clone(), p.email.clone())? }
+        let secret: str = vessel.panel.auth.invite(p.name.clone())?
+        vessel.panel.store.note(now, me.name.clone(), action, p.name.clone(), "ok")?
+        return std.json.encode(Link { link: vessel.panel.link_url(vessel.panel.link_base(cfg), secret) })
+    }
+    if action == "person.role" {
+        let p = vessel.panel.decoded<Person>(body)?
+        vessel.panel.auth.set_role(p.name.clone(), p.role.clone())?
+        vessel.panel.store.note(now, me.name.clone(), "person.role", "${p.name}: ${p.role}", "ok")?
+        return done
+    }
+    if action == "person.remove" {
+        let name: str = vessel.panel.decoded<Named>(body)?.name.clone()
+        vessel.panel.auth.remove_person(name.clone())?
+        vessel.panel.store.note(now, me.name.clone(), "person.remove", name, "ok")?
+        return done
+    }
+    if action == "events" { return std.json.encode(Events { events: vessel.panel.store.events(vessel.panel.decoded<Page>(body)?.before_id, 50i64)? }) }
+    fail vessel.err.VError.NotFound { what: "action '${action}'" }
+}
+
+@derive(std.Json)
+struct Target { server: str = "", name: str = "" }
+
+/// The server that a request has to wait for, or "".
+pub fn waits_for(action: str, body: str) -> str {
+    let t: Target = match vessel.model.decode_json<Target>(body) { Result.Ok(t) => t, Result.Err(_) => return "" }
+    if action == "call" || action == "plan" { return t.server.clone() }
+    if action == "server.scan" || action == "server.add" || action == "server.check" { return t.name.clone() }
+    ""
+}
+
+/// Takes one of a server's places in `waiting`. False when they are all taken.
+pub fn enter(mut waiting: Vec<str>, server: str) -> bool {
+    let n: u64 = 0u64
+    for w in waiting { if w == server { n += 1u64 } }
+    if n >= PER_SERVER { return false }
+    waiting.push(server.clone())
+    true
+}
+
+pub fn leave(mut waiting: Vec<str>, server: str) {
+    let rest: Vec<str> = []
+    let left: bool = false
+    for w in waiting { if !left && w == server { left = true } else { rest.push(w.clone()) } }
+    waiting = rest
+}
+
+/// Answers `/api/ACTION` on a worker thread, because it may wait for a server or hash a password.
+pub layer Desk(cfg: vessel.panel.Config, waiting: std.sync.Shared<std.sync.Mutex<Vec<str>>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let q = vessel.panel.Asked {
+            action: req.param(0u64) ?? "",
+            host: req.header("Host") ?? "",
+            origin: req.header("Origin") ?? "",
+            token: req.bearer() ?? "",
+            jwt: req.header("Cf-Access-Jwt-Assertion") ?? "",
+            proxied: req.header("X-Forwarded-For").is_some() || req.header("Forwarded").is_some() || req.header("X-Real-IP").is_some() || req.header("Cf-Connecting-Ip").is_some(),
+            body: (try std.bytes.to_str(req.body_bytes())).ok() ?? "",
+        }
+        let server: str = vessel.panel.waits_for(q.action.clone(), q.body.clone())
+        let inside: bool = server.len() == 0u64
+        // A page asks several things at once, and a healthy server is through with them in no time.
+        for i in 0u64..20u64 {
+            if inside { break }
+            if i > 0u64 { std.sys.Clock.sleep(std.time.millis(100i64)) }
+            inside = std.sync.Shared.with_mutex(waiting, { mut w => vessel.panel.enter(mut w, server) })
+        }
+        if !inside {
+            return http.Outcome.Reply(vessel.ui.guarded(http.Response.text(502u16, vessel.panel.refused(502u16, "busy", "'${server}' is still busy with earlier requests").body.clone()).with_content_type("application/json")))
+        }
+        let answer: vessel.panel.Answer = try {
+            // `Unix` cannot be shared between threads, so every request takes its own.
+            provide { sql.sqlite.Open("${cfg.dir}/panel.db", .{}), std.sys.Unix.Live } {
+                vessel.panel.respond(cfg, q, { spec => vessel.exec.live_run(spec) })
+            }
+        } catch { _ => vessel.panel.refused(500u16, "storage", "the panel cannot open its database") }
+        if server.len() > 0u64 { std.sync.Shared.with_mutex(waiting, { mut w => vessel.panel.leave(mut w, server) }) }
+        http.Outcome.Reply(vessel.ui.guarded(http.Response.text(answer.status, answer.body.clone()).with_content_type("application/json")))
+    }
+}
+
+/// The page itself. It holds nothing private, so everybody may load it.
+pub layer Front: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", R_INDEX, http.BodyPlan.Discard)?
+        b.add_with_plan(.Get, "/panel.css", R_CSS, http.BodyPlan.Discard)?
+        b.add_with_plan(.Get, "/panel.js", R_JS, http.BodyPlan.Discard)?
+        b.add_with_plan(.Post, "/api/{action}", R_API, http.BodyPlan.Worker { max_bytes: Option.Some(vessel.panel.MAX_BODY) })?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return http.Outcome.Reply(vessel.ui.guarded(answer)) }
+        let page: http.Response = if meta.route_id == R_CSS {
+            http.Response.text(200u16, vessel.panel.APP_CSS.clone()).with_content_type("text/css; charset=utf-8")
+        } else if meta.route_id == R_JS {
+            http.Response.text(200u16, vessel.panel.APP_JS.clone()).with_content_type("text/javascript; charset=utf-8")
+        } else {
+            http.Response.text(200u16, vessel.panel.INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8")
+        }
+        http.Outcome.Reply(vessel.ui.guarded(page))
+    }
+}
+
+/// Serves the panel until the process ends.
+pub fn serve(cfg: vessel.panel.Config) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { vessel.err.VError } {
+    if !(std.os.target() is .Linux | .MacOs) { fail vessel.err.VError.Unsupported { message: "the panel requires Linux or macOS" } }
+    if cfg.port < 1i64 || cfg.port > 65535i64 { fail vessel.err.VError.BadRequest { message: "--port must be 1..65535" } }
+    if cfg.public_url.len() > 0u64 && !vessel.panel.valid_public_url(cfg.public_url.clone()) { fail vessel.err.VError.BadRequest { message: "--public-url must look like https://panel.example.com" } }
+    if (cfg.access.team.len() > 0u64) != (cfg.access.aud.len() > 0u64) { fail vessel.err.VError.BadRequest { message: "--access-team and --access-aud belong together" } }
+    if vessel.panel.auth.on(cfg.access.clone()) && (cfg.public_url.len() == 0u64 || !vessel.model.valid_hostname("${cfg.access.team}.cloudflareaccess.com")) {
+        fail vessel.err.VError.BadRequest { message: "Cloudflare Access needs --public-url, and --access-team is the part before .cloudflareaccess.com" }
+    }
+    let ran: bool = try {
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig { workers: WORKERS })?
+        defer pool.release()
+        let waiting: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(waiting)
+        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, vessel.panel.Desk(cfg.clone(), waiting), vessel.panel.Front } {
+            scope {
+                let workers = fork { pool.run() }
+                let served: bool = try {
+                    provide { http.WorkerLane.FromPool(pool) } {
+                        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: cfg.port.to_u16() })?
+                        defer handle.release()
+                        let _ = vessel.cli.output(vessel.ui.Started { ok: true, url: if cfg.public_url.len() > 0u64 { cfg.public_url.clone() } else { "http://127.0.0.1:${cfg.port}/" } })
+                        server.run()?
+                    }
+                    true
+                } catch { _ => false }
+                pool.close()
+                workers.join_ok()
+                served
+            }
+        }
+    } catch { _ => false }
+    if !ran { fail vessel.err.VError.Execution { message: "cannot listen on 127.0.0.1:${cfg.port}, or the panel stopped unexpectedly" } }
+    0u8
+}

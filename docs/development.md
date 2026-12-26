@@ -1,6 +1,6 @@
 # Development guide
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-platform lock caveat, lint policy, the testing strategy, and how to extend commands/ops/providers safely.
 
@@ -19,6 +19,8 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `cli.blood` | Argument parser, JSON envelopes, one handler per command, `dispatch`/`run`/`run_rpc` |
 | `daemon.blood` | Unix-socket daemon loop, timeout-bounded frame reads, peer-uid identity, provider selection, `vessel rpc` stdio bridge |
 | `rpc.blood` | Request/response envelope, role-checked (before payload decode) op dispatch |
+| `panel.blood`, `panel_auth.blood`, `panel_store.blood`, `panel_ssh.blood`, `panel_assets.blood` | `vessel panel`: requests, sign-in, its database, servers over SSH, and the page as raw strings |
+| `runtime.blood` | live state, output and restart of a workload |
 | `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only page as a client of the daemon socket; its HTML, CSS and JS as raw strings |
 | `deploy.blood` | Deploy/rollback pipeline, readiness helper, idempotency, compensation, secret-value output redaction |
 | `plan.blood` | Plan creation (provider metadata) and apply (ordered route provisioning, compensation) |
@@ -42,6 +44,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `scripts/e2e-linux.sh`, `scripts/e2e-sshd.sh` | Linux integration checks: daemon socket/RPC/audit/secrets sync; sshd forced-command identity path (run as root) |
 | `scripts/e2e-apps.sh` | Deploys the [ready-made apps](apps.md) with real Docker and checks each one (run as root; name apps to run only those) |
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
+| `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |
 | `README.md` | Landing page and quick start |
@@ -108,6 +111,8 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `edge_tests.blood` (5) | Cloudflare curl argv (`--config`, `--proto =https`, no token in argv), Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged removal, config/inventory/transport errors, id validation |
 | `settings_tests.blood` (8) | `.env` parsing, levels, what reaches the Compose file and the start, no secret in lists/events/rows/output, rollback, failed deploy, missing key |
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
+| `panel_tests.blood` (13) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
+| `runtime_tests.blood` (6) | live state, output without secrets, restart, role `panel` |
 | `daemon_tests.blood` (3, Linux/macOS only) | socketpair frame reads + read timeout (`connection read timed out`), `handle_conn` peer-uid admin status over a real socketpair, malformed-frame `bad_request` |
 
 Test techniques used across the suites:
@@ -196,6 +201,7 @@ The Cloudflare adapter is implemented in `edge.blood` (`cloudflare_op`, `cf_curl
 - [ ] `blood test` 82+/82+ (add tests for new behavior)
 - [ ] Daemon/edge/secrets changes: run `scripts/e2e-linux.sh dist/vessel` (and `sudo scripts/e2e-sshd.sh dist/vessel` when touching identity/sshd paths)
 - [ ] Proxy or deploy changes: run `python3 scripts/e2e-relay.py dist/vessel` and `scripts/e2e-gapless.sh dist/vessel`
+- [ ] Changes to the panel, the role `panel` or `app.*`: run `python3 scripts/e2e-panel.py dist/vessel`
 - [ ] Changes to variables, secrets or the Compose file: run `scripts/e2e-settings.sh dist/vessel`
 - [ ] Build succeeds (`blood build vessel.main -o dist/vessel`)
 - [ ] Docs updated and linked from [docs/index.md](index.md) (and this page's relevant section)

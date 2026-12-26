@@ -10,6 +10,7 @@ const DOC_SUMMARIES: Record<string, string> = {
   manifest: "Inventory and manifest schemas, validation rules, generated Compose and Cloudflare provider metadata.",
   apps: "Ready-made n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates.",
   "daemon-rpc": "Daemon socket lifecycle, peer-uid identity, role matrix, NDJSON protocol and every RPC op.",
+  panel: "vessel panel: people who sign in, roles, several servers over SSH, Cloudflare Access and what a stolen key means.",
   ui: "vessel ui: read-only loopback web page as a daemon socket client, access checks and limits.",
   deployment: "Host prerequisites, CI and release workflows, Docker image, systemd and sshd recipe, Cloudflare provider, secrets, backups and ingress choice.",
   development: "Toolchain, build and test commands, cross-platform lock caveat, test strategy, e2e scripts and extension guide.",
@@ -47,7 +48,7 @@ ${docsSorted.map(linkLine).join("\n")}
 ## Interfaces
 
 - CLI: \`vessel [--db PATH] command [args]\` runs locally as administrator, outputs JSON, and exits 2 on errors (exit 1 when a job executes and fails).
-- RPC: one NDJSON request line per connection through \`vessel rpc --socket PATH\`; the daemon derives identity from Unix peer uid. Roles: observer, deployment_agent, production_ci, edge_operator, administrator.
+- RPC: one NDJSON request line per connection through \`vessel rpc --socket PATH\`; the daemon derives identity from Unix peer uid. Roles: observer, deployment_agent, production_ci, edge_operator, administrator, and panel for the web panel only.
 - REST: none. Edge state lives in Cloudflare and is reconciled by fixed-argv \`curl\` using a 0600 curl config file.
 - Plans: immutable payload with generation, FNV-1a hash and expiry; apply refuses stale plans and compensates ordered changes on failure.
 - Production deploys require immutable image digests (\`@sha256:\`); secrets are encrypted with age or referenced as files, and never returned.
@@ -135,8 +136,9 @@ Roles and capabilities (checked before payload decode on mutating ops):
 | production_ci | reads + deploy, rollback | production requires digest; cannot plan/apply |
 | edge_operator | reads + plan.create, apply | none |
 | administrator | everything, including audit.list | none |
+| panel | only for the web panel: acts for the person it names, with that person's role | that role's |
 
-Identity comes from the Unix socket peer uid and the \`principals\` table. Payloads cannot choose a principal or role. A stalled connection is closed after a 10 second read deadline. Production images must contain \`@sha256:\`.
+Identity comes from the Unix socket peer uid and the \`principals\` table. Payloads cannot choose a principal or role; only the web panel may name the person it asks for. A stalled connection is closed after a 10 second read deadline. Production images must contain \`@sha256:\`.
 
 ## Hard rules
 

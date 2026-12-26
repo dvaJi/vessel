@@ -1,0 +1,175 @@
+// vessel.panel.store - the web panel's own database: people, sessions, servers, domains and its own log.
+//
+// It is another file than the control database of a server, which the panel never opens. Sessions and
+// one-time links are kept as SHA-256 hashes, so a copy of this file signs nobody in.
+namespace vessel.panel.store;
+
+pub const SCHEMA_VERSION: i64 = 1i64
+
+/// No Show and no Json: it holds the password hash.
+@derive(sql.Row, Eq)
+pub struct PersonRow {
+    pub name: str,
+    pub role: str,
+    pub email: str,
+    pub password: str,
+    pub invite: str,
+    pub invite_until: i64,
+    pub created_at: i64,
+}
+
+@derive(sql.Row, Eq)
+pub struct SessionRow {
+    pub person: str,
+    pub created_at: i64,
+    pub seen_at: i64,
+}
+
+/// `host` is "" for the server that the panel itself runs on.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ServerRow {
+    pub name: str,
+    pub host: str,
+    pub port: i64,
+    pub user: str,
+    pub host_key: str,
+    pub cloudflared: i64,
+    pub arch: str,
+    pub tunnel_id: str,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct ZoneRow {
+    pub name: str,
+    pub account: str,
+    pub zone_id: str,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct EventRow {
+    pub id: i64,
+    pub at: i64,
+    pub person: str,
+    pub action: str,
+    pub target: str,
+    pub outcome: str,
+}
+
+priv fn failed(e: sql.Error) -> vessel.err.VError {
+    vessel.err.VError.Storage { message: "panel database: ${std.text.show(e)}" }
+}
+
+pub fn init() needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.exec_script(r#"
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS people(
+    name TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    password TEXT NOT NULL DEFAULT '',
+    invite TEXT NOT NULL DEFAULT '',
+    invite_until INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+    hash TEXT PRIMARY KEY,
+    person TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    seen_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS failures(name TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS servers(
+    name TEXT PRIMARY KEY,
+    host TEXT NOT NULL DEFAULT '',
+    port INTEGER NOT NULL DEFAULT 22,
+    user TEXT NOT NULL DEFAULT '',
+    host_key TEXT NOT NULL DEFAULT '',
+    cloudflared INTEGER NOT NULL DEFAULT 0,
+    arch TEXT NOT NULL DEFAULT 'amd64',
+    tunnel_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS zones(name TEXT PRIMARY KEY, account TEXT NOT NULL DEFAULT '', zone_id TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    person TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    outcome TEXT NOT NULL
+);
+"#)?
+    } catch { e => fail vessel.panel.store.failed(e) }
+    let version: i64 = vessel.panel.store.number("SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema_version'), 0)", [])?
+    if version > vessel.panel.store.SCHEMA_VERSION {
+        fail vessel.err.VError.Unsupported { message: "the panel database has version ${version}, newer than this binary supports (${vessel.panel.store.SCHEMA_VERSION})" }
+    }
+    if version == 0i64 { vessel.panel.store.set_meta("schema_version", "${vessel.panel.store.SCHEMA_VERSION}")? }
+}
+
+/// Runs one statement and returns how many rows it changed.
+pub fn change(text: str, params: Vec<sql.Val>) -> u64 needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.exec(text, params)?.to_u64() } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn number(text: str, params: Vec<sql.Val>) -> i64 needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.scalar<i64>(text, params)? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn get_meta(key: str) -> str needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.scalar<str>("SELECT COALESCE((SELECT value FROM meta WHERE key = ?), '')", [sql.text(key)])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn set_meta(key: str, value: str) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.panel.store.change("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [sql.text(key), sql.text(value)])?
+}
+
+pub fn people() -> Vec<PersonRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<PersonRow>("SELECT name, role, email, password, invite, invite_until, created_at FROM people ORDER BY name", [])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn person(name: str) -> Option<PersonRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_opt<PersonRow>("SELECT name, role, email, password, invite, invite_until, created_at FROM people WHERE name = ?", [sql.text(name)])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn person_by_email(email: str) -> Option<PersonRow> needs { sql.Db } fails { vessel.err.VError } {
+    if email.len() == 0u64 { return Option.None }
+    try { sql.query_opt<PersonRow>("SELECT name, role, email, password, invite, invite_until, created_at FROM people WHERE email = ?", [sql.text(email)])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn person_by_invite(hash: str) -> Option<PersonRow> needs { sql.Db } fails { vessel.err.VError } {
+    if hash.len() == 0u64 { return Option.None }
+    try { sql.query_opt<PersonRow>("SELECT name, role, email, password, invite, invite_until, created_at FROM people WHERE invite = ?", [sql.text(hash)])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn session(hash: str) -> Option<SessionRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_opt<SessionRow>("SELECT person, created_at, seen_at FROM sessions WHERE hash = ?", [sql.text(hash)])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn servers() -> Vec<ServerRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<ServerRow>("SELECT name, host, port, user, host_key, cloudflared, arch, tunnel_id FROM servers ORDER BY name", [])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn server(name: str) -> Option<ServerRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_opt<ServerRow>("SELECT name, host, port, user, host_key, cloudflared, arch, tunnel_id FROM servers WHERE name = ?", [sql.text(name)])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn add_server(s: ServerRow) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.panel.store.change(
+        "INSERT INTO servers(name, host, port, user, host_key, cloudflared, arch, tunnel_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(s.name.clone()), sql.text(s.host.clone()), sql.int(s.port), sql.text(s.user.clone()), sql.text(s.host_key.clone()), sql.int(s.cloudflared), sql.text(s.arch.clone()), sql.text(s.tunnel_id.clone())],
+    )?
+}
+
+pub fn zones() -> Vec<ZoneRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<ZoneRow>("SELECT name, account, zone_id FROM zones ORDER BY name", [])? } catch { e => fail vessel.panel.store.failed(e) }
+}
+
+pub fn note(at: i64, person: str, action: str, target: str, outcome: str) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.panel.store.change("INSERT INTO events(at, person, action, target, outcome) VALUES(?, ?, ?, ?, ?)", [sql.int(at), sql.text(person), sql.text(action), sql.text(target), sql.text(outcome)])?
+}
+
+/// Newest first.
+pub fn events(before: i64, limit: i64) -> Vec<EventRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<EventRow>("SELECT id, at, person, action, target, outcome FROM events WHERE ? = 0 OR id < ? ORDER BY id DESC LIMIT ?", [sql.int(before), sql.int(before), sql.int(limit)])? } catch { e => fail vessel.panel.store.failed(e) }
+}

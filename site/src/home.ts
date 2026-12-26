@@ -221,7 +221,7 @@ function footprint(): string {
   return `<section class="band" id="footprint">
   <div class="rail-copy">
     <h2>Your server is for your apps</h2>
-    <p>The Vessel daemon rests at ${tools[0].mb} MB. There is no panel, no database server and no container of its own to keep running.</p>
+    <p>The Vessel daemon rests at ${tools[0].mb} MB. The <a href="/docs/panel.html">panel</a> is optional. There is no database server and no container of its own to keep running.</p>
     <a class="rail-link" href="/docs/comparison.html">Full comparison ${ARROW_SVG}</a>
   </div>
   <div class="stage">
@@ -279,7 +279,7 @@ function proof(): string {
         <thead><tr><th scope="col">Check</th><th scope="col">Where</th><th scope="col">Result</th></tr></thead>
         <tbody>
           <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
-          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("82/82")} with background jobs, <code>vessel ui</code>, the proxy and secrets</td></tr>
+          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("110/110")} with background jobs, the panel, the proxy and secrets</td></tr>
           <tr><th scope="row">CI end to end</th><td>GitHub Actions, Ubuntu 24.04</td><td>${stamp("pass")} daemon socket, RPC, audit, secrets sync, sshd forced command, Docker build</td></tr>
           <tr><th scope="row">Release</th><td>GitHub and GHCR</td><td>${stamp("shipped")} x86-64 and ARM64 binaries, multi-arch image</td></tr>
           <tr><th scope="row">Real host, ${RELEASE_TAG}</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>
@@ -292,7 +292,7 @@ function proof(): string {
       <h3>Still open</h3>
       <ul>
         <li>Cloudflare Access has only been verified refusing. The success path needs a paid setting on the test account.</li>
-        <li>Background jobs, crash recovery and the read-only <a href="/docs/ui.html">web page</a> are on master, not in ${RELEASE_TAG}. Every change runs them against real Docker in CI; they have not run on a server for a longer time yet.</li>
+        <li>Background jobs, crash recovery and the <a href="/docs/panel.html">panel</a> are on master, not in ${RELEASE_TAG}. The panel has not been tried with a real Cloudflare Access account. Every change runs them against real Docker in CI; they have not run on a server for a longer time yet.</li>
         <li>Updates without a gap need the optional <a href="/docs/deployment.html#updates-without-a-gap">proxy</a> and an app without a volume. They are not in ${RELEASE_TAG}.</li>
         <li>The daemon answers one connection at a time and runs one deploy at a time.</li>
         <li>macOS is untested. Windows runs the local CLI only.</li>

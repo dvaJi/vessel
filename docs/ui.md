@@ -1,6 +1,6 @@
-# Web page
+# Read-only web page
 
-`vessel ui` serves a small read-only page on `127.0.0.1`. It is optional: nothing depends on it, and it runs only while you want it.
+`vessel ui` serves a small read-only page on `127.0.0.1`. It is optional: nothing depends on it, and it runs only while you want it. To change things in a browser, or to see several servers at once, use the [panel](panel.md).
 
 ```sh
 vessel ui [--port 7780] [--socket /run/vessel/daemon.sock]
@@ -45,8 +45,8 @@ Run it on the host and forward the port with an SSH key that allows forwarding:
 ssh -t -L 7780:127.0.0.1:7780 admin@host vessel ui
 ```
 
-The forced-command keys in [Daemon and RPC](daemon-rpc.md#host-wiring) set `no-port-forwarding`, so they cannot do this, by design. Each host has its own page; there is no combined view of several hosts yet.
+The forced-command keys in [Daemon and RPC](daemon-rpc.md#host-wiring) set `no-port-forwarding`, so they cannot do this, by design. Each host has its own page; the [panel](panel.md) shows several.
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

@@ -1,6 +1,6 @@
 # Architecture
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is a lightweight, agent-native deployment platform written in Blood. One native binary provides a local CLI, a bridge mode (`vessel rpc`) and a per-host daemon mode (`vessel daemon`); each daemon owns its local state in SQLite and executes deployments with fixed-argv Docker Compose calls. The proposal background is [Vessel-Architecture.md](../Vessel-Architecture.md); the evidence and trade-offs behind these choices are in [Vessel-Design-Review.md](../Vessel-Design-Review.md).
 
@@ -26,6 +26,8 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.rpc` (`rpc.blood`) | Framed request/response envelope, role-checked op dispatch, response encoding. | `Request`, `Response`, `Identity`, `handle` |
 | `vessel.daemon` (`daemon.blood`) | Unix-socket accept loop, peer-uid identity resolution, bounded frame reads with timeout, provider-selected connection handling, the job worker with its own DB connection, and the DB-free `vessel rpc` stdio bridge. | `serve`, `handle_conn`, `resolve_identity`, `read_line_within`, `rpc_bridge` |
 | `vessel.ui` (`ui.blood`, `ui_assets.blood`) | Optional read-only page on `127.0.0.1`; a client of the daemon socket. See [Web page](ui.md). | `serve`, `Page`, `host_allowed` |
+| `vessel.panel` (`panel.blood`, `panel_auth.blood`, `panel_store.blood`, `panel_ssh.blood`, `panel_assets.blood`) | Optional [panel](panel.md): its own process and `panel.db`; signs people in and asks the daemons over their socket or SSH. No Docker, no control database. | `Config`, `respond`, `serve` |
+| `vessel.runtime` (`runtime.blood`) | What Docker says about a workload now, its output, and restart. | `info`, `logs`, `prepare_restart` |
 | `vessel.err` (`errors.blood`) | Structured error enum and JSON error detail mapping. | `VError`, `ErrorInfo`, `detail` |
 
 ## Process modes
@@ -87,7 +89,7 @@ flowchart TD
 
 Rules enforced by the code today:
 
-- **Identity is never caller-supplied.** The daemon derives the principal from the Unix socket peer uid (`std.os.UnixPeer.uid` via `std.sys.Unix.peer`) and looks up its role in `principals`. Unknown uid → `forbidden`; unknown role → `forbidden`. RPC dispatch checks the role before decoding payloads for plan/apply/deploy/rollback.
+- **Identity is never caller-supplied,** with one exception: a principal with the role `panel` names the person it asks for ([Daemon & RPC](daemon-rpc.md#the-role-panel)). The daemon derives the principal from the Unix socket peer uid (`std.os.UnixPeer.uid` via `std.sys.Unix.peer`) and looks up its role in `principals`. Unknown uid → `forbidden`; unknown role → `forbidden`. RPC dispatch checks the role before decoding payloads for plan/apply/deploy/rollback.
 - **No shell interpolation.** Every process (`docker compose pull/up`, `curl` probe, `sops` decrypt, Cloudflare API `curl`, `ssh` fleet status) is built as an argv list and executed through `std.sys.Process` without a shell.
 - **Bounded frames, reads and output.** RPC requests are capped at 64 KiB and replies at 16 MiB; daemon connection reads poll non-blocking sockets with a 10 s timeout (`READ_TIMEOUT_NS`) so a stalled client cannot pin the loop; job output is clipped to 32 KiB and scrubbed of referenced secret values before persistence; each runner spec carries a timeout.
 - **Production images must be immutable digests** (`@sha256:`), and deployment agents are restricted to non-production environments.
@@ -202,7 +204,7 @@ flowchart TD
 
 - **Cloudflare API:** the `curl` provider implements Access apps/policies and proxied DNS records; cloudflared tunnel ingress mappings are expected to be pre-provisioned, and Cloudflare account/tunnel setup stays external. The deterministic `memory_provider` remains the default. No live Cloudflare API calls were made in development (fake-runner tests only).
 - **Fleet SSH transport** builds a fixed `ssh … vessel status` argv; it was verified live against a Hetzner host (`vessel fleet status` reported `online` with live DB counters), and unreachable-host `unknown`/`partial: true` behavior is unit-tested.
-- **Updates without a gap** need the optional proxy and an app without a volume; see [Deployment](deployment.md#updates-without-a-gap). Load-balanced replicas, preview domains and a central controller are absent.
+- **Updates without a gap** need the optional proxy and an app without a volume; see [Deployment](deployment.md#updates-without-a-gap). Load-balanced replicas, and preview domains are absent. There is no central controller: the [panel](panel.md) asks each daemon and holds no state of the apps.
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (SOPS/age keys and decryption stay on the host); Vessel only references these files. `vessel secrets set` is the built-in way, where Vessel stores the value encrypted. Restic backups stay external; the runbook in [Deployment and releases](deployment.md#secrets-backups-and-restore) was validated with a backup → check → restore drill including SQLite `integrity_check`.
 - **Platform coverage:** Linux x86-64 (GitHub Actions CI + container, all 45 tests + both e2e scripts + Docker build), Linux ARM64 (GitHub Actions `ubuntu-24.04-arm`: 45 tests, `e2e-linux.sh`, release binary), Windows local CLI (tested with Blood 0.0.22; daemon socket mode is Linux/macOS-only and socket tests return early), macOS untested. A real Hetzner Ubuntu 24.04 host validated systemd daemon, forced-command principals, plan/apply, deploy/rollback, fleet status and audit export.
 

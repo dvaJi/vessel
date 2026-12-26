@@ -1,0 +1,162 @@
+// vessel.panel.ssh - how the panel reaches a server: the daemon's socket on this machine, or
+// `vessel rpc` over SSH with a key that may do nothing else.
+//
+// Host keys are confirmed by a person when a server is added and pinned from then on. The user's own SSH
+// configuration is not read, so what runs here is only what stands here.
+namespace vessel.panel.ssh;
+
+/// What the forced command replaces. A key without one runs this, and gives itself away.
+pub const SHELL_MARK: str = "vessel-this-key-opens-a-shell"
+pub const TIMEOUT_NS: u64 = 25_000_000_000u64
+/// `apply` waits for Cloudflare, so it may take longer.
+pub const APPLY_TIMEOUT_NS: u64 = 185_000_000_000u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Scanned {
+    pub host_key: str,
+    pub fingerprint: str,
+}
+
+pub fn key_path(dir: str) -> str { "${dir}/id_ed25519" }
+
+/// The line for `authorized_keys` on a server.
+pub fn authorized_line(public_key: str) -> str {
+    "restrict,command=\"/usr/local/bin/vessel rpc --socket ${vessel.cli.DEFAULT_SOCKET}\" ${public_key.trim()}"
+}
+
+/// `type base64` as in `known_hosts`, and nothing that could start another line or field.
+pub fn valid_host_key(s: str) -> bool {
+    let parts: Vec<str> = s.split(" ")
+    if parts.len() != 2u64 || s.len() > 2000u64 { return false }
+    let kind: str = parts.get_cloned(0u64) ?? ""
+    if !(kind == "ssh-ed25519" || kind == "ssh-rsa" || kind.starts_with("ecdsa-sha2-nistp")) { return false }
+    let body: str = parts.get_cloned(1u64) ?? ""
+    for text in [kind.clone(), body.clone()] {
+        for i in 0..text.len() {
+            let c: u8 = text.byte(i)
+            let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=' || c == '-'
+            if !ok { return false }
+        }
+    }
+    body.len() > 40u64
+}
+
+/// No `@` and no `:`: user and port have fields of their own.
+pub fn valid_host(s: str) -> bool { vessel.model.valid_ssh_host(s) && !s.contains("@") && !s.contains(":") }
+
+pub fn valid_user(s: str) -> bool { vessel.model.valid_name(s) && s.byte(0u64) != '_' }
+
+/// `ssh` up to the host name. `alias` is the name that the host key is filed under in `known`.
+priv fn base(dir: str, s: vessel.panel.store.ServerRow, known: str, alias: str, checking: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "ssh", "-F", "/dev/null", "-T",
+        "-i", vessel.panel.ssh.key_path(dir),
+        "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        "-o", "UserKnownHostsFile=\"${known}\"", "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "HostKeyAlias=${alias}", "-o", "HashKnownHosts=no", "-o", "StrictHostKeyChecking=${checking}",
+        "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+        "-p", "${s.port}", "-l", s.user.clone(),
+    ]
+    if s.cloudflared == 1i64 { out.push("-o"); out.push("ProxyCommand=cloudflared access ssh --hostname %h") }
+    out
+}
+
+/// One command on a server. With `share` the connection stays open for a minute, because a page asks
+/// several things.
+pub fn command(dir: str, s: vessel.panel.store.ServerRow, words: str, stdin: str, share: bool, timeout_ns: u64) -> vessel.exec.RunSpec {
+    let argv: Vec<str> = vessel.panel.ssh.base(dir.clone(), s.clone(), vessel.panel.ssh.known_path(dir.clone(), s.name.clone()), s.name.clone(), "yes")
+    // The path of a Unix socket has about 100 characters at most; `%C` stands for 40 of them, and ssh adds 17.
+    if share && dir.len() < 40u64 {
+        for o in ["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=${dir}/%C"] { argv.push(o.clone()) }
+    }
+    if stdin.len() == 0u64 { argv.push("-n") }
+    for w in ["--", s.host.clone(), words.clone()] { argv.push(w.clone()) }
+    vessel.exec.RunSpec { argv, stdin: stdin.clone(), timeout_ns }
+}
+
+pub fn known_path(dir: str, name: str) -> str { "${dir}/known-${name}" }
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } fails { vessel.err.VError } {
+    try { std.sys.write_text(path.clone(), text)? } catch { _ => fail vessel.err.VError.Storage { message: "cannot write '${path}'" } }
+}
+
+/// Writes the pinned host key where ssh looks for it.
+pub fn pin(dir: str, s: vessel.panel.store.ServerRow) needs { std.sys.Fs } fails { vessel.err.VError } {
+    if s.host.len() == 0u64 { return }
+    vessel.panel.ssh.put_file(vessel.panel.ssh.known_path(dir, s.name.clone()), "${s.name} ${s.host_key}\n")?
+}
+
+/// The last line of an error text of ssh, for a person.
+priv fn reason(res: vessel.exec.RunResult) -> str {
+    if res.timed_out { return "it did not answer in time" }
+    let last: str = ""
+    for line in res.stderr.split("\n") { if line.trim().len() > 0u64 { last = line.trim().clone() } }
+    if last.len() > 0u64 { vessel.deploy.clip(last, 300u64) } else { "ssh ended with ${res.exit_code}" }
+}
+
+/// Sends one request line to a server's daemon and returns its reply line.
+pub fn ask(dir: str, socket: str, s: vessel.panel.store.ServerRow, line: str, timeout_ns: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    if s.host.len() == 0u64 { return vessel.daemon.exchange_within(socket, line, timeout_ns)? }
+    let res: vessel.exec.RunResult = run(vessel.panel.ssh.command(dir, s.clone(), "vessel rpc", "${line}\n", true, timeout_ns))
+    // `vessel rpc` answers in JSON also when it ends with 2, for example without a daemon.
+    let reply: str = res.stdout.trim().clone()
+    if !reply.starts_with("{") { fail vessel.err.VError.Execution { message: "cannot reach '${s.name}': ${vessel.panel.ssh.reason(res)}" } }
+    reply
+}
+
+/// Asks a host for its key without trusting it. Signs in with nothing.
+pub fn scan(dir: str, s: vessel.panel.store.ServerRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.panel.ssh.Scanned needs { std.sys.Fs, std.sys.Random } fails { vessel.err.VError } {
+    let file: str = "${dir}/scan-${vessel.panel.auth.token()?}"
+    let argv: Vec<str> = vessel.panel.ssh.base(dir, s.clone(), file.clone(), "scanned", "accept-new")
+    for w in ["-o", "PreferredAuthentications=none", "-n", "--", s.host.clone(), "true"] { argv.push(w.clone()) }
+    let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv, timeout_ns: 15_000_000_000u64 })
+    // Without a file ssh got no key, and what it said tells why.
+    let have: bool = try { std.sys.Fs.exists(file.clone())? } catch { _ => false }
+    if !have { fail vessel.err.VError.Execution { message: "cannot read the host key of '${s.host}': ${vessel.panel.ssh.reason(res)}" } }
+    let text: str = try { std.sys.Fs.read_text(file.clone())? } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${file}'" } }
+    let print: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["ssh-keygen", "-l", "-f", file.clone()], timeout_ns: 5_000_000_000u64 })
+    let _ = try { std.sys.Fs.remove(file)?; true } catch { _ => false }
+    let fields: Vec<str> = text.trim().split(" ")
+    let host_key: str = "${fields.get_cloned(1u64) ?? ""} ${fields.get_cloned(2u64) ?? ""}"
+    if !vessel.panel.ssh.valid_host_key(host_key.clone()) { fail vessel.err.VError.Execution { message: "cannot read the host key of '${s.host}': ${vessel.panel.ssh.reason(res)}" } }
+    vessel.panel.ssh.Scanned { host_key, fingerprint: print.stdout.split(" ").get_cloned(1u64) ?? "" }
+}
+
+/// Refuses a server that would give the panel more, or less, than it is meant to have. Returns what is wrong, or "".
+pub fn problem_with(dir: str, socket: str, s: vessel.panel.store.ServerRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if s.host.len() > 0u64 {
+        // On a connection of its own: a shared one would still have the rights the key had a minute ago.
+        let res: vessel.exec.RunResult = run(vessel.panel.ssh.command(dir.clone(), s.clone(), "echo ${vessel.panel.ssh.SHELL_MARK}", "", false, 20_000_000_000u64))
+        if res.stdout.contains(vessel.panel.ssh.SHELL_MARK.clone()) {
+            return "the panel's key opens a shell on '${s.host}'. Put `restrict,command=...` in front of it in authorized_keys, as shown on this page"
+        }
+    }
+    let line: str = std.json.encode(vessel.rpc.Request { id: "panel", op: "whoami" })
+    let reply: str = try { vessel.panel.ssh.ask(dir, socket, s.clone(), line, vessel.panel.ssh.TIMEOUT_NS, run)? } catch { e => return vessel.err.detail(e.clone()).message }
+    let answer: vessel.rpc.Response = match vessel.model.decode_json<vessel.rpc.Response>(reply) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return "'${s.name}' has no running Vessel daemon behind `vessel rpc`",
+    }
+    if !answer.ok { return "'${s.name}' refused the panel: ${answer.error_message}. Register it there: vessel principal add panel --role panel --uid UID" }
+    let who: vessel.rpc.Identity = match vessel.model.decode_json<vessel.rpc.Identity>(answer.result.clone()) {
+        Result.Ok(w) => w,
+        Result.Err(_) => return "'${s.name}' gave an answer that this panel does not understand",
+    }
+    if who.role != vessel.policy.ROLE_PANEL { return "'${s.name}' knows the panel as '${who.role}'. Give that principal the role `panel`, so that every person keeps their own limits" }
+    ""
+}
+
+/// Makes the panel's directory private and its SSH key, if there is none yet. Returns the public key.
+pub fn prepare(dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Fs } fails { vessel.err.VError } {
+    if !run(vessel.exec.RunSpec { argv: ["install", "-d", "-m", "700", dir.clone()], timeout_ns: 5_000_000_000u64 }).ok {
+        fail vessel.err.VError.Storage { message: "cannot make the private directory '${dir}'" }
+    }
+    let key: str = vessel.panel.ssh.key_path(dir)
+    let have: bool = try { std.sys.Fs.exists(key.clone())? } catch { _ => false }
+    if !have {
+        let made: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "vessel-panel", "-f", key.clone()], timeout_ns: 10_000_000_000u64 })
+        // Without ssh the panel still manages the machine it runs on.
+        if !made.ok { return "" }
+    }
+    try { std.sys.Fs.read_text("${key}.pub")?.trim().clone() } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${key}.pub'" } }
+}

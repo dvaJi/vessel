@@ -1,0 +1,186 @@
+// vessel.runtime - what runs right now: live container state, container logs, and restarting an app.
+//
+// Everything else in Vessel answers from the database. These ask Docker, so they can also say that an app
+// crashed after its deploy.
+namespace vessel.runtime;
+
+pub const MAX_LINES: i64 = 500i64
+pub const MAX_LOG_BYTES: u64 = 262144u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppQuery {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    /// Only `app.logs` reads it: lines from the end, 200 when 0.
+    pub lines: i64 = 0i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Container {
+    pub name: str,
+    /// Docker's word: running, exited, restarting, ...
+    pub state: str,
+    /// Docker's sentence: "Up 3 hours", "Exited (1) 5 minutes ago".
+    pub status: str,
+    pub release: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppInfo {
+    pub placement: vessel.store.PlacementRow,
+    pub spec: vessel.model.WorkloadSpec,
+    pub containers: Vec<vessel.runtime.Container>,
+    /// Why `containers` is unknown, or "".
+    pub live_error: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppLogs {
+    pub release: i64,
+    pub text: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RestartRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    pub idempotency_key: str = "",
+}
+
+/// One line per container of a workload: name, state, status and release, separated by tabs.
+pub fn ps(project: str, environment: str, workload: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: [
+            "docker", "ps", "-a",
+            "--filter", "label=vessel.project=${project}",
+            "--filter", "label=vessel.environment=${environment}",
+            "--filter", "label=vessel.workload=${workload}",
+            "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label \"vessel.release\"}}",
+        ],
+        timeout_ns: 10_000_000_000u64,
+    }
+}
+
+/// Both output streams of a release's containers, in order.
+pub fn logs_spec(compose_path: str, service: str, lines: i64) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["docker", "compose", "-f", compose_path.clone(), "logs", "--no-color", "--no-log-prefix", "--timestamps", "--tail", "${lines}", service.clone()],
+        timeout_ns: 15_000_000_000u64,
+    }
+}
+
+pub fn restart_spec(ids: Vec<str>) -> vessel.exec.RunSpec {
+    let argv: Vec<str> = ["docker", "restart", "--time", "10"]
+    for id in ids { argv.push(id.clone()) }
+    vessel.exec.RunSpec { argv, timeout_ns: 60_000_000_000u64 }
+}
+
+priv fn parse_ps(text: str) -> Vec<vessel.runtime.Container> {
+    let out: Vec<vessel.runtime.Container> = []
+    for line in text.split("\n") {
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() == 4u64 {
+            out.push(vessel.runtime.Container {
+                name: parts.get_cloned(0u64) ?? "",
+                state: parts.get_cloned(1u64) ?? "",
+                status: parts.get_cloned(2u64) ?? "",
+                release: (parts.get_cloned(3u64) ?? "").trim().clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn require_placement(q: vessel.runtime.AppQuery) -> vessel.store.PlacementRow needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_placement(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())? {
+        Option.Some(p) => p,
+        Option.None => fail vessel.err.VError.NotFound { what: "app '${q.workload}' in '${q.server}/${q.project}/${q.environment}'" },
+    }
+}
+
+pub fn info(q: vessel.runtime.AppQuery, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.runtime.AppInfo needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "app.get") {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read apps" }
+    }
+    let placement = vessel.runtime.require_placement(q.clone())?
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?
+    let res: vessel.exec.RunResult = run(vessel.runtime.ps(q.project.clone(), q.environment.clone(), q.workload.clone()))
+    let live_error: str = if res.ok { "" } else if res.timed_out { "Docker did not answer in time" } else { "Docker cannot be asked on this server" }
+    vessel.runtime.AppInfo { placement, spec, containers: vessel.runtime.parse_ps(res.stdout.clone()), live_error }
+}
+
+/// The last lines that the active release wrote. Values of secrets are replaced; when they cannot be
+/// decrypted for that, nothing is shown.
+pub fn logs(q: vessel.runtime.AppQuery, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.runtime.AppLogs needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "app.logs") || !vessel.policy.env_allowed(role.clone(), "app.logs", q.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read container logs of '${q.environment}'" }
+    }
+    if q.lines < 0i64 || q.lines > vessel.runtime.MAX_LINES {
+        fail vessel.err.VError.BadRequest { message: "lines must be 0..${vessel.runtime.MAX_LINES}" }
+    }
+    let placement = vessel.runtime.require_placement(q.clone())?
+    let rel: vessel.store.ReleaseRow = match vessel.store.get_release(placement.active_release)? {
+        Option.Some(r) => r,
+        Option.None => fail vessel.err.VError.NotFound { what: "an active release of '${q.workload}'" },
+    }
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?
+    let secrets: Vec<vessel.settings.NamedValue> = vessel.settings.unlock(vessel.settings.started_with(rel.id)?, run)?
+    let lines: i64 = if q.lines == 0i64 { 200i64 } else { q.lines }
+    let res: vessel.exec.RunResult = run(vessel.runtime.logs_spec(rel.compose_path.clone(), vessel.deploy.service_of(rel.clone()), lines))
+    if !res.ok {
+        fail vessel.err.VError.Execution { message: if res.timed_out { "Docker did not answer in time" } else { "Docker has no logs for release ${rel.id}" } }
+    }
+    let clean: str = vessel.settings.redact(vessel.deploy.redact_secrets(res.stdout.clone(), spec, q.project.clone(), q.environment.clone()), secrets)
+    vessel.runtime.AppLogs { release: rel.id, text: vessel.runtime.tail(clean, vessel.runtime.MAX_LOG_BYTES) }
+}
+
+/// The end of `s`, at most `max` bytes, from the start of a line.
+pub fn tail(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let from: u64 = s.len() - max
+    while from < s.len() && s.byte(from) != '\n' { from = from + 1u64 }
+    vessel.settings.slice(s, if from < s.len() { from + 1u64 } else { from }, s.len())
+}
+
+/// Records a `queued` restart of the active release. Starts nothing.
+pub fn prepare_restart(req: vessel.runtime.RestartRequest, principal: str, role: str) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "app.restart") || !vessel.policy.env_allowed(role.clone(), "app.restart", req.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot restart apps in '${req.environment}'" }
+    }
+    let placement = vessel.runtime.require_placement(vessel.runtime.AppQuery { server: req.server.clone(), project: req.project.clone(), environment: req.environment.clone(), workload: req.workload.clone() })?
+    let rel: vessel.store.ReleaseRow = match vessel.store.get_release(placement.active_release)? {
+        Option.Some(r) => r,
+        Option.None => fail vessel.err.VError.Conflict { message: "'${req.workload}' has no active release to restart; deploy it first" },
+    }
+    let target: str = vessel.deploy.job_target(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())
+    let hash: str = "restart|${target}"
+    if req.idempotency_key.len() > 0u64 {
+        match vessel.store.find_job_by_idempotency(req.idempotency_key.clone())? {
+            Option.Some(job) => {
+                if job.payload_hash != hash { fail vessel.err.VError.Conflict { message: "idempotency key '${req.idempotency_key}' was already used with different inputs" } }
+                return vessel.deploy.Prepared { job, work: Option.None }
+            }
+            Option.None => (),
+        }
+    }
+    let now: i64 = vessel.store.now_ns()
+    let job_id: i64 = vessel.store.insert_job(principal.clone(), role.clone(), "restart", target, "", req.idempotency_key.clone(), hash, now)?
+    vessel.store.set_job_progress(job_id, "queued", "queued", std.json.encode(vessel.deploy.JobResult { release: rel.id, image: rel.image.clone() }), "", now)?
+    let work = vessel.deploy.JobWork {
+        job_id,
+        kind: "restart",
+        server: req.server.clone(),
+        project: req.project.clone(),
+        environment: req.environment.clone(),
+        workload: req.workload.clone(),
+        release: rel.id,
+        image: rel.image.clone(),
+        principal: principal.clone(),
+        role: role.clone(),
+    }
+    vessel.deploy.Prepared { job: vessel.deploy.require_job(job_id)?, work: Option.Some(work) }
+}

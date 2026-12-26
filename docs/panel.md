@@ -1,0 +1,151 @@
+# Panel
+
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+
+`vessel panel run` serves a web page where people sign in and look after the apps of one or more servers. It is optional. The command line and agents work the same with or without it.
+
+![An app in the panel: running containers, address, releases, variables and secrets](img/panel-app.png)
+
+| Page | What you do there |
+|---|---|
+| Apps | see every app of every server, start a new one from an image or a [template](apps.md) |
+| An app | deploy, roll back, restart, change variables and secrets, read its output |
+| Activity | follow deploys, rollbacks and restarts |
+| Servers | add and check servers, and the domains for new apps |
+| People | invite people, change what they may do, remove them |
+| Log | who did what, per server and in the panel itself |
+
+Containers under **Running now** are asked from Docker each time. This differs from [`vessel ui`](ui.md), which shows what Vessel recorded.
+
+**Not in the panel yet:** stopping and removing apps, builds from Git, databases, backups, and changing the port, volume or address of an app that exists. Use a [manifest](manifest.md) for the last one.
+
+## Start it
+
+The panel needs `ssh`, `ssh-keygen` and `curl`, and a user of its own. It does not need Docker or the control database. On a server that already runs the [daemon](daemon-rpc.md#host-wiring):
+
+```sh
+useradd --system --create-home --home-dir /var/lib/vessel-panel --shell /usr/sbin/nologin --groups vessel vessel-panel
+runuser -u vessel -- vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid "$(id -u vessel-panel)"
+
+# the first person; prints a link
+runuser -u vessel-panel -- vessel panel user add alice --role administrator --dir /var/lib/vessel-panel/data
+```
+
+Run them as root. `runuser` matters: a database file made by root would stop the daemon.
+
+```ini
+# /etc/systemd/system/vessel-panel.service
+[Unit]
+Description=Vessel panel
+After=network-online.target vessel.service
+Wants=network-online.target
+
+[Service]
+User=vessel-panel
+UMask=0077
+ExecStart=/usr/local/bin/vessel panel run --dir /var/lib/vessel-panel/data
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vessel-panel
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The panel listens on `127.0.0.1:7781` and has no option for another address. Reach it from your computer through SSH:
+
+```sh
+ssh -N -L 7781:127.0.0.1:7781 you@server
+```
+
+Then open the link that `user add` printed and choose a password. On the Servers page, add **This machine**.
+
+To use it without a tunnel, put [Cloudflare Access](#cloudflare-access) in front. The panel does not serve HTTPS itself.
+
+## Who may do what
+
+| Role | In the panel | May |
+|---|---|---|
+| `observer` | Viewer | look at apps, activity and variables; not at the output of apps |
+| `deployment_agent` | Developer | also deploy, roll back, restart, read output, and change variables and secrets, **except in production** |
+| `administrator` | Administrator | everything, also production, new apps, servers and people |
+
+Each server's daemon applies the role, not only the page. In production, a deploy, rollback or restart also needs the name of the app typed in. The panel checks that; it protects against slips, not against an administrator.
+
+**Variables are open to every role.** Put passwords in secrets.
+
+### Links and passwords
+
+- A new person gets a link that works once, within 24 hours. The panel stores only its hash. "New link" does the same for a forgotten password and ends that person's sessions.
+- Without anybody left to do it: `vessel panel user reset NAME --dir …` on the machine.
+- A session ends after 12 hours without use and after 7 days at the latest. A changed role or a removed person counts from the next request.
+- After 10 wrong passwords for one name in 15 minutes, that name has to wait. After 200 in total, everybody does. **Somebody who can reach the page can lock a name out this way**; people who are signed in stay signed in.
+
+## More servers
+
+Each server keeps its own daemon, database and log. The panel reaches it over SSH with one key, which may do nothing but talk to that daemon. At most 4 requests wait for one server at a time, so a few silent servers do not hold up the others.
+
+On the new server, with the daemon running:
+
+```sh
+useradd --system --create-home --shell /bin/sh --groups vessel vessel-panel
+runuser -u vessel -- vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid "$(id -u vessel-panel)"
+install -d -m 700 -o vessel-panel -g vessel-panel ~vessel-panel/.ssh
+```
+
+Then choose **Add a server** in the panel. It shows the line for `~vessel-panel/.ssh/authorized_keys`:
+
+```text
+restrict,command="/usr/local/bin/vessel rpc --socket /run/vessel/daemon.sock" ssh-ed25519 AAAA… vessel-panel
+```
+
+The panel shows the server's key before it trusts it. Compare it with what the server says:
+
+```sh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+From then on only that key is accepted. The panel refuses a server where its own key opens a shell, because the `restrict,command=…` part is missing there.
+
+Every server needs a Vessel version that knows the role `panel`. Older ones answer `unknown role 'panel'` and do nothing.
+
+**Reach it through Cloudflare Access** uses `cloudflared access ssh` on the panel's machine, for servers without an open SSH port. We have not tested it against Cloudflare.
+
+## Cloudflare Access
+
+With this, people sign in at Cloudflare and need no password here:
+
+1. Point a hostname of your tunnel at `http://127.0.0.1:7781`.
+2. In Cloudflare Zero Trust, add a self-hosted application for that hostname with a policy for your people. Copy its **Application Audience (AUD) tag**.
+3. Start the panel with the address, your team name and the tag:
+
+   ```sh
+   vessel panel run --dir /var/lib/vessel-panel/data --public-url https://panel.example.com --access-team your-team --access-aud AUD_TAG
+   ```
+
+4. Give each person the email address they have at Cloudflare: `vessel panel user add alice --role administrator --email alice@example.com`, or on the People page. They only open the address; they need no link.
+
+The panel checks Cloudflare's signature on every request, so a second way into the same tunnel without Access leads nowhere. An address that belongs to nobody here is refused. Passwords do not work on the public address. They still work on `127.0.0.1`, for the day Cloudflare is down. The link that comes with a new person is for such a password, so it leads to `127.0.0.1`.
+
+Without `--access-team`, `--public-url` puts the password page on the internet. We advise against it: Blood's `http` package is pre-alpha.
+
+**Browsers may get `431`.** The panel's HTTP server takes at most 32 headers and 8 KiB of them per request, and Blood 0.0.23 has no setting for that. The next Blood version has one ([anomalyco/blood#314](https://github.com/anomalyco/blood/issues/314)). By our count Chrome through Access sends 28 to 29. Leave Cloudflare's "Add visitor location headers" off for this hostname, and keep other cookies away from it.
+
+We tested the signature check with tokens we signed ourselves, not against a real Cloudflare account.
+
+## What it means when something is stolen
+
+| Stolen | Then |
+|---|---|
+| The panel's machine, its user or `data` | **Administrator on every server**, because the panel tells the daemons who is asking. Remove the key from every `authorized_keys` and the role with it. |
+| A person's session | What that person may do, until it ends. Remove the person or make a new link. |
+| A backup of `panel.db` | Names, roles, addresses of servers, and password hashes (Argon2id). Not the SSH key, which is a file beside it. |
+
+So run the panel where you would keep an SSH key for all servers. A daemon notes everything done through it as `panel/NAME`, but that name is what the panel said.
+
+Back up the whole `data` directory. Without it, add the people and servers again; the servers and apps keep running.
+
+## Restart has a gap
+
+**Restart** stops the container and starts it again, so the app does not answer for a few seconds. To start fresh [without a gap](deployment.md#updates-without-a-gap), deploy the same image again.

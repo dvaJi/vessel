@@ -19,6 +19,7 @@ Start at the documentation index: **[docs/index.md](docs/index.md)**.
 | [Manifests and Compose](docs/manifest.md) | Inventory and manifest JSON schemas (incl. Cloudflare ids), validation rules, generated Compose, secrets layout, plan metadata/hashing |
 | [Ready-made apps](docs/apps.md) | n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates |
 | [Daemon and RPC](docs/daemon-rpc.md) | Socket daemon, peer-uid identity, roles, protocol, all RPC ops (incl. `audit.list`), timeouts, `vessel rpc` bridge, systemd/sshd wiring |
+| [Panel](docs/panel.md) | `vessel panel`: sign-in, roles, several servers, Cloudflare Access, what a stolen key means |
 | [Web page](docs/ui.md) | `vessel ui`: what it shows, who may see it, remote hosts |
 | [Comparison](docs/comparison.md) | Vessel next to Gocker, Dokploy and Coolify, with sources |
 | [Deployment and releases](docs/deployment.md) | Host prerequisites, build/release workflows, Docker image, CI flow, host recipe, Cloudflare edge provider, secrets sync + Restic runbook, ingress/proxy choice, automation boundaries |
@@ -40,10 +41,11 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 - **Agent identity & roles:** RPC principals resolved from Unix peer uid in the `principals` table; roles `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator` with environment and digest restrictions. RPC authorization is checked before payload parsing; audit events export via `vessel audit list` / RPC `audit.list` (administrator only).
 - **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 3`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
 - **Background jobs:** the daemon answers a deploy at once with a job ID and keeps answering while it runs; jobs cut off by a crash end as `failed` at the next start.
+- **Panel:** `vessel panel run` serves a page where people sign in, deploy, roll back, set variables and secrets, and start new apps on one or more servers. Each server's daemon applies their role; see [Panel](docs/panel.md).
 - **Read-only web page:** `vessel ui` shows workloads, releases, jobs, routes and audit events on `127.0.0.1`, with the role of the OS user who runs it.
 - **Documentation & workflow:** full docs set with index, manual escape guide, troubleshooting, multi-stage `Dockerfile`, `Makefile`, and GitHub Actions CI/release workflows.
 
-![vessel ui: workloads with their recorded state and the latest jobs](docs/img/ui-overview.png)
+![An app in the panel: running containers, address, releases, variables and secrets](docs/img/panel-app.png)
 
 ## How it compares
 
@@ -51,14 +53,14 @@ Vessel is a pre-alpha MVP for agents and CI that deploy ready-made images. The o
 
 | | Vessel | Gocker 0.3 | Dokploy | Coolify |
 |---|---|---|---|---|
-| Web page | read-only | full panel | full panel | full panel |
+| Web page | panel, optional | full panel | full panel | full panel |
 | Builds from Git, previews | no | yes | yes | yes |
 | Domains and certificates | Cloudflare Access and DNS | built in | Traefik | Traefik or Caddy |
 | Ready-made apps | 6 templates | yes | yes | yes |
 | Managed databases | no | yes | yes | yes |
 | Update without a gap | yes, without volumes (optional proxy) | yes, without volumes | with a Swarm health check | rolling, not for Compose |
 | Rollback | yes | yes | yes | yes |
-| Several servers | a daemon per host | one panel | one panel | one panel |
+| Several servers | one panel, a daemon per host | one panel | one panel | one panel |
 | For assistants | JSON CLI and RPC | MCP, CLI, API | MCP, CLI, API | MCP, CLI, API |
 | Idle memory (PSS) | 7.5 MB | 42 MB | 354 MB | 649 MB |
 | Licence | MIT | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 |
@@ -136,6 +138,8 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | Path | Purpose |
 |---|---|
 | `main.blood`, `cli.blood` | Entry point, argument parser, per-command CLI handlers, JSON envelopes |
+| `panel*.blood` | `vessel panel`: people, sessions, servers over SSH, the page |
+| `runtime.blood` | live state, output and restart of an app |
 | `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only web page as a client of the daemon socket |
 | `daemon.blood`, `rpc.blood` | Unix-socket daemon, peer-uid identity, RPC protocol/dispatch, `vessel rpc` bridge |
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |

@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -42,6 +42,8 @@
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
 | `ui` | Serve the read-only [web page](ui.md) on `127.0.0.1` | no | role of the OS user, via the daemon |
+| `panel run` | Serve the [panel](panel.md) on `127.0.0.1` | its own | role of the person who signed in, via the daemons |
+| `panel user add`, `reset`, `remove`, `list` | Manage the people of the panel | its own | local only |
 | `daemon` | Serve the control-plane Unix socket | yes | — |
 | `help` / `--help` / `-h` | Usage text | no | — |
 
@@ -220,7 +222,7 @@ Prints `{"workload":"api","releases":[ReleaseRow...]}` newest first. `ReleaseRow
 
 ### `vessel principal add NAME --role ROLE --uid UID`
 
-Registers/updates a daemon principal (used by RPC identity resolution) and prints `{"name":"...","role":"...","uid":0}`. Roles: `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator`. `--uid` may be omitted (stored as `-1`, matches no local user). See [Daemon and RPC](daemon-rpc.md).
+Registers/updates a daemon principal (used by RPC identity resolution) and prints `{"name":"...","role":"...","uid":0}`. Roles: `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator`, and `panel` for the [panel](panel.md). Names cannot start with `panel/`. `--uid` may be omitted (stored as `-1`, matches no local user). See [Daemon and RPC](daemon-rpc.md).
 
 ### `vessel vars` and `vessel secrets`
 
@@ -276,6 +278,14 @@ Reads one JSON request line (bounded to 64 KiB) from stdin, connects to the daem
 
 Serves a read-only web page on `127.0.0.1` (default port 7780) and prints `{"ok":true,"url":"..."}`. It opens no database. Linux/macOS only. See [Web page](ui.md).
 
+### `vessel panel run [--dir DIR] [--port N] [--socket PATH] [--public-url URL] [--access-team TEAM --access-aud AUD]`
+
+Serves the [panel](panel.md) on `127.0.0.1` (default port 7781) and prints `{"ok":true,"url":"..."}`. `DIR` (default `.vessel/panel`) holds its database, SSH key and pinned host keys; it is made private (`0700`). `--socket` is the daemon of this machine. `--access-team` and `--access-aud` need `--public-url`. Linux/macOS only.
+
+### `vessel panel user add NAME --role ROLE [--email ADDRESS] [--dir DIR]`
+
+Adds a person with the role `administrator`, `deployment_agent` or `observer` and prints a link for choosing a password: `{"name":"alice","link":"http://127.0.0.1:7781/#link=...","note":"..."}`. `reset NAME` makes a new link, `remove NAME` ends the person's access, `list` shows everybody. Use the same `--dir` as `panel run`, as the same OS user.
+
 ### `vessel daemon [--socket PATH] [--state-dir DIR] [--provider memory|cloudflare] [--cloudflare-config PATH]`
 
 Serves the Unix-socket RPC endpoint (Linux/macOS only; Windows fails with `unsupported`) using the `--db` control database. It removes a stale socket path before listening, dispatches requests as peer-uid identities (with a 10 s bounded read per connection and a 64 KiB request cap), runs deploys and rollbacks [in the background](daemon-rpc.md#jobs) and runs until killed. The provider selected at startup is used for `apply` requests. Under systemd, set a umask/group so the socket is reachable by the principal users (the socket is peer-uid authenticated, so access can be granted to the principal uids' group; see [Daemon and RPC](daemon-rpc.md) and [Deployment and releases](deployment.md)).
@@ -312,9 +322,13 @@ Prints usage text (no database touched).
 | `--dry-run` | `rollback`, `secrets sync` | plan only / check sources without side effects |
 | `--idempotency-key KEY` | `deploy`, `rollback` | replay-safe key bound to payload hash |
 | `--request-id ID` | `deploy`, `rollback` | stored with the job for correlation |
-| `--role ROLE` / `--uid UID` | `principal add` | principal role and local uid |
-| `--port N` | `ui`, `app new` | port on `127.0.0.1` (default `7780` for `ui`, the app's own for `app new`) |
-| `--socket PATH` | `rpc`, `ui`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
+| `--role ROLE` / `--uid UID` | `principal add` (`--role` also `panel user add`) | role and local uid |
+| `--dir DIR` | `panel` | the panel's own directory (default `.vessel/panel`) |
+| `--email ADDRESS` | `panel user add` | the person's address at Cloudflare Access |
+| `--public-url URL` | `panel run` | `https://` address that people use, when it is not `127.0.0.1` |
+| `--access-team TEAM` / `--access-aud AUD` | `panel run` | sign-in with Cloudflare Access |
+| `--port N` | `ui`, `panel run`, `app new` | port on `127.0.0.1` (default `7780` for `ui`, `7781` for `panel run`, the app's own for `app new`) |
+| `--socket PATH` | `rpc`, `ui`, `panel run`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
 | `--json` | all | accepted no-op (output is always JSON) |
 
 Related: [Manifests and Compose](manifest.md) for input schemas, [Daemon and RPC](daemon-rpc.md) for the remote protocol, [Troubleshooting](troubleshooting.md) for error fixes.
