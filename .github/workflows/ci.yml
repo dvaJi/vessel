@@ -73,6 +73,36 @@ jobs:
       - name: "Integration test: sshd forced-command identity path"
         run: sudo bash scripts/e2e-sshd.sh dist/vessel
 
+      - name: Keep the binary for the app tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: vessel-linux-x64-ci
+          path: dist/vessel
+          retention-days: 1
+
+  apps:
+    name: Deploy the ready-made apps
+    runs-on: ubuntu-24.04
+    needs: [linux-x64]
+    strategy:
+      fail-fast: false
+      matrix:
+        apps: ["n8n grafana", "umami vaultwarden", "uptime-kuma forgejo"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Get the binary
+        uses: actions/download-artifact@v4
+        with:
+          name: vessel-linux-x64-ci
+          path: dist
+
+      - name: "Integration test: deploy with real Docker"
+        run: |
+          chmod +x dist/vessel
+          sudo bash scripts/e2e-apps.sh dist/vessel ${{ matrix.apps }}
+
   site:
     name: Build and test site (vesselops.dev)
     runs-on: ubuntu-24.04

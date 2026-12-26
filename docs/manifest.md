@@ -1,6 +1,6 @@
 # Manifests, inventory and generated Compose
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel uses two JSON documents plus a generated Compose file per release:
 
@@ -105,6 +105,9 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 | `mount_path` | no | `""` | container path for the volume; must start with `/`; defaults to `/data` in Compose |
 | `secrets` | no | `[]` | secret **names** only (`[A-Z0-9_]+`), never values; each becomes a file in `/run/secrets`. See [Variables and secrets](deployment.md#variables-and-secrets) |
 | `arches` | no | `[]` | optional allow-list; if present must contain the destination server arch |
+| `env` | no | `[]` | plain settings as `{"name": "LOG_LEVEL", "value": "info"}`; names `[A-Za-z_][A-Za-z0-9_]*`, each once. Values are stored in the control DB and the Compose file, so put secrets in `secrets` |
+| `command` | no | `[]` | list of arguments that replaces the image's command; its entrypoint stays |
+| `readiness_timeout` | no | `0` | seconds the app may take to answer `readiness`, up to 900; `0` keeps the default, about 5 s, or 30 s when the old release still serves |
 | `exposure` | no | `""` | optional; only `internal` (or empty) is valid for a workload without routes |
 | `routes` | no | `[]` | see below |
 
@@ -123,7 +126,7 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 - manifest: version 1, project/environment required and valid slugs, destination required.
 - destination must exist in the inventory; its `arch` must be valid; a workload's `arches` (when set) must include the destination arch.
 - at least one workload; unique valid workload names; image present; replicas ≥ 1; `mount_path` starts with `/`; `update` empty or `recreate`.
-- secrets names valid; volume names valid and unique.
+- secrets names valid; volume names valid and unique; `env` names valid and unique per workload; `readiness_timeout` ≤ 900.
 - exposure:
   - workload with no routes: `exposure` must be `""` or `internal`.
   - workload with routes: `exposure` must be `""`; a routed workload needs `port` 1–65535 and a valid effective host port; host ports unique across routed workloads; `readiness` starts with `/`.
@@ -179,8 +182,9 @@ Rules and properties:
 - **No privileged surfaces:** the renderer never emits `privileged`, `network_mode`, host namespaces, devices or Docker socket mounts.
 - **Labels:** `vessel.server/project/environment/workload/release` on the service/container for auditing and `docker ps --filter label=vessel.*`.
 - **Volumes:** `volume` mounts at `mount_path` (default `/data`); top-level volume name is `vessel-<project>-<environment>-<volume>` so data survives releases.
+- **Env and command:** the manifest's `env` is written into `environment:` too, with `$` doubled. A variable or secret of the same name that was set with Vessel replaces it. `command` becomes `command`.
 - **Variables and secrets set with Vessel** are not part of the manifest. Variables are written into `environment:`, with `$` doubled so that Compose leaves it alone. A secret appears only as `${VESSEL_SECRET_<NAME>}`, and the second line of the file names the ones it needs: `# Secrets from Vessel: DB_URL`. Vessel passes the values to `docker compose up` in its environment. See [Variables and secrets](deployment.md#variables-and-secrets).
-- **Secrets that the manifest lists:** a name that is also set with `vessel secrets set` becomes a file with that value. Any other name is read from a file on the host: a top-level Compose `secret` with `file: <secrets_base>/<project>/<environment>/<NAME>` (default base `/etc/vessel/secrets`) mounted under `/run/secrets/<NAME>` by Compose. Keep files 0600; `vessel secrets sync --file vessel.json --source DIR` can decrypt SOPS-encrypted sources via fixed-argv `sops --decrypt --output`. Vessel does not store the values of these files or put them in argv/plans/release history; during deploy/rollback it reads declared secret files transiently to scrub matching values (≥4 chars → `***`) from captured job output before persistence.
+- **Secrets that the manifest lists:** a name that is also set with `vessel secrets set` becomes a file with that value. Any other name is read from a file on the host: a top-level Compose `secret` with `file: <secrets_base>/<project>/<environment>/<NAME>` (default base `/etc/vessel/secrets`) mounted under `/run/secrets/<NAME>` by Compose. Keep files 0600, or 0644 in a 0700 directory when the container does not run as root; `vessel secrets sync --file vessel.json --source DIR` can decrypt SOPS-encrypted sources via fixed-argv `sops --decrypt --output`. Vessel does not store the values of these files or put them in argv/plans/release history; during deploy/rollback it reads declared secret files transiently to scrub matching values (≥4 chars → `***`) from captured job output before persistence.
 - **Replicas / memory / restart:** `deploy.replicas` when `replicas > 1`, `mem_limit` when memory is set, `restart: unless-stopped` always.
 
 Release files are written under `<state-dir>/releases/<release-id>/compose.yaml` before the job runs; their paths are stored as `compose_path` on the release row (`vessel history`, `vessel job get`). See [Deployment and releases](deployment.md) for how deploys use them and [Manual escape path](escape.md) for operating them directly.

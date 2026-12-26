@@ -43,6 +43,8 @@ pub struct Args {
     pub source: str = "",
     pub base: str = "",
     pub port: str = "",
+    pub host: str = "",
+    pub exposure: str = "",
     pub workload: str = "",
     pub dry_run: bool = false,
     pub json: bool = false,
@@ -79,6 +81,9 @@ Commands:
   zone add NAME [--account ID] [--inventory PATH]
   fleet status [--inventory PATH]
   status
+  app list
+  app new NAME --server ALIAS --host HOSTNAME --exposure public|access
+          [--project NAME] [--env ENV] [--port N] [--file PATH]   (writes a manifest)
   plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]
   apply --plan PLAN_ID [--provider memory|cloudflare] [--cloudflare-config PATH]
   routes list [--server ALIAS] [--project NAME]
@@ -152,7 +157,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" {
+        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -182,6 +187,8 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--source" { args.source = v }
             else if t == "--base" { args.base = v }
             else if t == "--port" { args.port = v }
+            else if t == "--host" { args.host = v }
+            else if t == "--exposure" { args.exposure = v }
             else if t == "--workload" { args.workload = v }
             i = i + 2u64
         } else if t == "--dry-run" {
@@ -639,6 +646,70 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.daemon.serve(sock, db, sd, provider, cf_path)?
     }
     fail vessel.err.VError.BadRequest { message: "unknown command '${cmd}'" }
+}
+
+priv fn handle_app(args: vessel.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    if sub == "list" {
+        let _ = vessel.cli.output(vessel.apps.AppList { apps: vessel.apps.catalog() })
+        return 0u8
+    }
+    if sub != "new" {
+        fail vessel.err.VError.BadRequest { message: "unknown app subcommand '${sub}'" }
+    }
+    let port: i64 = if args.port.len() > 0u64 { vessel.cli.parse_i64_arg(args.port.clone(), "--port")? } else { 0i64 }
+    if port < 0i64 || port > 65535i64 || (args.port.len() > 0u64 && port == 0i64) {
+        fail vessel.err.VError.BadRequest { message: "--port must be 1..65535" }
+    }
+    let made = vessel.apps.create(vessel.apps.NewApp {
+        app: args.words.get_cloned(2u64) ?? "",
+        server: args.server.clone(),
+        host: args.host.clone(),
+        exposure: args.exposure.clone(),
+        project: args.project.clone(),
+        environment: args.environment.clone(),
+        host_port: port.to_u64(),
+        file: args.file.clone(),
+    })?
+    let taken: bool = try {
+        std.sys.Fs.exists(made.file.clone())?
+    } catch {
+        _ => false,
+    }
+    if taken {
+        fail vessel.err.VError.Conflict { message: "file '${made.file}' already exists; pass another --file" }
+    }
+    let wrote: bool = try {
+        std.sys.write_text(made.file.clone(), "${std.json.encode(made.manifest.clone())}\n")?
+        true
+    } catch {
+        _ => false,
+    }
+    if !wrote {
+        fail vessel.err.VError.Storage { message: "cannot write '${made.file}'" }
+    }
+    let _ = vessel.cli.output(made)
+    0u8
+}
+
+/// `vessel app` only reads the built-in catalog and writes a manifest, so it needs no database.
+pub fn run_app(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let outcome: Result<u8, vessel.err.VError> = try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) {
+            Result.Ok(a) => a,
+            Result.Err(e) => fail e,
+        }
+        Result.Ok(vessel.cli.handle_app(args)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
 }
 
 /// `vessel proxy run`: no database, so it neither waits for the daemon nor keeps it waiting.

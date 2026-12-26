@@ -1,6 +1,6 @@
 # Development guide
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-platform lock caveat, lint policy, the testing strategy, and how to extend commands/ops/providers safely.
 
@@ -25,6 +25,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `edge.blood` | Edge provider ops/outcome, deterministic memory provider, Cloudflare fixed-argv `curl` provider |
 | `settings.blood` | Variables and secrets: `.env` parser, `age` encryption, what a release gets |
 | `secrets.blood` | SOPS/age decrypt hook (`vessel secrets sync`, fixed-argv `sops --decrypt --output`) |
+| `apps.blood` | Ready-made apps: pinned images and settings, turned into a manifest and steps |
 | `compose.blood` | Deterministic Compose renderer and config hash |
 | `exec.blood` | `RunSpec`/`RunResult` and fixed-argv builders (`compose_pull`, `compose_up`, `probe`, `ssh_status`) |
 | `fleet.blood` | Inventory IO/editing and fleet status via a transport callback |
@@ -39,6 +40,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `.github/workflows/ci.yml`, `release.yml` | CI and tagged-release automation |
 | `Makefile` | Optional convenience targets for Linux/macOS |
 | `scripts/e2e-linux.sh`, `scripts/e2e-sshd.sh` | Linux integration checks: daemon socket/RPC/audit/secrets sync; sshd forced-command identity path (run as root) |
+| `scripts/e2e-apps.sh` | Deploys the [ready-made apps](apps.md) with real Docker and checks each one (run as root; name apps to run only those) |
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |
@@ -95,6 +97,7 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 
 | Suite | Coverage |
 |---|---|
+| `apps_tests.blood` (5) | every ready-made app gives a valid, pinned manifest; ports, secrets, steps, bad requests |
 | `core_tests.blood` (6) | hostname/slug/arch checks, FNV-1a/hash helpers, JSON decode behavior, manifest validation (zones, mixed exposure, duplicate host/port, wrong arch), role matrix |
 | `compose_tests.blood` (6) | internal vs exposed rendering, loopback-only ports, secrets/volumes/memory references, replicas, config hash determinism/sensitivity, YAML quoting |
 | `store_tests.blood` (4) | SQLite schema init idempotence, schema version + `synchronous=FULL` + newer-schema refusal, server/workload/placement/release/plan/job roundtrips, idempotency uniqueness, routes/events/principals/stats |
@@ -173,6 +176,7 @@ The Cloudflare adapter is implemented in `edge.blood` (`cloudflare_op`, `cf_curl
 
 ### Add a deployment step or manifest field
 
+- Ready-made app: add it to `catalog` and `workloads` in `apps.blood` with a tag and digest that has `amd64` and `arm64`, a check in `works()` of `scripts/e2e-apps.sh`, and a row in [Ready-made apps](apps.md). To update a version, change the image constant and `version`, then run that script.
 - Manifest field: add it to `vessel.model.WorkloadSpec`/`Manifest` with a default, add validation in `validate_manifest`, use it in `compose.render`/`config_hash`, document it in [Manifests and Compose](manifest.md), and add assertions in `compose_tests.blood`/`core_tests.blood`. Unknown JSON fields are ignored on decode, so old manifests keep working when you add defaulted fields.
 - Deployment step: add an argv builder in `exec.blood`, add the stage in `deploy.blood` (record `set_job_progress`, set `failed_stage`/`failed_msg`, decide compensation), and test success/failure with scripted runners in `deploy_tests.blood`.
 

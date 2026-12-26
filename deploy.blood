@@ -164,11 +164,19 @@ pub const DRAIN_MS: i64 = 10000i64
 
 /// Repeats `spec` until it succeeds or attempts run out. Returns the retries used, or None.
 pub fn wait_ready(spec: vessel.exec.RunSpec, attempts: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<u64> needs { std.sys.Clock } {
+    vessel.deploy.wait_up(spec, attempts, 0u64, run)
+}
+
+/// Like `wait_ready`, but goes on after `attempts` until about `timeout_s` seconds have passed.
+pub fn wait_up(spec: vessel.exec.RunSpec, attempts: u64, timeout_s: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<u64> needs { std.sys.Clock } {
     let attempt: u64 = 0u64
-    while attempt < attempts {
+    let deadline: i64 = vessel.store.now_ns() + timeout_s.to_i64() * 1_000_000_000i64
+    // Counted as well as timed, so the wait also ends when the clock is set back.
+    let most: u64 = if timeout_s * 2u64 > attempts { timeout_s * 2u64 } else { attempts }
+    while attempt < attempts || (attempt < most && vessel.store.now_ns() < deadline) {
         if run(spec.clone()).ok { return Option.Some(attempt) }
         attempt = attempt + 1u64
-        if attempt < attempts {
+        if attempt < most {
             std.sys.Clock.sleep(std.time.millis(vessel.deploy.READINESS_DELAY_MS))
         }
     }
@@ -204,7 +212,7 @@ priv fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadS
     let port: u64 = if rel.upstream_port > 0i64 { rel.upstream_port.to_u64() } else if vessel.compose.is_exposed(spec.clone()) { vessel.compose.host_port(spec.clone()) } else { 0u64 }
     let attempts: u64 = if beside { vessel.deploy.BESIDE_ATTEMPTS } else { vessel.deploy.READINESS_ATTEMPTS }
     if spec.readiness.len() > 0u64 && port > 0u64 {
-        return match vessel.deploy.wait_ready(vessel.exec.probe(port, spec.readiness.clone()), attempts, run) {
+        return match vessel.deploy.wait_up(vessel.exec.probe(port, spec.readiness.clone()), attempts, spec.readiness_timeout, run) {
             Option.Some(retries) => ("", "readiness: ok after ${retries} retries\n"),
             Option.None => ("readiness probe failed for ${spec.readiness}", ""),
         }

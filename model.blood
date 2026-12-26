@@ -17,6 +17,16 @@ pub struct RouteSpec {
     pub exposure: str,
 }
 
+/// Longest `readiness_timeout` a manifest may ask for, in seconds.
+pub const MAX_READINESS_TIMEOUT: u64 = 900u64
+
+/// A plain setting. It is stored and shown like the rest of the manifest, so secrets do not belong here.
+@derive(std.Json, std.Eq, std.Show)
+pub struct EnvVar {
+    pub name: str,
+    pub value: str = "",
+}
+
 @derive(std.Json, std.Eq, std.Show)
 pub struct WorkloadSpec {
     pub name: str,
@@ -32,6 +42,11 @@ pub struct WorkloadSpec {
     pub routes: Vec<RouteSpec> = [],
     pub exposure: str = "",
     pub arches: Vec<str> = [],
+    pub env: Vec<EnvVar> = [],
+    /// Replaces the image's command; the image's entrypoint stays.
+    pub command: Vec<str> = [],
+    /// Seconds an app may take to answer `readiness`; 0 keeps the short default.
+    pub readiness_timeout: u64 = 0,
     /// How a new release takes over: "" starts it beside the old one when that is possible,
     /// "recreate" always stops the old container first.
     pub update: str = "",
@@ -316,6 +331,19 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
             if !valid_secret_name(sec.clone()) {
                 issues.push("workload '${wname}' secret name '${sec}' is invalid")
             }
+        }
+        let env_names: Vec<str> = []
+        for e in w.env.clone() {
+            if !vessel.settings.valid_name(e.name.clone()) {
+                issues.push("workload '${wname}' env name '${e.name}' is invalid")
+            } else if env_names.contains(e.name.clone()) {
+                issues.push("workload '${wname}' sets env '${e.name}' twice")
+            } else {
+                env_names.push(e.name.clone())
+            }
+        }
+        if w.readiness_timeout > MAX_READINESS_TIMEOUT {
+            issues.push("workload '${wname}' readiness_timeout must be at most ${MAX_READINESS_TIMEOUT} seconds")
         }
         if wvolume.len() > 0u64 {
             if !valid_volume_name(wvolume.clone()) {

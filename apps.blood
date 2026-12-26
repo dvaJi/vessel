@@ -1,0 +1,337 @@
+// vessel.apps - ready-made apps: pinned images and the settings each one needs, turned into an ordinary manifest.
+namespace vessel.apps;
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct App {
+    pub name: str,
+    pub title: str,
+    pub version: str,
+    pub about: str,
+    /// Exposure that lets the app do its job; `app new` still asks for one.
+    pub suggested_exposure: str,
+    /// Port on 127.0.0.1. Every app has its own, so they fit on one server together.
+    pub host_port: u64,
+    pub secrets: Vec<str> = [],
+    pub notes: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppList {
+    pub apps: Vec<vessel.apps.App>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NewApp {
+    pub app: str,
+    pub server: str,
+    pub host: str,
+    pub exposure: str,
+    pub project: str = "",
+    pub environment: str = "",
+    pub host_port: u64 = 0,
+    pub file: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreatedApp {
+    pub app: str,
+    pub version: str,
+    pub file: str,
+    /// Shell commands that bring the app up, in order.
+    pub steps: Vec<str>,
+    pub notes: Vec<str>,
+    pub manifest: vessel.model.Manifest,
+}
+
+pub const N8N_IMAGE: str = "docker.io/n8nio/n8n:3.7.6@sha256:159f0a34add1ebc16dfc788997f2c2d7efafc505527ce735564245520df7d7b4"
+pub const UPTIME_KUMA_IMAGE: str = "docker.io/louislam/uptime-kuma:2.5.13-rootless@sha256:26b0f4875aba3fb320be37e797bf1f510c79354bf14e722d15146cb7fdf4de50"
+pub const UMAMI_IMAGE: str = "ghcr.io/umami-software/umami:3.5.1@sha256:3a7d6bc4a873db874c0674fd38cddb2507d416dc7beccacd19e2d196d02222a0"
+pub const POSTGRES_IMAGE: str = "docker.io/library/postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
+pub const GRAFANA_IMAGE: str = "docker.io/grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7"
+pub const VAULTWARDEN_IMAGE: str = "docker.io/vaultwarden/server:1.38.0@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950"
+/// Forgejo 15 is the long-term support line.
+pub const FORGEJO_IMAGE: str = "codeberg.org/forgejo/forgejo:15.0.15-rootless@sha256:976f532ed1953db0464b45f7efacaf5a28da77b57cd2ce56fb5c00a4bc2d8507"
+
+pub fn catalog() -> Vec<vessel.apps.App> {
+    [
+        vessel.apps.App {
+            name: "n8n",
+            title: "n8n",
+            version: "3.7.6",
+            about: "Workflow automation",
+            suggested_exposure: "access",
+            host_port: 5678u64,
+            notes: [
+                "The first visitor creates the owner account, so open it right after the deploy.",
+                "Webhooks from other services cannot pass Cloudflare Access; they need --exposure public.",
+                "The key that encrypts saved credentials is in the volume. Back up the volume as a whole.",
+            ],
+        },
+        vessel.apps.App {
+            name: "uptime-kuma",
+            title: "Uptime Kuma",
+            version: "2.5.13",
+            about: "Uptime monitoring and status pages",
+            suggested_exposure: "access",
+            host_port: 3001u64,
+            notes: [
+                "The first visitor creates the admin account, so open it right after the deploy.",
+                "Status pages for people outside need --exposure public.",
+            ],
+        },
+        vessel.apps.App {
+            name: "umami",
+            title: "Umami",
+            version: "3.5.1",
+            about: "Web analytics, with its own Postgres",
+            suggested_exposure: "public",
+            host_port: 3002u64,
+            secrets: ["POSTGRES_PASSWORD", "APP_SECRET", "TWO_FACTOR_ENCRYPTION_KEY"],
+            notes: [
+                "Umami starts with the login admin / umami. Change that password right after the deploy.",
+                "The tracking script must be reachable by your visitors, so Cloudflare Access would stop it.",
+            ],
+        },
+        vessel.apps.App {
+            name: "grafana",
+            title: "Grafana",
+            version: "13.4.1",
+            about: "Dashboards for metrics and logs",
+            suggested_exposure: "access",
+            host_port: 3003u64,
+            secrets: ["GRAFANA_ADMIN_PASSWORD"],
+            notes: [
+                "Sign in as admin with the password in the GRAFANA_ADMIN_PASSWORD secret file. It only counts on the first start.",
+            ],
+        },
+        vessel.apps.App {
+            name: "vaultwarden",
+            title: "Vaultwarden",
+            version: "1.38.0",
+            about: "Password manager for Bitwarden clients",
+            suggested_exposure: "public",
+            host_port: 3005u64,
+            secrets: ["ADMIN_TOKEN"],
+            notes: [
+                "Sign-up is closed. Open /admin with the token in the ADMIN_TOKEN secret file, invite your address, then register with it.",
+                "Bitwarden apps and browser extensions cannot pass Cloudflare Access.",
+                "Back up the volume before you rely on it.",
+            ],
+        },
+        vessel.apps.App {
+            name: "forgejo",
+            title: "Forgejo",
+            version: "15.0.15",
+            about: "Git hosting",
+            suggested_exposure: "public",
+            host_port: 3004u64,
+            notes: [
+                "Sign-up is closed; the last step creates the first admin and prints its password.",
+                "Git works over HTTPS only, because Vessel publishes no SSH port. Git cannot pass Cloudflare Access.",
+            ],
+        },
+    ]
+}
+
+priv fn setting(name: str, value: str) -> vessel.model.EnvVar {
+    vessel.model.EnvVar { name: name.clone(), value: value.clone() }
+}
+
+/// Workloads in the order they must be deployed. The last one has the route.
+priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.WorkloadSpec> {
+    let url: str = "https://${req.host}"
+    let routes: Vec<vessel.model.RouteSpec> = [vessel.model.RouteSpec { host: req.host.clone(), exposure: req.exposure.clone() }]
+    if req.app == "n8n" {
+        return [vessel.model.WorkloadSpec {
+            name: "n8n",
+            image: vessel.apps.N8N_IMAGE.clone(),
+            port: 5678u64,
+            host_port,
+            readiness: "/healthz/readiness",
+            readiness_timeout: 180u64,
+            volume: "n8n-data",
+            mount_path: "/home/node/.n8n",
+            env: [
+                vessel.apps.setting("N8N_HOST", req.host.clone()),
+                vessel.apps.setting("N8N_EDITOR_BASE_URL", "${url}/"),
+                vessel.apps.setting("N8N_WEBHOOK_URL", "${url}/"),
+                vessel.apps.setting("N8N_PROXY_HOPS", "1"),
+            ],
+            routes,
+        }]
+    }
+    if req.app == "uptime-kuma" {
+        return [vessel.model.WorkloadSpec {
+            name: "uptime-kuma",
+            image: vessel.apps.UPTIME_KUMA_IMAGE.clone(),
+            port: 3001u64,
+            host_port,
+            readiness: "/api/entry-page",
+            readiness_timeout: 180u64,
+            volume: "uptime-kuma-data",
+            mount_path: "/app/data",
+            env: [vessel.apps.setting("UPTIME_KUMA_DB_TYPE", "sqlite")],
+            routes,
+        }]
+    }
+    if req.app == "umami" {
+        // Umami reads these from the environment only, so its start command takes them from the files.
+        let start: str = "export DATABASE_URL=\"postgresql://umami:$(cat /run/secrets/POSTGRES_PASSWORD)@umami-db:5432/umami\" APP_SECRET=\"$(cat /run/secrets/APP_SECRET)\" TWO_FACTOR_ENCRYPTION_KEY=\"$(cat /run/secrets/TWO_FACTOR_ENCRYPTION_KEY)\"; exec sh scripts/start-docker.sh"
+        return [
+            vessel.model.WorkloadSpec {
+                name: "umami-db",
+                image: vessel.apps.POSTGRES_IMAGE.clone(),
+                volume: "umami-db-data",
+                mount_path: "/var/lib/postgresql/data",
+                env: [
+                    vessel.apps.setting("POSTGRES_DB", "umami"),
+                    vessel.apps.setting("POSTGRES_USER", "umami"),
+                    vessel.apps.setting("POSTGRES_PASSWORD_FILE", "/run/secrets/POSTGRES_PASSWORD"),
+                ],
+                secrets: ["POSTGRES_PASSWORD"],
+                exposure: "internal",
+            },
+            vessel.model.WorkloadSpec {
+                name: "umami",
+                image: vessel.apps.UMAMI_IMAGE.clone(),
+                port: 3000u64,
+                host_port,
+                readiness: "/api/heartbeat",
+                readiness_timeout: 180u64,
+                command: ["sh", "-c", start],
+                // A new version changes the database at its start, so the old one must not run beside it.
+                update: vessel.model.UPDATE_RECREATE.clone(),
+                secrets: ["POSTGRES_PASSWORD", "APP_SECRET", "TWO_FACTOR_ENCRYPTION_KEY"],
+                routes,
+            },
+        ]
+    }
+    if req.app == "grafana" {
+        return [vessel.model.WorkloadSpec {
+            name: "grafana",
+            image: vessel.apps.GRAFANA_IMAGE.clone(),
+            port: 3000u64,
+            host_port,
+            readiness: "/api/health",
+            readiness_timeout: 180u64,
+            volume: "grafana-data",
+            mount_path: "/var/lib/grafana",
+            env: [
+                vessel.apps.setting("GF_SERVER_ROOT_URL", "${url}/"),
+                vessel.apps.setting("GF_SECURITY_COOKIE_SECURE", "true"),
+                vessel.apps.setting("GF_SECURITY_ADMIN_PASSWORD__FILE", "/run/secrets/GRAFANA_ADMIN_PASSWORD"),
+            ],
+            secrets: ["GRAFANA_ADMIN_PASSWORD"],
+            routes,
+        }]
+    }
+    if req.app == "vaultwarden" {
+        return [vessel.model.WorkloadSpec {
+            name: "vaultwarden",
+            image: vessel.apps.VAULTWARDEN_IMAGE.clone(),
+            port: 80u64,
+            host_port,
+            readiness: "/alive",
+            readiness_timeout: 60u64,
+            volume: "vaultwarden-data",
+            mount_path: "/data",
+            env: [
+                vessel.apps.setting("DOMAIN", url.clone()),
+                vessel.apps.setting("SIGNUPS_ALLOWED", "false"),
+                vessel.apps.setting("ADMIN_TOKEN_FILE", "/run/secrets/ADMIN_TOKEN"),
+                vessel.apps.setting("IP_HEADER", "CF-Connecting-IP"),
+            ],
+            secrets: ["ADMIN_TOKEN"],
+            routes,
+        }]
+    }
+    [vessel.model.WorkloadSpec {
+        name: "forgejo",
+        image: vessel.apps.FORGEJO_IMAGE.clone(),
+        port: 3000u64,
+        host_port,
+        readiness: "/api/healthz",
+        readiness_timeout: 120u64,
+        volume: "forgejo-data",
+        mount_path: "/var/lib/gitea",
+        env: [
+            vessel.apps.setting("FORGEJO__server__ROOT_URL", "${url}/"),
+            vessel.apps.setting("FORGEJO__server__DISABLE_SSH", "true"),
+            vessel.apps.setting("FORGEJO__security__INSTALL_LOCK", "true"),
+            vessel.apps.setting("FORGEJO__service__DISABLE_REGISTRATION", "true"),
+        ],
+        routes,
+    }]
+}
+
+/// Leaves simple words alone and puts anything else in single quotes for a POSIX shell.
+pub fn sh_quote(s: str) -> str {
+    let plain: bool = s.len() > 0u64
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '/' || c == ':' || c == '@'
+        if !ok { plain = false }
+    }
+    if plain { return s.clone() }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+priv fn steps(app: vessel.apps.App, m: vessel.model.Manifest, file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let dir: str = "${vessel.deploy.SECRETS_BASE}/${m.project}/${m.environment}"
+    if app.secrets.len() > 0u64 {
+        // The files are readable because most images do not run as root; the closed directory protects them.
+        out.push("install -d -m 700 ${dir}")
+        for name in app.secrets.clone() {
+            out.push("[ -e ${dir}/${name} ] || (umask 022 && openssl rand -hex 32 > ${dir}/${name})")
+        }
+    }
+    out.push("vessel plan --file ${vessel.apps.sh_quote(file)}")
+    out.push("vessel apply --plan PLAN_ID --provider cloudflare")
+    for w in m.workloads.clone() {
+        out.push("vessel deploy ${w.name} --server ${m.destination} --project ${m.project} --env ${m.environment} --image ${w.image}")
+    }
+    if app.name == "forgejo" {
+        out.push("docker exec vessel-${m.project}-${m.environment}-forgejo forgejo admin user create --admin --username USERNAME --email EMAIL --random-password")
+    }
+    out
+}
+
+/// Checks the request and builds the manifest and the steps. Writes nothing.
+pub fn create(req: vessel.apps.NewApp) -> vessel.apps.CreatedApp fails { vessel.err.VError } {
+    let found: Option<vessel.apps.App> = Option.None
+    let names: Vec<str> = []
+    for a in vessel.apps.catalog() {
+        names.push(a.name.clone())
+        if a.name == req.app { found = Option.Some(a.clone()) }
+    }
+    let known: str = std.text.join(names, ", ")
+    let app: vessel.apps.App = match found {
+        Option.Some(a) => a,
+        Option.None => fail vessel.err.VError.NotFound { what: "app '${req.app}' (available: ${known})" },
+    }
+    if !vessel.model.valid_name(req.server.clone()) {
+        fail vessel.err.VError.BadRequest { message: "--server must be a server alias" }
+    }
+    if !vessel.model.valid_hostname(req.host.clone()) {
+        fail vessel.err.VError.BadRequest { message: "--host must be a lowercase hostname such as ${app.name}.example.com" }
+    }
+    if req.exposure != vessel.model.EXPOSURE_PUBLIC && req.exposure != vessel.model.EXPOSURE_ACCESS {
+        fail vessel.err.VError.BadRequest { message: "--exposure must be public or access (suggested for ${app.name}: ${app.suggested_exposure})" }
+    }
+    let project: str = if req.project.len() > 0u64 { req.project.clone() } else { app.name.clone() }
+    let environment: str = if req.environment.len() > 0u64 { req.environment.clone() } else { "production" }
+    if !vessel.model.valid_name(project.clone()) || !vessel.model.valid_name(environment.clone()) {
+        fail vessel.err.VError.BadRequest { message: "--project and --env must be lowercase names" }
+    }
+    let host_port: u64 = if req.host_port > 0u64 { req.host_port } else { app.host_port }
+    let manifest = vessel.model.Manifest {
+        project: project.clone(),
+        environment,
+        destination: req.server.clone(),
+        workloads: vessel.apps.workloads(req.clone(), host_port),
+    }
+    let file: str = if req.file.len() > 0u64 { req.file.clone() } else { "${project}.json" }
+    let steps: Vec<str> = vessel.apps.steps(app.clone(), manifest.clone(), file.clone())
+    vessel.apps.CreatedApp { app: app.name.clone(), version: app.version.clone(), file, steps, notes: app.notes.clone(), manifest }
+}

@@ -1,6 +1,6 @@
 # Manual escape path
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is removable. Everything it applies is ordinary files and Docker resources you can inspect and operate without the binary. This is the runbook for an operator when the CLI, daemon or laptop is unavailable. For interpreting errors first, see [Troubleshooting](troubleshooting.md); for command details see [CLI reference](cli.md).
 

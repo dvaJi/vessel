@@ -465,3 +465,20 @@ test "deploy redacts secret file values from job output" {
         assert vessel.deploy.redact_text("value secret123", "secret123") == "value ***"
     }
 }
+
+test "readiness tries longer when the workload asks, and still gives up" {
+    provide { std.sys.Clock.Fixed } {
+        let tries: u64 = 0u64
+        assert vessel.deploy.wait_up(vessel.exec.probe(8080u64, "/health"), 10u64, 0u64, { _ =>
+            tries = tries + 1u64
+            vessel.exec.RunResult { ok: false, exit_code: 7i64 }
+        }) is Option.None
+        assert tries == 10u64
+        tries = 0u64
+        assert vessel.deploy.wait_up(vessel.exec.probe(8080u64, "/health"), 10u64, 60u64, { _ =>
+            tries = tries + 1u64
+            vessel.exec.RunResult { ok: false, exit_code: 7i64 }
+        }) is Option.None
+        assert tries == 120u64
+    }
+}

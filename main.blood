@@ -18,6 +18,8 @@ pub fn main() -> u8 {
             vessel.cli.run_proxy(argv.clone())
         } else if cmd_name == "ui" {
             vessel.cli.run_ui(argv.clone())
+        } else if cmd_name == "app" {
+            vessel.cli.run_app(argv.clone())
         } else {
             let db_path: str = vessel.cli.option_value(argv.clone(), "--db") ?? vessel.cli.DEFAULT_DB.clone()
             let outcome: Result<u8, sql.Error> = try {

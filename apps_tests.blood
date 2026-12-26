@@ -1,0 +1,94 @@
+// Tests for vessel.apps: every ready-made app must give a manifest that Vessel accepts.
+namespace vessel.tests.apps;
+
+fn request(app: str) -> vessel.apps.NewApp {
+    vessel.apps.NewApp { app: app.clone(), server: "hel-1", host: "app.example.com", exposure: "public" }
+}
+
+fn inventory(arch: str) -> vessel.model.Inventory {
+    vessel.model.Inventory {
+        servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "h", arch: arch.clone() }],
+        zones: [vessel.model.ZoneSpec { name: "example.com" }],
+    }
+}
+
+fn error_of(req: vessel.apps.NewApp) -> str {
+    try {
+        let _ = vessel.apps.create(req)?
+        ""
+    } catch {
+        e => vessel.err.detail(e).message,
+    }
+}
+
+test "every app gives a valid manifest with pinned images on both architectures" {
+    let apps = vessel.apps.catalog()
+    assert apps.len() == 6u64
+    for a in apps {
+        let made = vessel.apps.create(request(a.name.clone()))?
+        assert vessel.model.validate_manifest(made.manifest.clone(), inventory("amd64")).len() == 0u64
+        assert vessel.model.validate_manifest(made.manifest.clone(), inventory("arm64")).len() == 0u64
+        assert made.file == "${a.name}.json"
+        let tagged: bool = false
+        for w in made.manifest.workloads.clone() {
+            assert w.image.contains("@sha256:")
+            if w.image.contains(":${a.version}") { tagged = true }
+        }
+        assert tagged
+    }
+}
+
+test "apps do not share a host port" {
+    let ports: Vec<u64> = []
+    for a in vessel.apps.catalog() {
+        assert !ports.contains(a.host_port)
+        ports.push(a.host_port)
+    }
+}
+
+test "every secret an app lists is mounted, and the other way round" {
+    for a in vessel.apps.catalog() {
+        let made = vessel.apps.create(request(a.name.clone()))?
+        let used: Vec<str> = []
+        for w in made.manifest.workloads.clone() {
+            for s in w.secrets.clone() {
+                if !used.contains(s.clone()) { used.push(s.clone()) }
+                assert a.secrets.contains(s.clone())
+            }
+        }
+        assert used.len() == a.secrets.len()
+    }
+}
+
+test "steps create secrets once, deploy the database first and name the project" {
+    let req = request("umami")
+    req.project = "stats"
+    req.environment = "staging"
+    req.host_port = 4000u64
+    req.file = "my stats.json"
+    let made = vessel.apps.create(req)?
+    let text: str = std.text.join(made.steps.clone(), "\n")
+    assert text.contains("[ -e /etc/vessel/secrets/stats/staging/APP_SECRET ] ||")
+    assert text.contains("vessel plan --file 'my stats.json'")
+    let n: u64 = made.steps.len()
+    assert made.steps[n - 2u64].starts_with("vessel deploy umami-db --server hel-1 --project stats --env staging ")
+    assert made.steps[n - 1u64].starts_with("vessel deploy umami --server ")
+    assert made.manifest.workloads[1].host_port == 4000u64
+    assert vessel.apps.sh_quote("it's") == "'it'\\''s'"
+}
+
+test "bad requests say what is wrong" {
+    assert error_of(request("wordpress")).contains("available: n8n, uptime-kuma, umami, grafana, vaultwarden, forgejo")
+    let no_exposure = request("n8n")
+    no_exposure.exposure = ""
+    assert error_of(no_exposure).contains("suggested for n8n: access")
+    let bad_host = request("n8n")
+    bad_host.host = "n8n; rm -rf"
+    assert error_of(bad_host).contains("--host")
+    let bad_project = request("n8n")
+    bad_project.project = "a b"
+    assert error_of(bad_project).contains("--project")
+    let no_server = request("n8n")
+    no_server.server = ""
+    assert error_of(no_server).contains("--server")
+}

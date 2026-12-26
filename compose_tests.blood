@@ -88,3 +88,60 @@ test "yaml_quote escapes quotes and backslashes" {
     assert vessel.compose.yaml_quote("plain") == "\"plain\""
     assert vessel.compose.yaml_quote(r#"a"b\c"#) == r#""a\"b\\c""#
 }
+
+test "env and command reach the container unchanged" {
+    let p = base_params()
+    p.workload = vessel.model.WorkloadSpec {
+        name: "api",
+        image: "img",
+        env: [vessel.model.EnvVar { name: "GREETING", value: "say \"hi\" for $$5" }],
+        command: ["sh", "-c", "echo $(cat /run/secrets/KEY)"],
+    }
+    let text = vessel.compose.render(p)
+    assert text.contains("    environment:\n      GREETING: \"say \\\"hi\\\" for $$$$5\"\n")
+    assert text.contains("    command:\n      - \"sh\"\n      - \"-c\"\n      - \"echo $$$$(cat /run/secrets/KEY)\"\n")
+    let bare = vessel.compose.render(base_params())
+    assert !bare.contains("    environment:\n")
+    assert !bare.contains("    command:\n")
+}
+
+test "env names and the readiness timeout are checked" {
+    let m = vessel.model.Manifest {
+        project: "shop",
+        destination: "hel-1",
+        workloads: [vessel.model.WorkloadSpec {
+            name: "api",
+            image: "img",
+            readiness_timeout: 901u64,
+            env: [
+                vessel.model.EnvVar { name: "OK_1", value: "a" },
+                vessel.model.EnvVar { name: "OK_1", value: "b" },
+                vessel.model.EnvVar { name: "1BAD: x", value: "" },
+            ],
+        }],
+    }
+    let inv = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "h" }] }
+    let text = std.text.join(vessel.model.validate_manifest(m, inv), "; ")
+    assert text.contains("sets env 'OK_1' twice")
+    assert text.contains("env name '1BAD: x' is invalid")
+    assert text.contains("readiness_timeout must be at most 900")
+}
+
+test "one environment block: what is set with Vessel replaces the manifest's value" {
+    let p = base_params()
+    p.workload = vessel.model.WorkloadSpec {
+        name: "api",
+        image: "img",
+        env: [
+            vessel.model.EnvVar { name: "LEVEL", value: "manifest" },
+            vessel.model.EnvVar { name: "TOKEN", value: "manifest" },
+            vessel.model.EnvVar { name: "KEPT", value: "yes" },
+        ],
+    }
+    p.variables = [vessel.settings.NamedValue { name: "LEVEL", value: "set" }]
+    p.secret_names = ["TOKEN"]
+    let text = vessel.compose.render(p)
+    assert text.split("    environment:\n").len() == 2u64
+    assert text.contains("    environment:\n      KEPT: \"yes\"\n      LEVEL: \"set\"\n      TOKEN: ")
+    assert !text.contains("manifest\"")
+}

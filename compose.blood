@@ -67,6 +67,12 @@ pub fn yaml_quote(s: str) -> str {
     out.to_str() ?? "\"\""
 }
 
+/// Quotes a value that must reach the container unchanged: Compose would replace `$NAME` itself.
+pub fn yaml_literal(s: str) -> str {
+    // `$$` is one dollar sign in a Blood string, so this doubles each of them.
+    vessel.compose.yaml_quote(s.replace("$$", "$$$$"))
+}
+
 pub fn render(p: vessel.compose.ComposeParams) -> str {
     let w: vessel.model.WorkloadSpec = p.workload.clone()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -103,6 +109,12 @@ pub fn render(p: vessel.compose.ComposeParams) -> str {
     out.push_str("      vessel.environment: ${q_env}\n")
     out.push_str("      vessel.workload: ${q_workload}\n")
     out.push_str("      vessel.release: ${q_release}\n")
+    if w.command.len() > 0u64 {
+        out.push_str("    command:\n")
+        for c in w.command.clone() {
+            out.push_str("      - ${vessel.compose.yaml_literal(c.clone())}\n")
+        }
+    }
     if w.memory.len() > 0u64 {
         let q_memory: str = vessel.compose.yaml_quote(w.memory.clone())
         out.push_str("    mem_limit: ${q_memory}\n")
@@ -123,10 +135,15 @@ pub fn render(p: vessel.compose.ComposeParams) -> str {
     }
     let as_env: Vec<str> = []
     for s in p.secret_names { if !w.secrets.contains(s.clone()) { as_env.push(s.clone()) } }
-    if p.variables.len() > 0u64 || as_env.len() > 0u64 {
+    // What was set with Vessel comes before the manifest's own value of the same name.
+    let taken: Vec<str> = as_env.clone()
+    for v in p.variables { taken.push(v.name.clone()) }
+    let defaults: Vec<vessel.model.EnvVar> = []
+    for e in w.env.clone() { if !taken.contains(e.name.clone()) { defaults.push(e.clone()) } }
+    if defaults.len() > 0u64 || p.variables.len() > 0u64 || as_env.len() > 0u64 {
         out.push_str("    environment:\n")
-        // `$$` is a dollar sign to Compose, which would read `$NAME` as one of its own variables.
-        for v in p.variables { out.push_str("      ${v.name}: ${vessel.compose.yaml_quote(v.value.replace("$$", "$$$$"))}\n") }
+        for e in defaults { out.push_str("      ${e.name}: ${vessel.compose.yaml_literal(e.value.clone())}\n") }
+        for v in p.variables { out.push_str("      ${v.name}: ${vessel.compose.yaml_literal(v.value.clone())}\n") }
         for s in as_env { out.push_str("      ${s}: \"$${${vessel.settings.PREFIX}${s}}\"\n") }
     }
     if w.secrets.len() > 0u64 {
