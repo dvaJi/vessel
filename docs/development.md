@@ -111,7 +111,7 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `edge_tests.blood` (5) | Cloudflare curl argv (`--config`, `--proto =https`, no token in argv), Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged removal, config/inventory/transport errors, id validation |
 | `settings_tests.blood` (8) | `.env` parsing, levels, what reaches the Compose file and the start, no secret in lists/events/rows/output, rollback, failed deploy, missing key |
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
-| `panel_tests.blood` (11) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
+| `panel_tests.blood` (13) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
 | `runtime_tests.blood` (6) | live state, output without secrets, restart, role `panel` |
 | `daemon_tests.blood` (3, Linux/macOS only) | socketpair frame reads + read timeout (`connection read timed out`), `handle_conn` peer-uid admin status over a real socketpair, malformed-frame `bad_request` |
 

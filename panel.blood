@@ -8,7 +8,9 @@ namespace vessel.panel;
 pub const DEFAULT_PORT: i64 = 7781i64
 pub const DEFAULT_DIR: str = ".vessel/panel"
 pub const MAX_BODY: u64 = 131_072u64
-const WORKERS: u64 = 8u64
+const WORKERS: u64 = 32u64
+/// How many requests may wait for one server, so that a silent one leaves workers for everybody else.
+const PER_SERVER: u64 = 4u64
 
 const R_INDEX: u32 = 0u32
 const R_CSS: u32 = 1u32
@@ -92,6 +94,11 @@ priv const OPS: str = " whoami status servers.list placements.list jobs.list rou
 
 /// The host part of the public address, or "".
 pub fn public_host(cfg: vessel.panel.Config) -> str { cfg.public_url.replace("https://", "") }
+
+/// Where a link for a password leads. Passwords do not work behind Access, so there it is this machine.
+pub fn link_base(cfg: vessel.panel.Config) -> str {
+    if cfg.public_url.len() > 0u64 && !vessel.panel.auth.on(cfg.access.clone()) { cfg.public_url.clone() } else { "http://127.0.0.1:${cfg.port}" }
+}
 
 pub fn valid_public_url(s: str) -> bool {
     s.starts_with("https://") && vessel.model.valid_hostname(s.replace("https://", "")) && "https://${s.replace("https://", "")}" == s
@@ -254,7 +261,6 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
     // The rest changes the panel itself.
     if me.role != vessel.policy.ROLE_ADMINISTRATOR { fail vessel.err.VError.Forbidden { message: "only administrators manage the panel" } }
     let now: i64 = vessel.store.now_ns()
-    let base: str = if cfg.public_url.len() > 0u64 { cfg.public_url.clone() } else { "http://127.0.0.1:${cfg.port}" }
     if action == "servers" {
         // Without ssh-keygen there is no key; the page says so.
         let key: str = "${vessel.panel.ssh.key_path(cfg.dir.clone())}.pub"
@@ -319,7 +325,7 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
         if action == "person.add" { vessel.panel.auth.add_person(p.name.clone(), p.role.clone(), p.email.clone())? }
         let secret: str = vessel.panel.auth.invite(p.name.clone())?
         vessel.panel.store.note(now, me.name.clone(), action, p.name.clone(), "ok")?
-        return std.json.encode(Link { link: vessel.panel.link_url(base, secret) })
+        return std.json.encode(Link { link: vessel.panel.link_url(vessel.panel.link_base(cfg), secret) })
     }
     if action == "person.role" {
         let p = vessel.panel.decoded<Person>(body)?
@@ -337,8 +343,35 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
     fail vessel.err.VError.NotFound { what: "action '${action}'" }
 }
 
+@derive(std.Json)
+struct Target { server: str = "", name: str = "" }
+
+/// The server that a request has to wait for, or "".
+pub fn waits_for(action: str, body: str) -> str {
+    let t: Target = match vessel.model.decode_json<Target>(body) { Result.Ok(t) => t, Result.Err(_) => return "" }
+    if action == "call" || action == "plan" { return t.server.clone() }
+    if action == "server.scan" || action == "server.add" || action == "server.check" { return t.name.clone() }
+    ""
+}
+
+/// Takes one of a server's places in `waiting`. False when they are all taken.
+pub fn enter(mut waiting: Vec<str>, server: str) -> bool {
+    let n: u64 = 0u64
+    for w in waiting { if w == server { n += 1u64 } }
+    if n >= PER_SERVER { return false }
+    waiting.push(server.clone())
+    true
+}
+
+pub fn leave(mut waiting: Vec<str>, server: str) {
+    let rest: Vec<str> = []
+    let left: bool = false
+    for w in waiting { if !left && w == server { left = true } else { rest.push(w.clone()) } }
+    waiting = rest
+}
+
 /// Answers `/api/ACTION` on a worker thread, because it may wait for a server or hash a password.
-pub layer Desk(cfg: vessel.panel.Config): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process } {
+pub layer Desk(cfg: vessel.panel.Config, waiting: std.sync.Shared<std.sync.Mutex<Vec<str>>>): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let q = vessel.panel.Asked {
             action: req.param(0u64) ?? "",
@@ -349,12 +382,24 @@ pub layer Desk(cfg: vessel.panel.Config): http.WorkerHandler needs { std.sys.Clo
             proxied: req.header("X-Forwarded-For").is_some() || req.header("Forwarded").is_some() || req.header("X-Real-IP").is_some() || req.header("Cf-Connecting-Ip").is_some(),
             body: (try std.bytes.to_str(req.body_bytes())).ok() ?? "",
         }
+        let server: str = vessel.panel.waits_for(q.action.clone(), q.body.clone())
+        let inside: bool = server.len() == 0u64
+        // A page asks several things at once, and a healthy server is through with them in no time.
+        for i in 0u64..20u64 {
+            if inside { break }
+            if i > 0u64 { std.sys.Clock.sleep(std.time.millis(100i64)) }
+            inside = std.sync.Shared.with_mutex(waiting, { mut w => vessel.panel.enter(mut w, server) })
+        }
+        if !inside {
+            return http.Outcome.Reply(vessel.ui.guarded(http.Response.text(502u16, vessel.panel.refused(502u16, "busy", "'${server}' is still busy with earlier requests").body.clone()).with_content_type("application/json")))
+        }
         let answer: vessel.panel.Answer = try {
             // `Unix` cannot be shared between threads, so every request takes its own.
             provide { sql.sqlite.Open("${cfg.dir}/panel.db", .{}), std.sys.Unix.Live } {
                 vessel.panel.respond(cfg, q, { spec => vessel.exec.live_run(spec) })
             }
         } catch { _ => vessel.panel.refused(500u16, "storage", "the panel cannot open its database") }
+        if server.len() > 0u64 { std.sync.Shared.with_mutex(waiting, { mut w => vessel.panel.leave(mut w, server) }) }
         http.Outcome.Reply(vessel.ui.guarded(http.Response.text(answer.status, answer.body.clone()).with_content_type("application/json")))
     }
 }
@@ -392,7 +437,9 @@ pub fn serve(cfg: vessel.panel.Config) -> u8 needs { std.sys.Stdio, std.sys.Net,
     let ran: bool = try {
         let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig { workers: WORKERS })?
         defer pool.release()
-        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, vessel.panel.Desk(cfg.clone()), vessel.panel.Front } {
+        let waiting: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(waiting)
+        provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, vessel.panel.Desk(cfg.clone(), waiting), vessel.panel.Front } {
             scope {
                 let workers = fork { pool.run() }
                 let served: bool = try {

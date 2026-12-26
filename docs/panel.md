@@ -84,7 +84,7 @@ Each server's daemon applies the role, not only the page. In production, a deplo
 
 ## More servers
 
-Each server keeps its own daemon, database and log. The panel reaches it over SSH with one key, which may do nothing but talk to that daemon. A server that is down does not hold up the others.
+Each server keeps its own daemon, database and log. The panel reaches it over SSH with one key, which may do nothing but talk to that daemon. At most 4 requests wait for one server at a time, so a few silent servers do not hold up the others.
 
 On the new server, with the daemon running:
 
@@ -124,9 +124,9 @@ With this, people sign in at Cloudflare and need no password here:
    vessel panel run --dir /var/lib/vessel-panel/data --public-url https://panel.example.com --access-team your-team --access-aud AUD_TAG
    ```
 
-4. Give each person the email address they have at Cloudflare: `vessel panel user add alice --role administrator --email alice@example.com`, or on the People page.
+4. Give each person the email address they have at Cloudflare: `vessel panel user add alice --role administrator --email alice@example.com`, or on the People page. They only open the address; they need no link.
 
-The panel checks Cloudflare's signature on every request, so a second way into the same tunnel without Access leads nowhere. An address that belongs to nobody here is refused. Passwords do not work on the public address. They still work on `127.0.0.1`, for the day Cloudflare is down.
+The panel checks Cloudflare's signature on every request, so a second way into the same tunnel without Access leads nowhere. An address that belongs to nobody here is refused. Passwords do not work on the public address. They still work on `127.0.0.1`, for the day Cloudflare is down. The link that comes with a new person is for such a password, so it leads to `127.0.0.1`.
 
 Without `--access-team`, `--public-url` puts the password page on the internet. We advise against it: Blood's `http` package is pre-alpha.
 

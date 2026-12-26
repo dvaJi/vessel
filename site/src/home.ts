@@ -279,7 +279,7 @@ function proof(): string {
         <thead><tr><th scope="col">Check</th><th scope="col">Where</th><th scope="col">Result</th></tr></thead>
         <tbody>
           <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
-          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("108/108")} with background jobs, the panel, the proxy and secrets</td></tr>
+          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("110/110")} with background jobs, the panel, the proxy and secrets</td></tr>
           <tr><th scope="row">CI end to end</th><td>GitHub Actions, Ubuntu 24.04</td><td>${stamp("pass")} daemon socket, RPC, audit, secrets sync, sshd forced command, Docker build</td></tr>
           <tr><th scope="row">Release</th><td>GitHub and GHCR</td><td>${stamp("shipped")} x86-64 and ARM64 binaries, multi-arch image</td></tr>
           <tr><th scope="row">Real host, ${RELEASE_TAG}</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>

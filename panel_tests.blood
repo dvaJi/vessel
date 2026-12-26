@@ -162,6 +162,42 @@ test "with access in front, every request needs its token and nobody signs in wi
     }
 }
 
+test "a link for a password works at the address it names, with and without access" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        let a = person("alice", "administrator")?
+        for access in [true, false] {
+            let cfg = cfg_access()
+            if !access { cfg.access = vessel.panel.auth.Access {} }
+            let who: str = if access { "carl" } else { "cora" }
+            let q = vessel.panel.Asked { action: "person.add", host: "127.0.0.1:7781", token: a.clone(), body: "{\"name\":\"${who}\",\"role\":\"observer\"}" }
+            let made = vessel.panel.respond(cfg.clone(), q, { s => quiet(s) })
+            assert made.status == 200u16
+            let link: str = made.body.split("\"").get_cloned(3u64) ?? ""
+            let at: Vec<str> = link.split("/#link=")
+            let own: str = at.get_cloned(0u64) ?? ""
+            assert own == (if access { "http://127.0.0.1:7781" } else { "https://panel.example.com" })
+            let host: str = own.split("//").get_cloned(1u64) ?? ""
+            let secret: str = at.get_cloned(1u64) ?? ""
+            let used = vessel.panel.Asked { action: "accept", host, origin: own, body: "{\"link\":\"${secret}\",\"password\":\"a long enough one\"}" }
+            assert vessel.panel.respond(cfg.clone(), used, { s => quiet(s) }).status == 200u16
+        }
+    }
+}
+
+test "one server gets four places and the others keep theirs" {
+    let waiting: Vec<str> = []
+    for _ in 0u64..4u64 { assert vessel.panel.enter(mut waiting, "there") }
+    assert !vessel.panel.enter(mut waiting, "there")
+    assert vessel.panel.enter(mut waiting, "here")
+    vessel.panel.leave(mut waiting, "there")
+    assert waiting.len() == 4u64
+    assert vessel.panel.enter(mut waiting, "there")
+    assert vessel.panel.waits_for("call", "{\"server\":\"there\",\"op\":\"status\"}") == "there"
+    assert vessel.panel.waits_for("server.check", "{\"name\":\"there\"}") == "there"
+    assert vessel.panel.waits_for("login", "{\"name\":\"there\"}") == ""
+}
+
 test "foreign names, hidden proxies and other pages are refused" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
         vessel.panel.store.init()?

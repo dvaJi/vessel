@@ -390,7 +390,7 @@ const pages = {
     const { people } = await api('people');
     const again = () => show(true);
     const options = Object.entries(ROLES);
-    const showLink = (name, url) => told('Link for ' + name, p('', 'Send it to them. It works once, within a day, and lets them choose a password.'), copyable(url));
+    const showLink = (name, url) => told('Link for ' + name, p('', behindAccess ? 'With an email address they just open this page and sign in at Cloudflare. This link is for a password on the panel\'s own machine. It works once, within a day.' : 'Send it to them. It works once, within a day, and lets them choose a password.'), copyable(url));
     return [top('People', null, button('Add a person', () => ask('Add a person', [
       field('name', 'Name', { className: 'code', required: true, pattern: '[a-z0-9][a-z0-9._\\-]{0,31}' }, 'Lowercase letters, digits, dot, dash. It appears in the log of every server.'),
       field('role', 'May', { tag: 'select', options: [['observer', 'Viewer: look at everything, change nothing'], ['deployment_agent', 'Developer: change everything except production'], ['administrator', 'Administrator: everything, production and people included']] }),
@@ -585,7 +585,8 @@ function review(server, manifest, plan, secrets, notes, after) {
   const step = p('muted');
   let applied = false;
   let made = {};
-  const fresh = {}; // what was made here; nobody can read it back later
+  const fresh = Object.fromEntries(secrets.map((n) => [n, [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('')]));
+  const sent = new Set(); // written down before sending: an answer can get lost, and nobody can read a secret back
   // The secrets a person signs in with are the ones the notes speak of.
   const logins = secrets.filter((n) => notes.some((x) => x.includes(n)));
   const keys = manifest.workloads.map(newKey);
@@ -605,8 +606,9 @@ function review(server, manifest, plan, secrets, notes, after) {
       step.textContent = 'Making secrets…';
       // What exists stays: a volume from an earlier try was set up with it.
       const have = (await call(server, 'settings.list', where)).settings.filter((s) => s.secret).map((s) => s.name);
-      const values = secrets.filter((n) => !have.includes(n)).map((name) => ({ name, value: [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('') }));
-      if (values.length) { made = await call(server, 'settings.set', { ...where, secret: true, values }); values.forEach((x) => { fresh[x.name] = x.value; }); }
+      const values = secrets.filter((n) => !have.includes(n)).map((name) => ({ name, value: fresh[name] }));
+      values.forEach((x) => sent.add(x.name));
+      if (values.length) made = await call(server, 'settings.set', { ...where, secret: true, values });
     }
     let job;
     for (const [i, w] of manifest.workloads.entries()) {
@@ -616,7 +618,7 @@ function review(server, manifest, plan, secrets, notes, after) {
     }
     const body = [
       made.new_key ? keyNote(made.new_key) : null,
-      logins.map((n) => [p('', el('strong', null, n)), fresh[n] ? copyable(fresh[n]) : p('muted', 'It was set earlier and stays as it was.')]),
+      logins.map((n) => [p('', el('strong', null, n)), sent.has(n) ? copyable(fresh[n]) : p('muted', 'It was set earlier and stays as it was.')]),
       after.map((x) => [p('', 'When it runs, make the first account on the server:'), copyable(x)]),
       logins.length || after.length ? notes.map((n) => p('muted', n)) : null,
     ].flat(9).filter(Boolean);
@@ -768,13 +770,13 @@ async function show(fresh) {
 }
 
 $('out').onclick = async () => { try { await api('logout'); } catch { /* the session ends by itself */ } lost(); };
-addEventListener('hashchange', () => { close(); if (location.hash.startsWith('#link=')) choosePassword(location.hash.slice(6)); else if (token) show(true); });
+addEventListener('hashchange', () => { close(); if (location.hash.startsWith('#link=') && !behindAccess) choosePassword(location.hash.slice(6)); else if (token) show(true); });
 setInterval(() => {
   if (me && !loading && !held && !document.hidden && !dialog.open && !String(getSelection())) show(false);
 }, REFRESH_MS);
 
 try { behindAccess = (await api('hello')).access; } catch { /* the first page says what is wrong */ }
-if (location.hash.startsWith('#link=')) choosePassword(location.hash.slice(6));
+if (location.hash.startsWith('#link=') && !behindAccess) choosePassword(location.hash.slice(6));
 else if (token) show(true);
 else lost();
 "#

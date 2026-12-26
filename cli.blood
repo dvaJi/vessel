@@ -801,7 +801,11 @@ priv fn handle_panel_user(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.C
     vessel.panel.store.note(now, "command line", if sub == "add" { "person.add" } else { "person.link" }, name.clone(), "ok")?
     let known: str = vessel.panel.store.get_meta("url")?
     let base: str = if known.len() > 0u64 { known } else { "http://127.0.0.1:${vessel.panel.DEFAULT_PORT}" }
-    let _ = vessel.cli.output(PersonLink { name, link: vessel.panel.link_url(base, secret), note: "open it within a day to set the password; it works once" })
+    let access: str = vessel.panel.store.get_meta("access")?
+    let note: str = if access.len() > 0u64 {
+        "with an email address, they sign in at ${access} without this link; it sets a password for 127.0.0.1, once, within a day"
+    } else { "open it within a day to set the password; it works once" }
+    let _ = vessel.cli.output(PersonLink { name, link: vessel.panel.link_url(base, secret), note })
     0u8
 }
 
@@ -815,7 +819,8 @@ priv fn open_panel(cfg: vessel.panel.Config, args: vessel.cli.Args) -> Result<u8
                     Result.Ok(vessel.cli.handle_panel_user(args)?)
                 } else {
                     // Links that the command line makes later need the address.
-                    vessel.panel.store.set_meta("url", if cfg.public_url.len() > 0u64 { cfg.public_url.clone() } else { "http://127.0.0.1:${cfg.port}" })?
+                    vessel.panel.store.set_meta("url", vessel.panel.link_base(cfg.clone()))?
+                    vessel.panel.store.set_meta("access", if vessel.panel.auth.on(cfg.access.clone()) { cfg.public_url.clone() } else { "" })?
                     for s in vessel.panel.store.servers()? { vessel.panel.ssh.pin(cfg.dir.clone(), s.clone())? }
                     Result.Ok(0u8)
                 }

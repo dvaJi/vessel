@@ -38,7 +38,7 @@ As of 25 December 2026. **Choose one of the other three if you want a finished p
 
 **These numbers do not come from the same machine or script.** We measured Vessel on a laptop with Ubuntu 24.04 on 24 December 2026: this version's daemon, a small database, 15 seconds of rest, then 8 samples in 40 seconds. The other numbers are from [Gocker's own benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md) on fresh GitHub runners after ten minutes of rest; we did not repeat them.
 
-**The optional [panel](panel.md) is not in these numbers.** It is a process of its own that needed 15 MB right after our end-to-end test (25 December 2026, one sample), once for all servers.
+**The optional [panel](panel.md) is not in these numbers.** It is a process of its own that needs 11 MB at rest, and needed 45 MB right after our end-to-end test, which sends 40 requests at once (25 December 2026, same laptop). One panel serves all servers.
 
 It is also not a like-for-like comparison. The others include a web server for your apps, and Dokploy and Coolify a database server and more. Vessel leaves that work to `cloudflared`, which needs memory of its own that is not counted here. **Updates without a gap need Vessel's optional proxy**, a second small process. It adds about 5 MB, measured on the same laptop with one app; the table shows Vessel without it.
 

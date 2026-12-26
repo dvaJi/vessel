@@ -222,17 +222,18 @@ def main():
     os.killpg(next(p for p in procs if "sshd" in p.args[0]).pid, signal.SIGTERM)
     subprocess.run(["pkill", "-u", str(os.getuid()), "-f", f"ssh: {panel_dir}/"], check=False)
     with socket.create_server(("127.0.0.1", ssh_port), reuse_port=False) as mute:  # accepts and says nothing
-        with concurrent.futures.ThreadPoolExecutor(8) as ex:
-            slow = ex.submit(call, alice, "there", "status", None, "", 502)
+        with concurrent.futures.ThreadPoolExecutor(40) as ex:
+            # As many as several open tabs send, and more than the panel has workers.
+            slow = [ex.submit(call, alice, "there", "status", None, "", 502) for _ in range(40)]
             time.sleep(0.3)
             t = time.time()
             for _ in range(5):
                 call(alice, "here", "status")
             took = time.time() - t
-            expect(took < 2 and not slow.done(), f"five requests took {took:.1f} s beside a silent server")
-            said = slow.result(timeout=40)["message"]
+            expect(took < 2 and not all(f.done() for f in slow), f"five requests took {took:.1f} s beside a silent server")
+            said = [f.result(timeout=40)["message"] for f in slow]
         mute.close()
-    expect("there" in said, f"what is wrong with the silent server: {said}")
+    expect(all("there" in m for m in said), f"what is wrong with the silent server: {said}")
     ok(f"a silent server delays nobody else (5 requests in {took * 1000:.0f} ms)")
 
     api("person.role", {"name": "dan", "role": "observer"}, alice)
@@ -256,6 +257,7 @@ def remove_containers():
         subprocess.run(["docker", "rm", "-f", *ids], stdout=subprocess.DEVNULL)
 
 
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # `timeout` and `pkill` must not skip the cleanup
 try:
     main()
 finally:
