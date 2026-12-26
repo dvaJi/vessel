@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 - `vessel rpc` needs only stdio, `std.sys.Unix` and `std.sys.Net`; it opens **no database** (so it works as an unprivileged SSH forced command).
-- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 1`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
+- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 2`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
 - Local CLI mode is separate: it runs in-process against the local DB as principal `operator`/`administrator`. See [CLI reference](cli.md).
 
 ## Principals and identity
@@ -93,7 +93,7 @@ Request/response examples:
 
 ```sh
 printf '{"v":1,"id":"r1","op":"status"}\n' | vessel rpc --socket /run/vessel/daemon.sock
-# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":1,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
+# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":2,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
 
 printf '{"v":1,"id":"r2","op":"routes.list","payload":"{\\"server\\":\\"hel-1\\"}"}\n' | vessel rpc --socket /run/vessel/daemon.sock
 

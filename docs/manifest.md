@@ -97,7 +97,8 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 | `image` | yes | — | image reference; production deploys must include `@sha256:` |
 | `port` | no | `0` | container port; required (1–65535) for routed workloads |
 | `host_port` | no | `0` | loopback host port for routed workloads; defaults to `port`; effective ports must be unique among routed workloads |
-| `readiness` | no | `""` | HTTP path starting with `/`; probed at `http://127.0.0.1:<host_port><readiness>` |
+| `readiness` | no | `""` | HTTP path starting with `/`; probed on the workload's loopback port. A workload without routes but with a `port` gets a private one for this. Without `readiness` the container must stay up for 3 seconds |
+| `update` | no | `""` | `"recreate"` always stops the old container before the new one starts; empty lets both run for a moment when the [proxy](deployment.md#updates-without-a-gap) is on |
 | `memory` | no | `""` | Compose `mem_limit` string, e.g. `1GiB` |
 | `replicas` | no | `1` | >1 omits `container_name` and adds `deploy.replicas` |
 | `volume` | no | `""` | named volume (lowercase `a-z 0-9 - _`, ≤ 63); unique within the manifest |
@@ -121,7 +122,7 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 
 - manifest: version 1, project/environment required and valid slugs, destination required.
 - destination must exist in the inventory; its `arch` must be valid; a workload's `arches` (when set) must include the destination arch.
-- at least one workload; unique valid workload names; image present; replicas ≥ 1; `mount_path` starts with `/`.
+- at least one workload; unique valid workload names; image present; replicas ≥ 1; `mount_path` starts with `/`; `update` empty or `recreate`.
 - secrets names valid; volume names valid and unique.
 - exposure:
   - workload with no routes: `exposure` must be `""` or `internal`.
@@ -173,8 +174,8 @@ secrets:
 
 Rules and properties:
 
-- **Project name:** top-level `name` and network name are `vessel-<project>-<environment>` so successive release files share one Compose project, network and container identity (a new release recreates the same containers).
-- **Loopback-only ingress:** only workloads with routes get a `ports` entry `127.0.0.1:<host_port>:<port>` (never `0.0.0.0`); `internal` workloads publish no ports.
+- **Project name:** top-level `name` and network name are `vessel-<project>-<environment>` so successive release files share one Compose project, network and container identity (a new release recreates the same containers). Behind the [proxy](deployment.md#updates-without-a-gap) a release has its own service and container, `<workload>-r<release-id>`, with the plain names as network aliases.
+- **Loopback-only ingress:** only workloads with routes get a `ports` entry `127.0.0.1:<host_port>:<port>` (never `0.0.0.0`); `internal` workloads publish a loopback port only when they have a `readiness` path. A release behind the proxy publishes a private port between 20000 and 29999 instead of `host_port`.
 - **No privileged surfaces:** the renderer never emits `privileged`, `network_mode`, host namespaces, devices or Docker socket mounts.
 - **Labels:** `vessel.server/project/environment/workload/release` on the service/container for auditing and `docker ps --filter label=vessel.*`.
 - **Volumes:** `volume` mounts at `mount_path` (default `/data`); top-level volume name is `vessel-<project>-<environment>-<volume>` so data survives releases.

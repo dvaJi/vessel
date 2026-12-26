@@ -64,6 +64,21 @@ export function idleMemory(): Array<{ name: string; mb: number }> {
   });
 }
 
+export interface ProxyFigure { label: string; vessel: string; other: string; values: [number, number] }
+
+/** The proxy measurements, from the table in docs/deployment.md, and the name of the other proxy. */
+export function proxyFigures(): { other: string; rows: ProxyFigure[] } {
+  const rows = readFileSync(join(import.meta.dir, "../../docs/deployment.md"), "utf8").split(/\r?\n/).filter((l) => l.startsWith("|")).map((l) => l.split("|").slice(1, -1).map((c) => c.trim()));
+  const at = rows.findIndex((r) => r[1] === "Vessel proxy");
+  if (at < 0) throw new Error("docs/deployment.md lost its proxy table");
+  const number = (cell: string) => {
+    const m = /^(?:about )?([\d.,]+)/.exec(cell);
+    if (!m) throw new Error(`Not a measured value: ${cell}`);
+    return Number(m[1].replaceAll(",", ""));
+  };
+  return { other: rows[at][2], rows: rows.slice(at + 2, at + 6).map(([label, vessel, other]) => ({ label, vessel: vessel.replace(/^about /, ""), other: other.replace(/^about /, ""), values: [number(vessel), number(other)] })) };
+}
+
 export function dotsFor(megabytes: number): number {
   return Math.round(megabytes / MB_PER_DOT);
 }

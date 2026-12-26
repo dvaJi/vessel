@@ -43,6 +43,15 @@ pub struct ReleaseRow {
     pub state: str,
     pub created_at: i64,
     pub prev_release: i64,
+    /// Stable loopback port that Vessel's proxy serves for this release; 0 when it has no proxy in front.
+    pub listen_port: i64,
+    /// Private loopback port of this release's own container; 0 when Compose publishes the stable port.
+    pub upstream_port: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct SpecRow {
+    pub spec: str,
 }
 
 @derive(sql.Row, std.Json, Eq, Show)
@@ -124,7 +133,7 @@ pub struct JobSummaryRow {
     pub updated_at: i64,
 }
 
-pub const SCHEMA_VERSION: i64 = 1i64
+pub const SCHEMA_VERSION: i64 = 2i64
 
 @derive(std.Json, Eq, Show, Copy)
 pub struct StatusInfo {
@@ -194,7 +203,9 @@ CREATE TABLE IF NOT EXISTS releases(
     compose_path TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'pending',
     created_at INTEGER NOT NULL DEFAULT 0,
-    prev_release INTEGER NOT NULL DEFAULT 0
+    prev_release INTEGER NOT NULL DEFAULT 0,
+    listen_port INTEGER NOT NULL DEFAULT 0,
+    upstream_port INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS routes(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,16 +278,98 @@ CREATE TABLE IF NOT EXISTS meta(
         fail vessel.err.VError.Unsupported { message: "control database schema version ${current} is newer than this binary supports (${vessel.store.SCHEMA_VERSION})" }
     }
     if current < vessel.store.SCHEMA_VERSION {
-        // Baseline migration (version 1). Future steps add ALTER/backfill here, keyed by version.
-        try {
-            let _ = sql.exec(
-                "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [sql.text("${vessel.store.SCHEMA_VERSION}")],
-            )?
-        } catch {
-            e => fail vessel.store.storage_error(e),
+        vessel.store.migrate()?
+    }
+}
+
+/// A statement with its values, in the form a transaction handle takes.
+priv fn bound(s: str, params: [sql.Val]) -> sql.Query {
+    let parts = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
         }
     }
+    b.finish()
+}
+
+/// Version 2 adds the two port columns to `releases`. CREATE TABLE above already gives them to a new
+/// database, so the step looks for the column instead of trusting the recorded version.
+priv fn migrate() needs { sql.Db } fails { vessel.err.VError } {
+    let has_ports: bool = try {
+        let _ = sql.scalar<i64>("SELECT count(upstream_port) FROM releases", [])?
+        true
+    } catch {
+        _ => false,
+    }
+    try {
+        sql.tx_write({ mut tx =>
+            if !has_ports {
+                let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN listen_port INTEGER NOT NULL DEFAULT 0", []))?
+                let _ = tx.exec(vessel.store.bound("ALTER TABLE releases ADD COLUMN upstream_port INTEGER NOT NULL DEFAULT 0", []))?
+            }
+            let _ = tx.exec(vessel.store.bound(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [sql.text("${vessel.store.SCHEMA_VERSION}")],
+            ))?
+        })?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// A setting in `meta`, or "" when it was never set.
+pub fn get_meta(key: str) -> str needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.scalar<str>("SELECT COALESCE((SELECT value FROM meta WHERE key = ?), '')", [sql.text(key)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+pub fn set_meta(key: str, value: str) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [sql.text(key), sql.text(value)],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Takes the lease `key` for `owner` until `until`, unless someone else holds it and it has not run
+/// out at `now`. The database is the only thing the CLI and the daemon share, so it is the lock.
+pub fn try_lease(key: str, owner: str, now: i64, until: i64) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.tx_write({ mut tx =>
+            let held: str = tx.scalar<str>(vessel.store.bound("SELECT COALESCE((SELECT value FROM meta WHERE key = ?), '')", [sql.text(key.clone())]))?
+            let parts: Vec<str> = held.split(" ")
+            let expires: i64 = try { std.num.parse_i64(parts.get_cloned(0u64) ?? "0")? } catch { _ => 0i64 }
+            if held.len() > 0u64 && expires > now && (parts.get_cloned(1u64) ?? "") != owner {
+                false
+            } else {
+                let _ = tx.exec(vessel.store.bound(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [sql.text(key.clone()), sql.text("${until} ${owner}")],
+                ))?
+                true
+            }
+        })?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Gives a lease back, if `owner` (or, with a trailing `*`, an owner with that prefix) still holds it.
+pub fn drop_lease(key: str, owner: str) needs { sql.Db } fails { vessel.err.VError } {
+    let held: str = vessel.store.get_meta(key.clone())?
+    let parts: Vec<str> = held.split(" ")
+    let holder: str = parts.get_cloned(1u64) ?? ""
+    let same: bool = if owner.ends_with("*") { holder.starts_with(owner.replace("*", "")) } else { holder == owner }
+    if holder.len() > 0u64 && same { vessel.store.set_meta(key, "")? }
 }
 
 pub fn schema_version() -> i64 needs { sql.Db } fails { vessel.err.VError } {
@@ -450,6 +543,55 @@ pub fn set_release_state(id: i64, state: str) needs { sql.Db } fails { vessel.er
     }
 }
 
+/// Records the ports a release was rendered with.
+pub fn set_release_ports(id: i64, listen_port: i64, upstream_port: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec("UPDATE releases SET listen_port = ?, upstream_port = ? WHERE id = ?", [sql.int(listen_port), sql.int(upstream_port), sql.int(id)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Makes `next` the active release of its placement in one commit. The proxy follows this row, so
+/// there must be no moment at which it names a release that is half activated.
+pub fn activate_release(next: vessel.store.ReleaseRow, previous: i64, at: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.tx_write({ mut tx =>
+            if previous > 0i64 && previous != next.id {
+                let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'superseded' WHERE id = ?", [sql.int(previous)]))?
+            }
+            let _ = tx.exec(vessel.store.bound("UPDATE releases SET state = 'active' WHERE id = ?", [sql.int(next.id)]))?
+            let _ = tx.exec(vessel.store.bound(
+                "UPDATE placements SET active_release = ?, status = 'deployed', updated_at = ? WHERE server = ? AND project = ? AND environment = ? AND workload = ?",
+                [sql.int(next.id), sql.int(at), sql.text(next.server.clone()), sql.text(next.project.clone()), sql.text(next.environment.clone()), sql.text(next.workload.clone())],
+            ))?
+        })?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Releases that serve traffic through the proxy now: active ones with a stable port, in port order.
+pub fn list_proxied_releases() -> Vec<ReleaseRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<ReleaseRow>(
+            "SELECT id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release, listen_port, upstream_port FROM releases WHERE listen_port > 0 AND id IN (SELECT active_release FROM placements) ORDER BY listen_port, id",
+            [],
+        )?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Every stored workload spec on every server, as JSON text.
+pub fn list_specs() -> Vec<str> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<SpecRow>("SELECT spec FROM workloads", [])?.map({ r => r.spec.clone() })
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
 /// Records which release was active when this one started to roll out.
 pub fn set_release_prev(id: i64, prev_release: i64) needs { sql.Db } fails { vessel.err.VError } {
     try {
@@ -462,7 +604,7 @@ pub fn set_release_prev(id: i64, prev_release: i64) needs { sql.Db } fails { ves
 pub fn get_release(id: i64) -> Option<ReleaseRow> needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.query_opt<ReleaseRow>(
-            "SELECT id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release FROM releases WHERE id = ?",
+            "SELECT id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release, listen_port, upstream_port FROM releases WHERE id = ?",
             [sql.int(id)],
         )?
     } catch {
@@ -473,7 +615,7 @@ pub fn get_release(id: i64) -> Option<ReleaseRow> needs { sql.Db } fails { vesse
 pub fn list_releases(server: str, project: str, environment: str, workload: str) -> Vec<ReleaseRow> needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.query_as<ReleaseRow>(
-            "SELECT id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release FROM releases WHERE server = ? AND project = ? AND environment = ? AND workload = ? ORDER BY id DESC",
+            "SELECT id, server, project, environment, workload, image, config_hash, compose_path, state, created_at, prev_release, listen_port, upstream_port FROM releases WHERE server = ? AND project = ? AND environment = ? AND workload = ? ORDER BY id DESC",
             [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)],
         )?
     } catch {

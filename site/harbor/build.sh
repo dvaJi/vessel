@@ -1,6 +1,6 @@
 #!/bin/sh
 # Compile harbor.blood and the control plane's own policy.blood to ../public/wasm/harbor.wasm.
-# Needs Blood 0.0.22 and wasm-ld (LLVM lld) on PATH. Records source and output hashes in
+# Needs Blood 0.0.23 and wasm-ld (LLVM lld) on PATH. Records source and output hashes in
 # harbor.lock, which `bun test` checks, so a policy change cannot leave the page behind.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

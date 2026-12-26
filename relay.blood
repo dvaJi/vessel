@@ -1,0 +1,860 @@
+// vessel.relay - the proxy process: owns the stable loopback ports and passes each request to the release
+// that serves now.
+//
+// One thread, one poller, no TLS and no host names: every app has its own port, and cloudflared is the only
+// client. Bytes go through unchanged in both directions. HTTP is parsed only to find where a request and its
+// response end, because that is where a kept connection can move to another release without anyone noticing.
+// After `101 Switching Protocols` the rest of the connection is copied blindly (WebSocket).
+//
+// Kept apart from the daemon on purpose: it opens no database and runs no commands, and apps stay reachable
+// while the daemon restarts. It reads `routes.json` at its start and when told to on `control.sock`.
+namespace vessel.relay;
+
+pub const MAX_HEAD: u64 = 65536u64
+pub const MAX_HEADERS: u64 = 200u64
+/// Bytes waiting for one slow side before the other side is no longer read.
+pub const MAX_QUEUED: u64 = 262144u64
+pub const READ_BYTES: u64 = 65536u64
+pub const DIAL_MS: u64 = 3000u64
+pub const DIAL_RETRY_MS: u64 = 100u64
+/// An app may close an idle connection at any time. A younger one is safe to use again.
+pub const REUSE_MS: u64 = 2000u64
+/// Longer than cloudflared keeps an idle connection, so that it is the one to close.
+pub const IDLE_MS: u64 = 600000u64
+pub const HEAD_MS: u64 = 60000u64
+
+const K_LISTENER: u64 = 0u64
+const K_CONTROL: u64 = 1u64
+const K_CLIENT: u64 = 2u64
+const K_UPSTREAM: u64 = 3u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Route {
+    pub listen: i64,
+    pub upstream: i64,
+    pub target: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Routes {
+    pub version: i64 = 1,
+    pub routes: Vec<vessel.relay.Route> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Reply {
+    pub ok: bool,
+    pub message: str = "",
+    pub routes: Vec<vessel.relay.Route> = [],
+    pub connections: i64 = 0,
+}
+
+/// Where a message is. `Head`: its first line and headers have not all arrived.
+@derive(Copy, std.Eq, std.Show)
+pub enum Framing {
+    Head,
+    Sized { left: u64 },
+    Chunked { step: vessel.relay.Chunk },
+    UntilClose,
+    Done,
+    Tunnel,
+}
+
+/// Position inside a chunked body.
+@derive(Copy, std.Eq, std.Show)
+pub enum Chunk {
+    Size { value: u64, digits: u64 },
+    Ext { value: u64 },
+    SizeLf { value: u64 },
+    Data { left: u64 },
+    DataCr,
+    DataLf,
+    /// `len`: bytes of the current trailer line so far.
+    Trailer { len: u64 },
+    TrailerLf { len: u64 },
+}
+
+/// Follows a body through `data`. Returns how many bytes belong to it, or None when it is malformed.
+/// `at` becomes `Done` at its end.
+pub fn follow(mut at: vessel.relay.Framing, data: [u8]) -> Option<u64> {
+    match at {
+        .Head | .Done => Option.Some(0u64),
+        .UntilClose | .Tunnel => Option.Some(data.len()),
+        .Sized { left } => {
+            let n: u64 = if data.len() < left { data.len() } else { left }
+            at = if n == left { Framing.Done } else { Framing.Sized { left: left - n } }
+            Option.Some(n)
+        }
+        .Chunked { step } => vessel.relay.follow_chunks(mut at, step, data),
+    }
+}
+
+/// Strict on purpose: Vessel and the app must agree on where a request ends, so anything unusual ends the
+/// connection instead of being guessed at.
+priv fn follow_chunks(mut at: vessel.relay.Framing, step: vessel.relay.Chunk, data: [u8]) -> Option<u64> {
+    let s: vessel.relay.Chunk = step
+    let i: u64 = 0u64
+    while i < data.len() {
+        let c: u8 = data[i]
+        match s {
+            .Size { value, digits } => {
+                let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10u64 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10u64 } else { 16u64 }
+                if d < 16u64 {
+                    if digits >= 15u64 { return Option.None }
+                    s = Chunk.Size { value: value * 16u64 + d, digits: digits + 1u64 }
+                } else if digits == 0u64 {
+                    return Option.None
+                } else if c == '\r' {
+                    s = Chunk.SizeLf { value }
+                } else if c == ';' || c == ' ' || c == '\t' {
+                    s = Chunk.Ext { value }
+                } else {
+                    return Option.None
+                }
+            }
+            .Ext { value } => {
+                if c == '\n' { return Option.None }
+                if c == '\r' { s = Chunk.SizeLf { value } }
+            }
+            .SizeLf { value } => {
+                if c != '\n' { return Option.None }
+                s = if value == 0u64 { Chunk.Trailer { len: 0u64 } } else { Chunk.Data { left: value } }
+            }
+            .Data { left } => {
+                let rest: u64 = data.len() - i
+                let n: u64 = if rest < left { rest } else { left }
+                s = if n == left { Chunk.DataCr } else { Chunk.Data { left: left - n } }
+                i = i + n - 1u64
+            }
+            .DataCr => {
+                if c != '\r' { return Option.None }
+                s = Chunk.DataLf
+            }
+            .DataLf => {
+                if c != '\n' { return Option.None }
+                s = Chunk.Size { value: 0u64, digits: 0u64 }
+            }
+            .Trailer { len } => {
+                if c == '\n' || len > vessel.relay.MAX_HEAD { return Option.None }
+                s = if c == '\r' { Chunk.TrailerLf { len } } else { Chunk.Trailer { len: len + 1u64 } }
+            }
+            .TrailerLf { len } => {
+                if c != '\n' { return Option.None }
+                if len == 0u64 {
+                    at = Framing.Done
+                    return Option.Some(i + 1u64)
+                }
+                s = Chunk.Trailer { len: 0u64 }
+            }
+        }
+        i = i + 1u64
+    }
+    at = Framing.Chunked { step: s }
+    Option.Some(i)
+}
+
+/// Whether the header block names `token` in its `Connection` header.
+pub fn connection_has(head: [u8], token: str) -> bool {
+    let text: str = vessel.model.ascii_lower(std.text.from_utf8_lossy(head))
+    for line in text.split("\r\n") {
+        if line.starts_with("connection:") {
+            for part in line.replace("connection:", "").split(",") {
+                if part.trim() == token { return true }
+            }
+        }
+    }
+    false
+}
+
+/// What the start of a request says.
+pub enum Asked {
+    Wait,
+    Bad { status: u16 },
+    Head { len: u64, body: vessel.relay.Framing, head_only: bool, keep: bool, path: str },
+}
+
+pub fn read_request(data: [u8]) -> vessel.relay.Asked {
+    let from: u64 = 0u64
+    let end: u64 = try { http.scan_head(data, mut from)? } catch { _ => 0u64 }
+    if end == 0u64 { return if data.len() > vessel.relay.MAX_HEAD { Asked.Bad { status: 431u16 } } else { Asked.Wait } }
+    let limits = http.ConnLimits { max_head: vessel.relay.MAX_HEAD, max_headers: vessel.relay.MAX_HEADERS }
+    let first: Result<http.RequestHead, http.Rejected> = try { Result.Ok(http.parse_head(data, end, limits)?) } catch { e => Result.Err(e) }
+    let parsed: Result<http.RequestHead, http.Rejected> = match first {
+        Result.Ok(h) => Result.Ok(h),
+        // Blood knows the ten common methods and answers 501 to others, such as WebDAV's PROPFIND. Only the
+        // rest of the head matters here, so it is read again under a name Blood knows.
+        Result.Err(e) => if e.status == 501u16 { vessel.relay.parse_as_post(data[0u64..end], limits) } else { Result.Err(e) },
+    }
+    match parsed {
+        Result.Err(e) => Asked.Bad { status: if e.status >= 400u16 { e.status } else { 400u16 } },
+        Result.Ok(h) => {
+            let body: vessel.relay.Framing = if h.chunked { Framing.Chunked { step: Chunk.Size { value: 0u64, digits: 0u64 } } } else if h.content_length > 0u64 { Framing.Sized { left: h.content_length } } else { Framing.Done }
+            let known: bool = first.is_ok()
+            let off: u64 = h.target.off.to_u64()
+            let path: str = if known { std.text.from_utf8_lossy(data[off..off + h.path_len.to_u64()]) } else { "" }
+            Asked.Head { len: end, body, head_only: known && h.method is http.Method.Head, keep: h.keep_alive, path }
+        }
+    }
+}
+
+priv fn parse_as_post(head: [u8], limits: http.ConnLimits) -> Result<http.RequestHead, http.Rejected> {
+    let sp: u64 = std.bytes.find_byte(head, 0u64, head.len(), ' ')
+    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + 4u64)
+    copy.push_str("POST")
+    copy.push_bytes(head[sp..head.len()])
+    try { Result.Ok(http.parse_head(copy.view_of(), copy.len(), limits)?) } catch { e => Result.Err(e) }
+}
+
+/// What the start of a response says. `keep`: the app will take another request on this connection.
+pub enum Answered {
+    Wait,
+    Bad,
+    Head { len: u64, status: u16, body: vessel.relay.Framing, keep: bool },
+}
+
+pub fn read_response(data: [u8], head_only: bool) -> vessel.relay.Answered {
+    let from: u64 = 0u64
+    let end: u64 = try { http.scan_head(data, mut from)? } catch { _ => 0u64 }
+    if end == 0u64 { return if data.len() > vessel.relay.MAX_HEAD { Answered.Bad } else { Answered.Wait } }
+    let parsed: Option<http.ReplyHeadSpan> = try { Option.Some(http.parse_reply_head_span(data[0u64..end], head_only)?) } catch { _ => Option.None }
+    match parsed {
+        Option.None => Answered.Bad,
+        Option.Some(h) => {
+            let body: vessel.relay.Framing = match h.framing {
+                .Empty => Framing.Done,
+                .Chunked => Framing.Chunked { step: Chunk.Size { value: 0u64, digits: 0u64 } },
+                .Sized { len } => if len == 0u64 { Framing.Done } else { Framing.Sized { left: len } },
+                .UntilClose => Framing.UntilClose,
+            }
+            let head: [u8] = data[h.head_start..h.head_end]
+            let keep: bool = !(body is Framing.UntilClose) && if h.minor == 0u8 { vessel.relay.connection_has(head, "keep-alive") } else { !vessel.relay.connection_has(head, "close") }
+            Answered.Head { len: h.body_start, status: h.status, body, keep }
+        }
+    }
+}
+
+/// One client connection and, while it needs one, its connection to the app. Descriptors are raw because
+/// they live in a table; -1 is none.
+struct Conn {
+    open: bool = false,
+    /// Counts the uses of this slot, so an event for an earlier connection is recognised.
+    turn: u64 = 0u64,
+    control: bool = false,
+    client: i32 = -1i32,
+    app: i32 = -1i32,
+    dialing: bool = false,
+    listen: i64 = 0i64,
+    /// Port `app` is connected to.
+    port: i64 = 0i64,
+    from_client: std.bytes.Bytes = std.bytes.Bytes.new(),
+    to_app: std.bytes.Bytes = std.bytes.Bytes.new(),
+    from_app: std.bytes.Bytes = std.bytes.Bytes.new(),
+    to_client: std.bytes.Bytes = std.bytes.Bytes.new(),
+    request: vessel.relay.Framing = Framing.Head,
+    response: vessel.relay.Framing = Framing.Head,
+    /// A request was passed on and its response is not complete.
+    busy: bool = false,
+    head_only: bool = false,
+    keep: bool = true,
+    app_keep: bool = true,
+    answered: bool = false,
+    /// The app stopped reading before the whole request was passed on.
+    lost: bool = false,
+    client_ended: bool = false,
+    client_watched: bool = true,
+    app_watched: bool = false,
+    closing: bool = false,
+    since_ms: u64 = 0u64,
+    dial_until_ms: u64 = 0u64,
+    retry_at_ms: u64 = 0u64,
+}
+
+struct Listener {
+    fd: i32,
+    port: i64,
+    upstream: i64,
+    target: str,
+    paused: bool = false,
+}
+
+struct Relay {
+    dir: str,
+    poll: std.sys.Poller,
+    control: i32,
+    listeners: Vec<vessel.relay.Listener> = [],
+    conns: Vec<vessel.relay.Conn> = [],
+    free: Vec<u64> = [],
+    /// Routes whose port was not free when the proxy started. They are tried again every second.
+    missing: Vec<vessel.relay.Route> = [],
+    retry_at_ms: u64 = 0u64,
+    stop: bool = false,
+}
+
+priv fn token(kind: u64, turn: u64, slot: u64) -> u64 { ((turn % 1000000000u64) * 4294967296u64) + slot * 4u64 + kind }
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000u64 }
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    if fd >= 0i32 {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move f)
+    }
+}
+
+/// Moved bytes, nothing to do now, the end, or a broken connection.
+enum Step { Moved { n: u64 }, Blocked, Ended, Failed }
+
+priv fn step_of(e: std.sys.IoError) -> vessel.relay.Step {
+    match e.kind {
+        .WouldBlock => Step.Blocked,
+        .Other(code) => if code == std.os.EINTR { Step.Blocked } else { Step.Failed },
+        _ => Step.Failed,
+    }
+}
+
+priv fn read_raw(fd: i32, mut into: std.bytes.Bytes) -> vessel.relay.Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: vessel.relay.Step = try {
+        let n: u64 = std.sys.Net.recv_upto(f, mut into, vessel.relay.READ_BYTES)?
+        if n == 0u64 { Step.Ended } else { Step.Moved { n } }
+    } catch { e => vessel.relay.step_of(e) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Sends what the socket takes and drops it from `out`. Returns false when the connection is broken.
+priv fn flush_raw(fd: i32, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: u64 = 0u64
+    let fine: bool = true
+    let more: bool = true
+    let f = std.os.from_raw(fd)
+    while more && sent < out.len() {
+        let put: vessel.relay.Step = try { Step.Moved { n: std.sys.Net.send_from(f, out, sent)? } } catch { e => vessel.relay.step_of(e) }
+        match put {
+            .Moved { n } => { if n == 0u64 { more = false } else { sent = sent + n } }
+            .Blocked => more = false,
+            _ => { more = false; fine = false }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    out.consume(sent)
+    fine
+}
+
+priv fn watch(mut r: vessel.relay.Relay, fd: i32, raw: u64, read: bool, write: bool, known: bool) -> bool needs { std.sys.Poll } {
+    let want: std.sys.Interest = std.sys.Interest.empty()
+    if read { want = want.with(.Readable) }
+    if write { want = want.with(.Writable) }
+    try {
+        if known {
+            std.sys.Poll.modify(mut r.poll, fd, std.sys.Token { raw }, want)?
+        } else {
+            std.sys.Poll.register(mut r.poll, fd, std.sys.Token { raw }, want)?
+        }
+        true
+    } catch { _ => false }
+}
+
+/// Watches `fd` for what is wanted now and returns whether it is registered. Blood refuses to register
+/// interest in nothing, so a side that has to wait is taken out of the poller.
+priv fn aim(mut r: vessel.relay.Relay, fd: i32, raw: u64, read: bool, write: bool, known: bool) -> bool needs { std.sys.Poll } {
+    if !read && !write {
+        if known { vessel.relay.unwatch(mut r, fd) }
+        return false
+    }
+    vessel.relay.watch(mut r, fd, raw, read, write, known)
+}
+
+priv fn unwatch(mut r: vessel.relay.Relay, fd: i32) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.deregister(mut r.poll, fd)?; true } catch { _ => false }
+}
+
+priv fn drop_app(mut r: vessel.relay.Relay, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    let fd: i32 = r.conns[i].app
+    if fd >= 0i32 {
+        vessel.relay.unwatch(mut r, fd)
+        vessel.relay.close_raw(fd)
+    }
+    r.conns[i].app = -1i32
+    r.conns[i].dialing = false
+    r.conns[i].from_app.clear()
+}
+
+priv fn drop_conn(mut r: vessel.relay.Relay, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    if !r.conns[i].open { return }
+    vessel.relay.drop_app(mut r, i)
+    let fd: i32 = r.conns[i].client
+    vessel.relay.unwatch(mut r, fd)
+    vessel.relay.close_raw(fd)
+    let turn: u64 = r.conns[i].turn
+    r.conns[i] = Conn { turn: turn + 1u64 }
+    r.free.push(i)
+}
+
+priv fn upstream_of(r: vessel.relay.Relay, listen: i64) -> i64 {
+    for l in r.listeners { if l.port == listen { return l.upstream } }
+    0i64
+}
+
+priv fn refuse(mut r: vessel.relay.Relay, i: u64, status: u16) {
+    let reason: str = if status == 502u16 { "Bad Gateway" } else if status == 503u16 { "Service Unavailable" } else { "Bad Request" }
+    let body: str = "vessel: ${reason}\n"
+    r.conns[i].to_client.push_str("HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+    r.conns[i].closing = true
+}
+
+/// Starts a connection to the app. A failure is retried until the time for it is over, because an app that
+/// restarts is back in a moment.
+priv fn dial(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    let port: i64 = vessel.relay.upstream_of(r, r.conns[i].listen)
+    if port == 0i64 { vessel.relay.refuse(mut r, i, 503u16); return }
+    let done: bool = false
+    let fd: i32 = try {
+        match move std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port.to_u16()))? {
+            .Connected { fd } => { done = true; std.os.into_raw(move fd) }
+            .InProgress { fd } => std.os.into_raw(move fd),
+        }
+    } catch { _ => -1i32 }
+    if fd < 0i32 { vessel.relay.redial_later(mut r, i, now); return }
+    r.conns[i].app = fd
+    r.conns[i].port = port
+    r.conns[i].dialing = !done
+    r.conns[i].retry_at_ms = 0u64
+    let raw: u64 = vessel.relay.token(K_UPSTREAM, r.conns[i].turn, i)
+    r.conns[i].app_watched = vessel.relay.watch(mut r, fd, raw, done, true, false)
+    if !r.conns[i].app_watched { vessel.relay.drop_app(mut r, i); vessel.relay.refuse(mut r, i, 502u16) }
+}
+
+priv fn redial_later(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    vessel.relay.drop_app(mut r, i)
+    if now >= r.conns[i].dial_until_ms { vessel.relay.refuse(mut r, i, 502u16) } else { r.conns[i].retry_at_ms = now + vessel.relay.DIAL_RETRY_MS }
+}
+
+/// Moves bytes of the client towards the app, up to the end of the current request.
+priv fn take_request(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    if r.conns[i].closing || r.conns[i].from_client.len() == 0u64 { return }
+    if r.conns[i].request is Framing.Head && !r.conns[i].busy {
+        match vessel.relay.read_request(r.conns[i].from_client.view_of()) {
+            .Wait => return,
+            .Bad { status } => { vessel.relay.refuse(mut r, i, status); return }
+            .Head { len, body, head_only, keep, path } => {
+                if r.conns[i].control {
+                    vessel.relay.answer_control(mut r, i, path)
+                    return
+                }
+                let c_port: i64 = r.conns[i].port
+                let stale: bool = r.conns[i].app >= 0i32 && (c_port != vessel.relay.upstream_of(r, r.conns[i].listen) || now - r.conns[i].since_ms > vessel.relay.REUSE_MS)
+                // Between two requests: the moment to follow a switch.
+                if stale { vessel.relay.drop_app(mut r, i) }
+                r.conns[i].busy = true
+                r.conns[i].answered = false
+                r.conns[i].lost = false
+                r.conns[i].request = body
+                r.conns[i].response = Framing.Head
+                r.conns[i].head_only = head_only
+                r.conns[i].keep = keep
+                r.conns[i].since_ms = now
+                r.conns[i].dial_until_ms = now + vessel.relay.DIAL_MS
+                r.conns[i].to_app.push_bytes(r.conns[i].from_client.view_range(0u64, len))
+                r.conns[i].from_client.consume(len)
+                if r.conns[i].app < 0i32 { vessel.relay.dial(mut r, i, now) }
+            }
+        }
+    }
+    if r.conns[i].request is Framing.Head || r.conns[i].request is Framing.Done || r.conns[i].closing { return }
+    let at: vessel.relay.Framing = r.conns[i].request
+    match vessel.relay.follow(mut at, r.conns[i].from_client.view_of()) {
+        Option.None => { vessel.relay.drop_conn(mut r, i) }
+        Option.Some(n) => {
+            r.conns[i].request = at
+            r.conns[i].to_app.push_bytes(r.conns[i].from_client.view_range(0u64, n))
+            r.conns[i].from_client.consume(n)
+        }
+    }
+}
+
+/// Moves bytes of the app towards the client, up to the end of the current response.
+priv fn take_response(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    while r.conns[i].open && r.conns[i].busy && r.conns[i].response is Framing.Head && r.conns[i].from_app.len() > 0u64 {
+        r.conns[i].answered = true
+        match vessel.relay.read_response(r.conns[i].from_app.view_of(), r.conns[i].head_only) {
+            .Wait => return,
+            .Bad => { vessel.relay.fail_response(mut r, i); return }
+            .Head { len, status, body, keep } => {
+                r.conns[i].to_client.push_bytes(r.conns[i].from_app.view_range(0u64, len))
+                r.conns[i].from_app.consume(len)
+                if status == 101u16 {
+                    r.conns[i].response = Framing.Tunnel
+                    r.conns[i].request = Framing.Tunnel
+                } else if status >= 200u16 {
+                    r.conns[i].response = body
+                    r.conns[i].app_keep = keep
+                }
+                // Other 1xx answers come before the real one.
+            }
+        }
+    }
+    if !r.conns[i].open || !r.conns[i].busy || r.conns[i].response is Framing.Head { return }
+    let at: vessel.relay.Framing = r.conns[i].response
+    match vessel.relay.follow(mut at, r.conns[i].from_app.view_of()) {
+        Option.None => { vessel.relay.drop_conn(mut r, i); return }
+        Option.Some(n) => {
+            r.conns[i].response = at
+            r.conns[i].to_client.push_bytes(r.conns[i].from_app.view_range(0u64, n))
+            r.conns[i].from_app.consume(n)
+        }
+    }
+    if at is Framing.Done { vessel.relay.end_exchange(mut r, i, now) }
+}
+
+priv fn end_exchange(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    // An answer before the whole request arrived leaves the rest of it in the way.
+    // What still waits in `to_app` counts too: the next request would be sent behind it.
+    let whole: bool = r.conns[i].request is Framing.Done && r.conns[i].to_app.len() == 0u64 && !r.conns[i].lost
+    r.conns[i].busy = false
+    r.conns[i].request = Framing.Head
+    r.conns[i].since_ms = now
+    if !whole || !r.conns[i].app_keep || r.conns[i].from_app.len() > 0u64 { vessel.relay.drop_app(mut r, i) }
+    // The app said it closes, the client read that, so it expects this connection to end as well.
+    if !whole || !r.conns[i].keep || !r.conns[i].app_keep { r.conns[i].closing = true }
+}
+
+/// The app went away or made no sense. Before the first byte of the answer that is a 502; later the only
+/// honest signal is to cut the connection.
+priv fn fail_response(mut r: vessel.relay.Relay, i: u64) needs { std.sys.Poll, std.sys.Net } {
+    if r.conns[i].response is Framing.Head {
+        vessel.relay.drop_app(mut r, i)
+        vessel.relay.refuse(mut r, i, 502u16)
+    } else {
+        vessel.relay.drop_conn(mut r, i)
+    }
+}
+
+priv fn app_ended(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    if !r.conns[i].busy { vessel.relay.drop_app(mut r, i); return }
+    if r.conns[i].response is Framing.UntilClose {
+        vessel.relay.drop_app(mut r, i)
+        r.conns[i].app_keep = false
+        vessel.relay.end_exchange(mut r, i, now)
+    } else if r.conns[i].response is Framing.Tunnel {
+        vessel.relay.drop_app(mut r, i)
+        r.conns[i].closing = true
+    } else {
+        vessel.relay.fail_response(mut r, i)
+    }
+}
+
+/// Sends what is ready, then tells the poller what this connection waits for.
+priv fn settle(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    if !r.conns[i].open { return }
+    // The next request of a kept connection may be here already.
+    if !r.conns[i].closing { vessel.relay.take_request(mut r, i, now) }
+    if !r.conns[i].open { return }
+    let app: i32 = r.conns[i].app
+    if app >= 0i32 && !r.conns[i].dialing && r.conns[i].to_app.len() > 0u64 {
+        // An app may answer and close without reading the whole request; its answer still counts, so a
+        // failed write only stops the writing.
+        if !vessel.relay.flush_raw(app, mut r.conns[i].to_app) { r.conns[i].to_app.clear(); r.conns[i].lost = true }
+    }
+    if r.conns[i].client_ended && r.conns[i].request is Framing.Tunnel && app >= 0i32 && r.conns[i].to_app.len() == 0u64 {
+        let f = std.os.from_raw(app)
+        let _ = try { std.sys.Net.shutdown_write(f)?; true } catch { _ => false }
+        let _ = std.os.into_raw(move f)
+    }
+    if r.conns[i].to_client.len() > 0u64 && !vessel.relay.flush_raw(r.conns[i].client, mut r.conns[i].to_client) {
+        vessel.relay.drop_conn(mut r, i)
+        return
+    }
+    if r.conns[i].closing && r.conns[i].to_client.len() == 0u64 { vessel.relay.drop_conn(mut r, i); return }
+
+    let turn: u64 = r.conns[i].turn
+    let read_client: bool = !r.conns[i].closing && !r.conns[i].client_ended && r.conns[i].from_client.len() + r.conns[i].to_app.len() < vessel.relay.MAX_QUEUED
+    let write_client: bool = r.conns[i].to_client.len() > 0u64
+    let client: i32 = r.conns[i].client
+    let had_client: bool = r.conns[i].client_watched
+    let has_client: bool = vessel.relay.aim(mut r, client, vessel.relay.token(K_CLIENT, turn, i), read_client, write_client, had_client)
+    r.conns[i].client_watched = has_client
+    if !has_client && (read_client || write_client) { vessel.relay.drop_conn(mut r, i); return }
+    if app >= 0i32 && r.conns[i].app == app {
+        let read_app: bool = !r.conns[i].dialing && r.conns[i].to_client.len() < vessel.relay.MAX_QUEUED
+        let write_app: bool = r.conns[i].dialing || r.conns[i].to_app.len() > 0u64
+        let had_app: bool = r.conns[i].app_watched
+        let has_app: bool = vessel.relay.aim(mut r, app, vessel.relay.token(K_UPSTREAM, turn, i), read_app, write_app, had_app)
+        r.conns[i].app_watched = has_app
+        if !has_app && (read_app || write_app) { vessel.relay.drop_conn(mut r, i) }
+    }
+}
+
+priv fn on_client(mut r: vessel.relay.Relay, i: u64, ev: std.sys.PollEvent, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    if (ev.readable || ev.hangup || ev.error) && !r.conns[i].closing && !r.conns[i].client_ended {
+        match vessel.relay.read_raw(r.conns[i].client, mut r.conns[i].from_client) {
+            .Moved { .. } | .Blocked => (),
+            .Ended => {
+                // Only a tunnel has a use for a client that still listens. Otherwise nobody waits any more.
+                if r.conns[i].request is Framing.Tunnel { r.conns[i].client_ended = true } else { vessel.relay.drop_conn(mut r, i); return }
+            }
+            .Failed => { vessel.relay.drop_conn(mut r, i); return }
+        }
+    } else if ev.error {
+        vessel.relay.drop_conn(mut r, i)
+        return
+    }
+    vessel.relay.settle(mut r, i, now)
+}
+
+priv fn on_app(mut r: vessel.relay.Relay, i: u64, ev: std.sys.PollEvent, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let fd: i32 = r.conns[i].app
+    if fd < 0i32 { return }
+    if r.conns[i].dialing {
+        let f = std.os.from_raw(fd)
+        let ready: bool = try { std.sys.Net.connect_finish(f)?; true } catch { _ => false }
+        let _ = std.os.into_raw(move f)
+        if ready { r.conns[i].dialing = false } else { vessel.relay.redial_later(mut r, i, now) }
+        vessel.relay.settle(mut r, i, now)
+        return
+    }
+    if ev.readable || ev.hangup || ev.error {
+        match vessel.relay.read_raw(fd, mut r.conns[i].from_app) {
+            .Moved { .. } => {
+                // Bytes nobody asked for: this connection cannot be trusted with a request.
+                if r.conns[i].busy { vessel.relay.take_response(mut r, i, now) } else { vessel.relay.drop_app(mut r, i) }
+            }
+            .Blocked => (),
+            _ => vessel.relay.app_ended(mut r, i, now),
+        }
+    }
+    vessel.relay.settle(mut r, i, now)
+}
+
+/// Takes every waiting connection of a listener. Returns false when the process has no room for more.
+priv fn accept_all(mut r: vessel.relay.Relay, fd: i32, listen: i64, now: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Unix } {
+    loop {
+        let f = std.os.from_raw(fd)
+        let full: bool = false
+        let got: i32 = try {
+            let c = if listen == 0i64 { std.sys.Unix.accept(f)? } else { std.sys.Net.accept_nonblocking(f)? }
+            std.os.into_raw(move c)
+        } catch { e => { full = !(e.kind is .WouldBlock); -1i32 } }
+        let _ = std.os.into_raw(move f)
+        if got < 0i32 { return !full }
+        if listen == 0i64 {
+            let c = std.os.from_raw(got)
+            let _ = try { std.sys.Net.set_nonblocking(c, true)?; true } catch { _ => false }
+            let _ = std.os.into_raw(move c)
+        }
+        let i: u64 = if r.free.len() > 0u64 {
+            let last: u64 = r.free[r.free.len() - 1u64]
+            r.free.truncate(r.free.len() - 1u64)
+            last
+        } else {
+            r.conns.push(Conn {})
+            r.conns.len() - 1u64
+        }
+        let turn: u64 = r.conns[i].turn
+        r.conns[i] = Conn { open: true, turn, control: listen == 0i64, client: got, listen, since_ms: now }
+        if !vessel.relay.watch(mut r, got, vessel.relay.token(K_CLIENT, turn, i), true, false, false) { vessel.relay.drop_conn(mut r, i) }
+        // One control connection at a time keeps a blocking accept from stopping the traffic.
+        if listen == 0i64 { return true }
+    }
+}
+
+pub fn routes_file(dir: str) -> str { "${dir}/routes.json" }
+pub fn control_socket(dir: str) -> str { "${dir}/control.sock" }
+
+/// Reads and checks the wanted routes. A missing file means none.
+priv fn wanted(dir: str) -> Result<Vec<vessel.relay.Route>, str> needs { std.sys.Fs } {
+    let path: str = vessel.relay.routes_file(dir)
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    if !exists { return Result.Ok([]) }
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return Result.Err("cannot read ${path}") }
+    match vessel.model.decode_json<vessel.relay.Routes>(text) {
+        Result.Err(_) => Result.Err("${path} is not valid"),
+        Result.Ok(all) => {
+            let seen: Vec<i64> = []
+            for x in all.routes {
+                if x.listen < 1i64 || x.listen > 65535i64 || x.upstream < 1i64 || x.upstream > 65535i64 { return Result.Err("port out of range in ${path}") }
+                if seen.contains(x.listen) { return Result.Err("port ${x.listen} is listed twice") }
+                seen.push(x.listen)
+            }
+            Result.Ok(all.routes.clone())
+        }
+    }
+}
+
+/// Makes the listeners match `routes.json`. New ports are opened first; if one is not free, nothing changes
+/// and the text says which. Returns "" when it worked.
+///
+/// `partly` is for the start: one busy port must not take the other apps down, so it goes to `missing`. A route
+/// that is missing already does not stop later changes to others either.
+priv fn apply_routes(mut r: vessel.relay.Relay, partly: bool) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let want: Vec<vessel.relay.Route> = match vessel.relay.wanted(r.dir.clone()) {
+        Result.Ok(v) => v.clone(),
+        Result.Err(why) => return why.clone(),
+    }
+    let opened: Vec<vessel.relay.Listener> = []
+    let missing: Vec<vessel.relay.Route> = []
+    for x in want {
+        if vessel.relay.upstream_of(r, x.listen) == 0i64 {
+            let fd: i32 = try {
+                let f = std.sys.Net.listen(std.sys.SocketAddr.localhost(x.listen.to_u16()), std.sys.ListenOptions { backlog: 1024i32 })?
+                std.os.into_raw(move f)
+            } catch { _ => -1i32 }
+            if fd >= 0i32 {
+                let f = std.os.from_raw(fd)
+                let _ = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { _ => false }
+                let _ = std.os.into_raw(move f)
+            }
+            if fd < 0i32 || !vessel.relay.watch(mut r, fd, vessel.relay.token(K_LISTENER, 0u64, x.listen.to_u64()), true, false, false) {
+                vessel.relay.close_raw(fd)
+                if partly || r.missing.contains(x) { missing.push(x.clone()); continue }
+                for o in opened { vessel.relay.unwatch(mut r, o.fd); vessel.relay.close_raw(o.fd) }
+                return "cannot listen on 127.0.0.1:${x.listen}"
+            }
+            opened.push(Listener { fd, port: x.listen, upstream: x.upstream, target: x.target.clone() })
+        }
+    }
+    let kept: Vec<vessel.relay.Listener> = []
+    let gone: Vec<i64> = []
+    let old: Vec<vessel.relay.Listener> = r.listeners.clone()
+    for l in old {
+        let next: Option<vessel.relay.Route> = Option.None
+        for x in want { if x.listen == l.port { next = Option.Some(x.clone()) } }
+        match next {
+            Option.Some(x) => kept.push(Listener { fd: l.fd, port: l.port, upstream: x.upstream, target: x.target.clone(), paused: l.paused }),
+            Option.None => {
+                vessel.relay.unwatch(mut r, l.fd)
+                vessel.relay.close_raw(l.fd)
+                gone.push(l.port)
+            }
+        }
+    }
+    for o in opened { kept.push(o.clone()) }
+    r.listeners = kept
+    r.missing = missing
+    // Whoever takes over a released port must get the next request, so idle connections to it end now.
+    for i in 0..r.conns.len() {
+        if r.conns[i].open && !r.conns[i].busy && gone.contains(r.conns[i].listen) { vessel.relay.drop_conn(mut r, i) }
+    }
+    ""
+}
+
+priv fn missing_text(r: vessel.relay.Relay) -> str {
+    let text: str = ""
+    for x in r.missing { text = "${text}${if text.len() > 0u64 { ", " } else { "cannot listen yet on " }}127.0.0.1:${x.listen}" }
+    text
+}
+
+priv fn answer_control(mut r: vessel.relay.Relay, i: u64, path: str) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    let problem: str = if path == "/reload" { vessel.relay.apply_routes(mut r, false) } else if path == "/status" { "" } else { "unknown command" }
+    let routes: Vec<vessel.relay.Route> = []
+    for l in r.listeners { routes.push(Route { listen: l.port, upstream: l.upstream, target: l.target.clone() }) }
+    let open: i64 = 0i64
+    for c in r.conns { if c.open && !c.control { open = open + 1i64 } }
+    let ok: bool = problem.len() == 0u64
+    let body: str = std.json.encode(Reply { ok, message: if ok { vessel.relay.missing_text(r) } else { problem }, routes, connections: open })
+    let line: str = if ok { "200 OK" } else { "409 Conflict" }
+    r.conns[i].from_client.clear()
+    r.conns[i].to_client.push_str("HTTP/1.1 ${line}\r\nContent-Type: application/json\r\nContent-Length: ${body.len() + 1u64}\r\nConnection: close\r\n\r\n${body}\n")
+    r.conns[i].closing = true
+}
+
+/// Retries dials, ends connections that wait too long and opens paused listeners again.
+priv fn tick(mut r: vessel.relay.Relay, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    for i in 0..r.conns.len() {
+        if r.conns[i].open {
+            let retry: u64 = r.conns[i].retry_at_ms
+            let waited: u64 = if now > r.conns[i].since_ms { now - r.conns[i].since_ms } else { 0u64 }
+            if r.conns[i].busy && !r.conns[i].closing && r.conns[i].app < 0i32 && retry > 0u64 && now >= retry {
+                vessel.relay.dial(mut r, i, now)
+                vessel.relay.settle(mut r, i, now)
+            } else if r.conns[i].dialing && now >= r.conns[i].dial_until_ms {
+                vessel.relay.redial_later(mut r, i, now)
+                vessel.relay.settle(mut r, i, now)
+            } else if !r.conns[i].busy && (waited > vessel.relay.IDLE_MS || (r.conns[i].from_client.len() > 0u64 && waited > vessel.relay.HEAD_MS)) {
+                vessel.relay.drop_conn(mut r, i)
+            }
+        }
+    }
+    if r.missing.len() > 0u64 && now >= r.retry_at_ms {
+        r.retry_at_ms = now + 1000u64
+        let _ = vessel.relay.apply_routes(mut r, true)
+    }
+    for j in 0..r.listeners.len() {
+        if r.listeners[j].paused {
+            let fd: i32 = r.listeners[j].fd
+            let raw: u64 = vessel.relay.token(K_LISTENER, 0u64, r.listeners[j].port.to_u64())
+            r.listeners[j].paused = !vessel.relay.watch(mut r, fd, raw, true, false, false)
+        }
+    }
+}
+
+priv fn waits_for_dial(r: vessel.relay.Relay) -> bool {
+    for c in r.conns { if c.open && (c.retry_at_ms > 0u64 || c.dialing) { return true } }
+    false
+}
+
+priv fn on_event(mut r: vessel.relay.Relay, ev: std.sys.PollEvent, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    let raw: u64 = ev.token.raw
+    let turn: u64 = raw / 4294967296u64
+    let kind: u64 = raw % 4u64
+    let slot: u64 = (raw % 4294967296u64) / 4u64
+    if kind == K_CONTROL {
+        let fd: i32 = r.control
+        let _ = vessel.relay.accept_all(mut r, fd, 0i64, now)
+        return
+    }
+    if kind == K_LISTENER {
+        for j in 0..r.listeners.len() {
+            if r.listeners[j].port.to_u64() == slot {
+                let fd: i32 = r.listeners[j].fd
+                let port: i64 = r.listeners[j].port
+                if !vessel.relay.accept_all(mut r, fd, port, now) {
+                    // Out of descriptors. Without a pause the poller would report this port in a tight loop.
+                    vessel.relay.unwatch(mut r, fd)
+                    r.listeners[j].paused = true
+                }
+                return
+            }
+        }
+        return
+    }
+    if slot >= r.conns.len() || !r.conns[slot].open || r.conns[slot].turn % 1000000000u64 != turn { return }
+    if kind == K_CLIENT { vessel.relay.on_client(mut r, slot, ev, now) } else { vessel.relay.on_app(mut r, slot, ev, now) }
+}
+
+/// Runs the proxy until the process ends.
+pub fn serve(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { vessel.err.VError } {
+    if !(std.os.target() is .Linux | .MacOs) {
+        fail vessel.err.VError.Unsupported { message: "the proxy requires Linux or macOS" }
+    }
+    let sock: str = vessel.relay.control_socket(dir.clone())
+    let made: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !made { fail vessel.err.VError.Storage { message: "cannot create '${dir}'" } }
+    // Another proxy that still answers owns the ports; replacing its socket would only hide it.
+    let alive: bool = try { let c = std.sys.Unix.connect(sock.clone())?; std.sys.Net.close_quiet(move c); true } catch { _ => false }
+    if alive { fail vessel.err.VError.Conflict { message: "a proxy already runs for '${dir}'" } }
+    let _ = try { std.sys.Fs.remove(sock.clone())?; true } catch { _ => false }
+    let control: i32 = try { std.os.into_raw(move std.sys.Unix.listen_with_mode(sock.clone(), 16, 0o600u32)?) } catch { _ => fail vessel.err.VError.Storage { message: "cannot listen on '${sock}'" } }
+    let poll: std.sys.Poller = try { std.sys.Poll.open()? } catch { _ => fail vessel.err.VError.Execution { message: "cannot open a poller" } }
+    let r: vessel.relay.Relay = Relay { dir: dir.clone(), poll: move poll, control }
+    let watched: bool = vessel.relay.watch(mut r, control, vessel.relay.token(K_CONTROL, 0u64, 0u64), true, false, false)
+    if !watched { fail vessel.err.VError.Execution { message: "cannot watch '${sock}'" } }
+    let problem: str = vessel.relay.apply_routes(mut r, true)
+    if problem.len() > 0u64 { fail vessel.err.VError.Execution { message: problem } }
+    let _ = vessel.cli.output(Reply { ok: true, message: if r.missing.len() > 0u64 { "proxy ready; ${vessel.relay.missing_text(r)}" } else { "proxy ready" } })
+
+    let events: Vec<std.sys.PollEvent> = []
+    let last_tick: u64 = vessel.relay.now_ms()
+    while !r.stop {
+        let wait_ns: u64 = if vessel.relay.waits_for_dial(r) { 50000000u64 } else { 1000000000u64 }
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut r.poll, mut events, Option.Some(wait_ns))? } catch { _ => 0u64 }
+        let now: u64 = vessel.relay.now_ms()
+        for ev in events { vessel.relay.on_event(mut r, ev, now) }
+        if now - last_tick >= 50u64 {
+            vessel.relay.tick(mut r, now)
+            last_tick = now
+        }
+    }
+    0u8
+}

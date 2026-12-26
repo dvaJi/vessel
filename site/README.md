@@ -34,7 +34,7 @@ bun test                # generator outputs, links, assets, the Blood WASM modul
 | `robots.txt`, `sitemap.xml`, `404.html` | Discoverability and fallback page |
 | `blood/sim.blood.txt`, `blood/package.blood.txt` | Readable copy of the Blood WASM simulator source |
 | `wasm/vessel-sim.wasm` | Blood 0.0.22 wasm32 module (5,815 bytes, zero host imports) |
-| `wasm/harbor.wasm` | Sea, ship, request-gate, diagram-traffic, memory-plot and tank simulations (Blood 0.0.22, zero host imports) |
+| `wasm/harbor.wasm` | Sea, ship, request-gate, diagram-traffic, memory-plot, tank and request-stream simulations (Blood 0.0.23, zero host imports) |
 | `wasm/artery.wasm` | The artery that runs down the landing page (Blood 0.0.22, zero host imports) |
 | `assets/site.css`, `assets/app.js`, `assets/harbor.js`, `assets/artery.js` | Visual system, client runtime, WebGL2 exhibits (home page and docs pages with a figure), artery (home page only). Linked with a content hash |
 | `stills/` | Images shown without WebGL2, WebAssembly or script |
@@ -90,7 +90,7 @@ Colour means one thing everywhere: crimson is alive (the active release, a reque
 
 Exhibits run only while visible, use larger dots when frames are slow, draw a still under `prefers-reduced-motion`, and recover from a lost context. Without WebGL2 or WebAssembly the images in `public/stills/` stay in place and the page still works.
 
-Rebuild after changing `harbor.blood` **or the root `policy.blood`** (Blood 0.0.22 and `wasm-ld` on `PATH`):
+Rebuild after changing `harbor.blood` **or the root `policy.blood`** (Blood 0.0.23 and `wasm-ld` on `PATH`):
 
 ```sh
 sh site/harbor/build.sh

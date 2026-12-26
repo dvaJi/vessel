@@ -136,7 +136,7 @@ pub fn output_for_job(buf: std.bytes.Bytes, spec: vessel.model.WorkloadSpec, pro
     vessel.deploy.clip(redacted.clone(), vessel.deploy.MAX_OUTPUT_BYTES)
 }
 
-priv fn step_line(res: vessel.exec.RunResult) -> str {
+pub fn step_line(res: vessel.exec.RunResult) -> str {
     let status: str = if res.ok { "ok" } else if res.timed_out { "timeout" } else { "failed" }
     let out_part: str = vessel.deploy.clip(res.stdout.clone(), 1024u64)
     let err_part: str = vessel.deploy.clip(res.stderr.clone(), 1024u64)
@@ -154,24 +154,103 @@ priv fn step_error(res: vessel.exec.RunResult) -> str {
 }
 
 pub const READINESS_ATTEMPTS: u64 = 10u64
+/// With the old release still serving, waiting longer costs nothing.
+pub const BESIDE_ATTEMPTS: u64 = 60u64
 pub const READINESS_DELAY_MS: i64 = 500i64
+/// How long a container without a readiness check must stay up before it counts as started.
+pub const SETTLE_MS: i64 = 3000i64
+/// Time for requests that began on the old release to finish after traffic has moved.
+pub const DRAIN_MS: i64 = 10000i64
 
-/// Probes `readiness` on loopback port `port` until it answers or attempts run out.
-/// Returns the retry count used on success, or None when the probe never became ready.
-pub fn wait_ready(port: u64, readiness: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<u64> needs { std.sys.Clock } {
-    if readiness.len() == 0u64 || port == 0u64 { return Option.None }
+/// Repeats `spec` until it succeeds or attempts run out. Returns the retries used, or None.
+pub fn wait_ready(spec: vessel.exec.RunSpec, attempts: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<u64> needs { std.sys.Clock } {
     let attempt: u64 = 0u64
-    while attempt < vessel.deploy.READINESS_ATTEMPTS {
-        let probe_res: vessel.exec.RunResult = run(vessel.exec.probe(port, readiness.clone()))
-        if probe_res.ok {
-            return Option.Some(attempt)
-        }
+    while attempt < attempts {
+        if run(spec.clone()).ok { return Option.Some(attempt) }
         attempt = attempt + 1u64
-        if attempt < vessel.deploy.READINESS_ATTEMPTS {
+        if attempt < attempts {
             std.sys.Clock.sleep(std.time.millis(vessel.deploy.READINESS_DELAY_MS))
         }
     }
     Option.None
+}
+
+/// Looks twice at the containers of a service. Returns what is wrong, or "" when all of them run and
+/// none restarted in between. One look is not enough: a container that crashes and restarts in a loop
+/// is "running" part of the time.
+priv fn settle(compose_path: str, service: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Clock } {
+    let listed: vessel.exec.RunResult = run(vessel.exec.compose_ids(compose_path, service))
+    if !listed.ok { return "cannot list the container: ${vessel.deploy.step_error(listed.clone())}" }
+    let ids: Vec<str> = []
+    for line in listed.stdout.split("\n") {
+        if line.trim().len() > 0u64 { ids.push(line.trim().clone()) }
+    }
+    if ids.len() == 0u64 { return "no container was started" }
+    let before: vessel.exec.RunResult = run(vessel.exec.container_state(ids.clone()))
+    std.sys.Clock.sleep(std.time.millis(vessel.deploy.SETTLE_MS))
+    let after: vessel.exec.RunResult = run(vessel.exec.container_state(ids.clone()))
+    if !before.ok || !after.ok { return "cannot inspect the container" }
+    for line in after.stdout.split("\n") {
+        let state: str = line.trim().clone()
+        if state.len() > 0u64 && !state.starts_with("running ") { return "the container does not stay up (${state})" }
+    }
+    if before.stdout.trim() != after.stdout.trim() { return "the container restarted right after it started" }
+    ""
+}
+
+/// Checks a release that was just started. Returns (what is wrong or "", line for the job output).
+priv fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Clock } {
+    let beside: bool = rel.listen_port > 0i64
+    let port: u64 = if rel.upstream_port > 0i64 { rel.upstream_port.to_u64() } else if vessel.compose.is_exposed(spec.clone()) { vessel.compose.host_port(spec.clone()) } else { 0u64 }
+    let attempts: u64 = if beside { vessel.deploy.BESIDE_ATTEMPTS } else { vessel.deploy.READINESS_ATTEMPTS }
+    if spec.readiness.len() > 0u64 && port > 0u64 {
+        return match vessel.deploy.wait_ready(vessel.exec.probe(port, spec.readiness.clone()), attempts, run) {
+            Option.Some(retries) => ("", "readiness: ok after ${retries} retries\n"),
+            Option.None => ("readiness probe failed for ${spec.readiness}", ""),
+        }
+    }
+    let line: str = ""
+    if beside {
+        // Traffic is about to move here, so "the process runs" is not enough: it has to answer.
+        match vessel.deploy.wait_ready(vessel.exec.probe_any(port), attempts, run) {
+            Option.Some(retries) => line = "answers: ok after ${retries} retries\n",
+            Option.None => return ("the app did not answer HTTP on its port", ""),
+        }
+    }
+    let problem: str = vessel.deploy.settle(rel.compose_path.clone(), vessel.deploy.service_of(rel.clone()), run)
+    if problem.len() > 0u64 { return (problem, line) }
+    ("", "${line}running: ok\n")
+}
+
+priv fn service_of(rel: vessel.store.ReleaseRow) -> str {
+    vessel.compose.service_name(rel.workload.clone(), rel.id, rel.listen_port > 0i64)
+}
+
+priv fn require_release(id: i64) -> vessel.store.ReleaseRow needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_release(id)? {
+        Option.Some(r) => r.clone(),
+        Option.None => fail vessel.err.VError.NotFound { what: "release ${id}" },
+    }
+}
+
+/// The release that serves `rel`'s placement now.
+priv fn serving(rel: vessel.store.ReleaseRow) -> Option<vessel.store.ReleaseRow> needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_placement(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone())? {
+        Option.Some(p) => if p.active_release > 0i64 { vessel.store.get_release(p.active_release)? } else { Option.None },
+        Option.None => fail vessel.err.VError.NotFound { what: "placement for '${rel.workload}' on '${rel.server}'" },
+    }
+}
+
+/// Owner name of the proxy lease. The daemon's start gives back what an earlier daemon still held.
+priv fn lease_owner(principal: str, job_id: i64) -> str {
+    if principal == vessel.deploy.LOCAL_PRINCIPAL { "operator-${job_id}" } else { "daemon-${job_id}" }
+}
+
+/// How a rollout ended: `stage` is where it failed, or "" when `next` is active.
+struct Rollout {
+    stage: str = "",
+    message: str = "",
+    log: str = "",
 }
 
 pub fn resolve_project(server: str, environment: str, workload: str, project_hint: str) -> str needs { sql.Db } fails { vessel.err.VError } {
@@ -259,11 +338,21 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
         }
     }
 
+    let side_by_side: bool = vessel.compose.can_run_beside(spec.clone()) && vessel.proxy.enabled()?
+    let listen_port: u64 = if side_by_side { vessel.compose.host_port(spec.clone()) } else { 0u64 }
+    vessel.proxy.require_free_port(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), listen_port.to_i64())?
+
     let created_at: i64 = vessel.store.now_ns()
     let prev_release: i64 = placement.active_release
     let target: str = vessel.deploy.job_target(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())
     let release_id: i64 = vessel.store.insert_release(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), req.image.clone(), prev_release, created_at)?
+    // An internal workload has no published port, so a readiness check needs one of its own.
+    let probe_only: bool = !vessel.compose.is_exposed(spec.clone()) && spec.readiness.len() > 0u64 && spec.port > 0u64 && spec.replicas <= 1u64
+    let upstream_port: u64 = if side_by_side || probe_only { vessel.proxy.pick_port(release_id)? } else { 0u64 }
+    vessel.store.set_release_ports(release_id, listen_port.to_i64(), upstream_port.to_i64())?
     let params: vessel.compose.ComposeParams = vessel.compose.ComposeParams {
+        upstream_port,
+        side_by_side,
         server: req.server.clone(),
         project: project.clone(),
         environment: req.environment.clone(),
@@ -307,87 +396,213 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
     vessel.deploy.Prepared { job: vessel.deploy.require_job(job_id)?, work: Option.Some(work) }
 }
 
-/// Runs a prepared deploy: pull, up, readiness, then activation or compensation.
-priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
-    let job_id: i64 = work.job_id
-    let release_id: i64 = work.release
-    let target: str = vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())
-    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
-    let compose_path: str = match vessel.store.get_release(release_id)? {
-        Option.Some(r) => r.compose_path.clone(),
-        Option.None => fail vessel.err.VError.NotFound { what: "release ${release_id}" },
-    }
-    // Read now, not when the job was queued: another job may have changed the active release since.
-    let prev_release: i64 = match vessel.store.get_placement(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())? {
-        Option.Some(p) => p.active_release,
-        Option.None => fail vessel.err.VError.NotFound { what: "placement for '${work.workload}' on '${work.server}'" },
-    }
-    vessel.store.set_release_prev(release_id, prev_release)?
-    let pending: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: work.image.clone(), error: "" })
-    vessel.store.set_job_progress(job_id, "running", "pull", pending.clone(), "", vessel.store.now_ns())?
+/// Stops and removes the container of `rel`, unless `rel` is what serves now. The answer can change
+/// while a job waits, so it is read under the lease and the lease is held until the container is gone.
+/// Returns a line for the job output. The caller gives the lease back.
+pub fn remove_idle(rel: vessel.store.ReleaseRow, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.proxy.lock(owner)?
+    if vessel.deploy.is_active(rel.id)? { return "keep release ${rel.id}: it is active again\n" }
+    "remove release ${rel.id}: ${vessel.deploy.step_line(run(vessel.exec.compose_remove(rel.compose_path.clone(), vessel.deploy.service_of(rel.clone()))))}\n"
+}
 
-    let output: std.bytes.Bytes = std.bytes.Bytes.new()
-    let failed_stage: str = ""
-    let failed_msg: str = ""
-
-    let pull_res: vessel.exec.RunResult = run(vessel.exec.compose_pull(compose_path.clone()))
-    output.push_str("pull: ${vessel.deploy.step_line(pull_res.clone())}\n")
-    vessel.store.set_job_progress(job_id, "running", "pull", pending.clone(), vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
-    if !pull_res.ok {
-        failed_stage = "pull"
-        failed_msg = vessel.deploy.step_error(pull_res.clone())
+/// Starts `next` and makes it the active release, or puts everything back as it was. Used by deploys
+/// and rollbacks; `up_stage` is the name they give the start in the job.
+///
+/// With a proxied `next` the old container keeps serving until the proxy has moved the traffic, so a
+/// failure only removes the new one. The exception is an old container that still publishes the stable
+/// port itself: the proxy can take the port only after it is gone, which is one short gap.
+priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, up_stage: str, before: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.deploy.Rollout needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let owner: str = vessel.deploy.lease_owner(work.principal.clone(), work.job_id)
+    defer vessel.proxy.unlock(owner.clone())
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: next.id, image: work.image.clone(), error: "" })
+    let log: std.bytes.Bytes = std.bytes.Bytes.new()
+    log.push_str(before)
+    let old: Option<vessel.store.ReleaseRow> = vessel.deploy.serving(next.clone())?
+    // Two rollbacks to one release can wait in the queue. The second has nothing to start, and must
+    // not clean up what serves.
+    if vessel.deploy.is_active(next.id)? {
+        return vessel.deploy.Rollout { log: "${before}release ${next.id} is already active\n" }
     }
+    let beside: bool = next.listen_port > 0i64
+    let old_proxied: bool = match old.clone() { Option.Some(o) => o.listen_port > 0i64, Option.None => false }
+    let stage: str = ""
+    let message: str = ""
+    // What the steps below took away from the old release, and so what a failure has to give back.
+    let old_stopped: bool = false
+    let proxy_moved: bool = false
 
-    if failed_stage.len() == 0u64 {
-        let up_res: vessel.exec.RunResult = run(vessel.exec.compose_up(compose_path.clone()))
-        output.push_str("up: ${vessel.deploy.step_line(up_res.clone())}\n")
-        vessel.store.set_job_progress(job_id, "running", "up", pending.clone(), vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
-        if !up_res.ok {
-            failed_stage = "up"
-            failed_msg = vessel.deploy.step_error(up_res.clone())
+    if beside {
+        let dir: str = vessel.store.get_meta(vessel.proxy.DIR_KEY.clone())?
+        let res: vessel.exec.RunResult = run(vessel.proxy.ping(dir))
+        if !res.ok {
+            log.push_str("proxy: ${vessel.deploy.step_line(res.clone())}\n")
+            stage = "proxy"
+            message = "the proxy does not answer: ${vessel.deploy.step_error(res.clone())}"
         }
-    }
-
-    if failed_stage.len() == 0u64 && spec.readiness.len() > 0u64 && vessel.compose.host_port(spec.clone()) > 0u64 {
-        let port: u64 = vessel.compose.host_port(spec.clone())
-        match vessel.deploy.wait_ready(port, spec.readiness.clone(), run) {
-            Option.Some(retries) => output.push_str("readiness: ok after ${retries} retries\n"),
-            Option.None => {
-                failed_stage = "readiness"
-                failed_msg = "readiness probe failed for ${spec.readiness}"
-            }
-        }
-        vessel.store.set_job_progress(job_id, "running", "readiness", pending.clone(), vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
-    }
-
-    if failed_stage.len() > 0u64 {
-        output.push_str("failed at ${failed_stage}: ${failed_msg}\n")
-        if prev_release > 0i64 {
-            match vessel.store.get_release(prev_release)? {
-                Option.Some(prev) => {
-                    let comp: vessel.exec.RunResult = run(vessel.exec.compose_up(prev.compose_path.clone()))
-                    output.push_str("compensate: ${vessel.deploy.step_line(comp.clone())}\n")
-                }
+    } else if old_proxied {
+        // The new container publishes the stable port, so the proxy has to let go of it first.
+        vessel.proxy.lock(owner.clone())?
+        old = vessel.deploy.serving(next.clone())?
+        proxy_moved = true
+        let res: vessel.exec.RunResult = vessel.proxy.load(Option.Some(next.clone()), run)?
+        log.push_str("proxy: release the port: ${vessel.deploy.step_line(res.clone())}\n")
+        if res.ok {
+            old_stopped = true
+            match old.clone() {
+                Option.Some(o) => log.push_str("stop release ${o.id}: ${vessel.deploy.step_line(run(vessel.exec.compose_remove(o.compose_path.clone(), vessel.deploy.service_of(o.clone()))))}\n"),
                 Option.None => (),
             }
+        } else {
+            stage = "proxy"
+            message = "the proxy did not release port: ${vessel.deploy.step_error(res.clone())}"
         }
-        vessel.store.set_release_state(release_id, "failed")?
-        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: work.image.clone(), error: failed_msg.clone() })
-        let finished_at: i64 = vessel.store.now_ns()
-        vessel.store.set_job_progress(job_id, "failed", failed_stage.clone(), result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
-        vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "deploy", target.clone(), "failed", failed_stage.clone())?
-        return
     }
 
-    if prev_release > 0i64 {
-        vessel.store.set_release_state(prev_release, "superseded")?
+    if stage.len() == 0u64 {
+        // Compose replaces the old container here, except when each release has its own.
+        if !beside { old_stopped = true }
+        let up_res: vessel.exec.RunResult = run(vessel.exec.compose_up(next.compose_path.clone()))
+        log.push_str("up: ${vessel.deploy.step_line(up_res.clone())}\n")
+        vessel.store.set_job_progress(work.job_id, "running", up_stage.clone(), pending.clone(), vessel.deploy.output_for_job(log, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
+        if !up_res.ok {
+            stage = up_stage.clone()
+            message = vessel.deploy.step_error(up_res.clone())
+        }
     }
-    vessel.store.set_release_state(release_id, "active")?
-    let finished_at: i64 = vessel.store.now_ns()
-    vessel.store.set_placement_active(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone(), release_id, "deployed", finished_at)?
-    let result_json: str = std.json.encode(vessel.deploy.JobResult { release: release_id, image: work.image.clone(), error: "" })
-    vessel.store.set_job_progress(job_id, "done", "done", result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
-    vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "deploy", target.clone(), "ok", "release ${release_id}")?
+    if stage.len() == 0u64 {
+        let (problem, line) = vessel.deploy.check_started(next.clone(), spec.clone(), run)
+        log.push_str(line)
+        if problem.len() > 0u64 {
+            stage = "readiness"
+            message = problem
+        }
+        vessel.store.set_job_progress(work.job_id, "running", "readiness", pending.clone(), vessel.deploy.output_for_job(log, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
+    }
+
+    if stage.len() == 0u64 && beside {
+        vessel.proxy.lock(owner.clone())?
+        // Read again: another command may have moved this placement while the new release started.
+        old = vessel.deploy.serving(next.clone())?
+        if vessel.deploy.is_active(next.id)? {
+            log.push_str("release ${next.id} is already active\n")
+            return vessel.deploy.Rollout { log: log.to_str() ?? "" }
+        }
+        vessel.proxy.require_free_port(next.server.clone(), next.project.clone(), next.environment.clone(), next.workload.clone(), next.listen_port)?
+        // That command may also have removed this container, if it was the one it replaced.
+        let again: vessel.exec.RunSpec = if spec.readiness.len() > 0u64 { vessel.exec.probe(next.upstream_port.to_u64(), spec.readiness.clone()) } else { vessel.exec.probe_any(next.upstream_port.to_u64()) }
+        if vessel.deploy.wait_ready(again, 3u64, run) is Option.None {
+            stage = "switch"
+            message = "the new container went away before the switch"
+        }
+    }
+
+    if stage.len() == 0u64 && beside {
+        proxy_moved = true
+        match old.clone() {
+            Option.Some(o) => {
+                if o.listen_port == 0i64 {
+                    old_stopped = true
+                    let gone: vessel.exec.RunResult = run(vessel.exec.compose_remove(o.compose_path.clone(), vessel.deploy.service_of(o.clone())))
+                    log.push_str("hand over the port of release ${o.id}: ${vessel.deploy.step_line(gone.clone())}\n")
+                }
+            }
+            Option.None => (),
+        }
+        let res: vessel.exec.RunResult = vessel.proxy.load(Option.Some(next.clone()), run)?
+        log.push_str("switch: ${vessel.deploy.step_line(res.clone())}\n")
+        if !res.ok {
+            stage = "switch"
+            message = "the proxy did not take the new release: ${vessel.deploy.step_error(res.clone())}"
+        } else {
+            let through: vessel.exec.RunSpec = if spec.readiness.len() > 0u64 { vessel.exec.probe(next.listen_port.to_u64(), spec.readiness.clone()) } else { vessel.exec.probe_any(next.listen_port.to_u64()) }
+            if vessel.deploy.wait_ready(through, vessel.deploy.READINESS_ATTEMPTS, run) is Option.None {
+                stage = "switch"
+                message = "the app does not answer through the proxy on port ${next.listen_port}"
+            }
+        }
+    }
+
+    if stage.len() > 0u64 {
+        log.push_str("failed at ${stage}: ${message}\n")
+        // Traffic goes back before the new container goes away. The other way round when that container
+        // publishes the stable port itself, because the proxy needs the port.
+        if proxy_moved && beside {
+            log.push_str("proxy: restore: ${vessel.deploy.step_line(vessel.proxy.load(Option.None, run)?)}\n")
+        }
+        if beside || old_proxied {
+            log.push_str(vessel.deploy.remove_idle(next.clone(), owner.clone(), run)?)
+        }
+        if proxy_moved && !beside {
+            log.push_str("proxy: restore: ${vessel.deploy.step_line(vessel.proxy.load(Option.None, run)?)}\n")
+        }
+        match old.clone() {
+            Option.Some(o) => {
+                if old_stopped {
+                    log.push_str("compensate: ${vessel.deploy.step_line(run(vessel.exec.compose_up(o.compose_path.clone())))}\n")
+                } else {
+                    log.push_str("release ${o.id} kept serving\n")
+                }
+            }
+            Option.None => (),
+        }
+        return vessel.deploy.Rollout { stage, message, log: log.to_str() ?? "" }
+    }
+
+    let previous: i64 = match old.clone() { Option.Some(o) => o.id, Option.None => 0i64 }
+    vessel.store.activate_release(next.clone(), previous, vessel.store.now_ns())?
+    vessel.proxy.unlock(owner.clone())
+    match old {
+        Option.Some(o) => {
+            if beside && o.listen_port > 0i64 && o.id != next.id {
+                vessel.store.set_job_progress(work.job_id, "running", "drain", pending.clone(), vessel.deploy.output_for_job(log, spec.clone(), work.project.clone(), work.environment.clone()), vessel.store.now_ns())?
+                std.sys.Clock.sleep(std.time.millis(vessel.deploy.DRAIN_MS))
+                log.push_str(vessel.deploy.remove_idle(o.clone(), owner.clone(), run)?)
+            }
+        }
+        Option.None => (),
+    }
+    // Also takes containers that a command killed while draining left behind.
+    if beside { vessel.deploy.sweep(next.clone(), owner.clone(), run) }
+    vessel.deploy.Rollout { log: log.to_str() ?? "" }
+}
+
+/// Writes the end of a rollout to its job and to the audit log.
+priv fn finish(work: vessel.deploy.JobWork, spec: vessel.model.WorkloadSpec, done: vessel.deploy.Rollout) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let ok: bool = done.stage.len() == 0u64
+    let at: i64 = vessel.store.now_ns()
+    let target: str = vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())
+    let log: std.bytes.Bytes = std.bytes.Bytes.new()
+    log.push_str(done.log.clone())
+    let text: str = vessel.deploy.output_for_job(log, spec, work.project.clone(), work.environment.clone())
+    let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: work.image.clone(), error: done.message.clone() })
+    let state: str = if ok { "done" } else { "failed" }
+    let stage: str = if ok { "done" } else { done.stage.clone() }
+    vessel.store.set_job_progress(work.job_id, state, stage.clone(), result_json, text, at)?
+    let outcome: str = if ok { "ok" } else { "failed" }
+    let detail: str = if ok { "release ${work.release}" } else { stage }
+    vessel.store.insert_event(at, work.principal.clone(), work.role.clone(), work.kind.clone(), target, outcome, detail)?
+}
+
+/// Runs a prepared deploy: pull, then the rollout.
+priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let next: vessel.store.ReleaseRow = vessel.deploy.require_release(work.release)?
+    // Read now, not when the job was queued: another job may have changed the active release since.
+    let previous: i64 = match vessel.deploy.serving(next.clone())? { Option.Some(o) => o.id, Option.None => 0i64 }
+    vessel.store.set_release_prev(next.id, previous)?
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: next.id, image: work.image.clone(), error: "" })
+    vessel.store.set_job_progress(work.job_id, "running", "pull", pending, "", vessel.store.now_ns())?
+    let pull_res: vessel.exec.RunResult = run(vessel.exec.compose_pull(next.compose_path.clone()))
+    let log: str = "pull: ${vessel.deploy.step_line(pull_res.clone())}\n"
+    let done: vessel.deploy.Rollout = if pull_res.ok {
+        vessel.deploy.roll_out(work.clone(), next.clone(), spec.clone(), "up", log, run)?
+    } else {
+        // Nothing was started or stopped yet, so there is nothing to put back.
+        let why: str = vessel.deploy.step_error(pull_res.clone())
+        vessel.deploy.Rollout { stage: "pull", message: why.clone(), log: "${log}failed at pull: ${why}\n" }
+    }
+    if done.stage.len() > 0u64 { vessel.store.set_release_state(next.id, "failed")? }
+    vessel.deploy.finish(work, spec, done)?
 }
 
 /// Validates a rollback and records a `queued` job, or answers a dry run. Starts nothing.
@@ -420,7 +635,7 @@ pub fn prepare_rollback(req: vessel.deploy.RollbackRequest, principal: str, role
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
     let steps: Vec<vessel.deploy.RollbackPlanStep> = [
         vessel.deploy.RollbackPlanStep { step: "compose-up", detail: "activate release ${req.to_release}: ${target.compose_path}" },
-        vessel.deploy.RollbackPlanStep { step: "readiness", detail: "probe ${spec.readiness}" },
+        vessel.deploy.RollbackPlanStep { step: "readiness", detail: if spec.readiness.len() > 0u64 { "probe ${spec.readiness}" } else { "check that the container stays up" } },
     ]
     if req.dry_run {
         return vessel.deploy.PreparedRollback { outcome: vessel.deploy.RollbackOutcome { dry_run: true, job_id: 0i64, state: "planned", stage: "dry_run", from_release: current_active, to_release: req.to_release, steps }, work: Option.None }
@@ -469,65 +684,14 @@ pub fn prepare_rollback(req: vessel.deploy.RollbackRequest, principal: str, role
     vessel.deploy.PreparedRollback { outcome, work: Option.Some(work) }
 }
 
-/// Runs a prepared rollback: up with the older release, readiness, then activation or compensation.
+/// Runs a prepared rollback: the same rollout, with the older release's own file.
 priv fn execute_rollback(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
-    let job_id: i64 = work.job_id
-    let target_name: str = vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
-    let target = match vessel.store.get_release(work.release)? {
-        Option.Some(r) => r,
-        Option.None => fail vessel.err.VError.NotFound { what: "release ${work.release}" },
-    }
-    let current_active: i64 = match vessel.store.get_placement(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())? {
-        Option.Some(p) => p.active_release,
-        Option.None => fail vessel.err.VError.NotFound { what: "placement for '${work.workload}' on '${work.server}'" },
-    }
-    let pending: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: target.image.clone(), error: "" })
-    vessel.store.set_job_progress(job_id, "running", "compose-up", pending, "", vessel.store.now_ns())?
-    let output: std.bytes.Bytes = std.bytes.Bytes.new()
-    let up_res: vessel.exec.RunResult = run(vessel.exec.compose_up(target.compose_path.clone()))
-    output.push_str("up: ${vessel.deploy.step_line(up_res.clone())}\n")
-    let failed_stage: str = ""
-    let failed_msg: str = ""
-    if !up_res.ok {
-        failed_stage = "compose-up"
-        failed_msg = vessel.deploy.step_error(up_res.clone())
-    }
-    if failed_stage.len() == 0u64 && spec.readiness.len() > 0u64 && vessel.compose.host_port(spec.clone()) > 0u64 {
-        let port: u64 = vessel.compose.host_port(spec.clone())
-        match vessel.deploy.wait_ready(port, spec.readiness.clone(), run) {
-            Option.Some(retries) => output.push_str("readiness: ok after ${retries} retries\n"),
-            Option.None => {
-                failed_stage = "readiness"
-                failed_msg = "readiness probe failed for ${spec.readiness}"
-            }
-        }
-    }
-    let finished_at: i64 = vessel.store.now_ns()
-    if failed_stage.len() > 0u64 {
-        output.push_str("failed at ${failed_stage}: ${failed_msg}\n")
-        if current_active > 0i64 {
-            match vessel.store.get_release(current_active)? {
-                Option.Some(cur) => {
-                    let comp: vessel.exec.RunResult = run(vessel.exec.compose_up(cur.compose_path.clone()))
-                    output.push_str("compensate: ${vessel.deploy.step_line(comp.clone())}\n")
-                }
-                Option.None => (),
-            }
-        }
-        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: target.image.clone(), error: failed_msg.clone() })
-        vessel.store.set_job_progress(job_id, "failed", failed_stage.clone(), result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
-        vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "rollback", target_name.clone(), "failed", failed_stage.clone())?
-        return
-    }
-    if current_active > 0i64 && current_active != work.release {
-        vessel.store.set_release_state(current_active, "superseded")?
-    }
-    vessel.store.set_release_state(work.release, "active")?
-    vessel.store.set_placement_active(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone(), work.release, "deployed", finished_at)?
-    let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: target.image.clone(), error: "" })
-    vessel.store.set_job_progress(job_id, "done", "done", result_json, vessel.deploy.output_for_job(output, spec.clone(), work.project.clone(), work.environment.clone()), finished_at)?
-    vessel.store.insert_event(finished_at, work.principal.clone(), work.role.clone(), "rollback", target_name.clone(), "ok", "release ${work.release}")?
+    let next: vessel.store.ReleaseRow = vessel.deploy.require_release(work.release)?
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: next.id, image: next.image.clone(), error: "" })
+    vessel.store.set_job_progress(work.job_id, "running", "compose-up", pending, "", vessel.store.now_ns())?
+    let done: vessel.deploy.Rollout = vessel.deploy.roll_out(work.clone(), next, spec.clone(), "compose-up", "", run)?
+    vessel.deploy.finish(work, spec, done)?
 }
 
 /// Runs a prepared job to its end. A failure outside the pipeline (storage, missing rows) ends the
@@ -548,7 +712,11 @@ pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel
         Result.Err(e) => {
             let info = vessel.err.detail(e.clone())
             let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: work.image.clone(), error: info.message.clone() })
-            if work.kind != "rollback" { vessel.store.set_release_state(work.release, "failed")? }
+            let active: bool = vessel.deploy.is_active(work.release)?
+            if !active {
+                if work.kind != "rollback" { vessel.store.set_release_state(work.release, "failed")? }
+                let _ = vessel.deploy.put_back(work.release, vessel.deploy.lease_owner(work.principal.clone(), work.job_id), run)
+            }
             vessel.store.set_job_progress(work.job_id, "failed", "internal", result_json, "", vessel.store.now_ns())?
         }
     }
@@ -587,34 +755,109 @@ pub fn refresh_outcome(out: vessel.deploy.RollbackOutcome) -> vessel.deploy.Roll
     next
 }
 
+priv fn is_active(id: i64) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_release(id)? {
+        Option.Some(rel) => match vessel.deploy.serving(rel)? { Option.Some(o) => o.id == id, Option.None => false },
+        Option.None => false,
+    }
+}
+
+/// Undoes a rollout that stopped half way when a proxied release is involved: removes the new
+/// container, lets the proxy follow the database again and starts the active release. Returns whether the
+/// active release is certainly back. Without a proxied release nobody can tell whose container runs.
+priv fn put_back(id: i64, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    try {
+        let next: vessel.store.ReleaseRow = vessel.deploy.require_release(id)?
+        let old: Option<vessel.store.ReleaseRow> = vessel.deploy.serving(next.clone())?
+        let old_proxied: bool = match old.clone() { Option.Some(o) => o.listen_port > 0i64, Option.None => false }
+        if next.listen_port == 0i64 && !old_proxied {
+            false
+        } else {
+            defer vessel.proxy.unlock(owner.clone())
+            // The same order as after a failure in `roll_out`. This writes `routes.json` even when the proxy
+            // does not run, so that it starts with the right routes.
+            vessel.proxy.lock(owner.clone())?
+            let loaded: bool = next.listen_port > 0i64 && vessel.proxy.load(Option.None, run)?.ok
+            let _ = vessel.deploy.remove_idle(next.clone(), owner.clone(), run)?
+            if next.listen_port == 0i64 { loaded = vessel.proxy.load(Option.None, run)?.ok }
+            match old {
+                Option.Some(o) => run(vessel.exec.compose_up(o.compose_path.clone())).ok && loaded,
+                Option.None => loaded,
+            }
+        }
+    } catch {
+        _ => false,
+    }
+}
+
+/// Removes containers of proxied releases of this workload that no longer serve. Best effort: what
+/// stays costs memory, and the next deploy tries again.
+priv fn sweep(rel: vessel.store.ReleaseRow, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } {
+    defer vessel.proxy.unlock(owner.clone())
+    let _ = try {
+        vessel.deploy.sweep_idle(rel, owner.clone(), run)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn sweep_idle(rel: vessel.store.ReleaseRow, owner: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let listed: vessel.exec.RunResult = run(vessel.exec.workload_releases(rel.project.clone(), rel.environment.clone(), rel.workload.clone()))
+    if !listed.ok { return }
+    for line in listed.stdout.split("\n") {
+        let id: i64 = try { std.num.parse_i64(line.trim().clone())? } catch { _ => 0i64 }
+        if id > 0i64 {
+            match vessel.store.get_release(id)? {
+                // A pending release belongs to a command that is still running.
+                Option.Some(r) => { if r.listen_port > 0i64 && r.state != "pending" && r.server == rel.server { let _ = vessel.deploy.remove_idle(r.clone(), owner.clone(), run)? } }
+                Option.None => (),
+            }
+        }
+    }
+}
+
 /// Ends jobs that an earlier daemon run left `queued` or `running`, and returns how many there were.
-/// They are not run again: nobody knows how far they got. A placement whose job had started gets the
-/// status `interrupted` until the next deploy or rollback succeeds, because its container may belong
-/// to either release. Local CLI jobs are left alone; one may be running right now.
-pub fn recover_interrupted() -> u64 needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+/// They are not run again. A job that had already activated its release only missed the clean-up, so it
+/// ends as done. Otherwise a rollout behind the proxy is put back to the active release; for any other
+/// one nobody knows whose container runs, and the placement gets the status `interrupted` until the
+/// next deploy or rollback succeeds. Local CLI jobs are left alone; one may be running right now.
+pub fn recover_interrupted(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.store.drop_lease(vessel.proxy.LEASE_KEY.clone(), "daemon-*")?
     let jobs: Vec<vessel.store.JobRow> = vessel.store.list_unfinished_jobs(vessel.deploy.LOCAL_PRINCIPAL.clone())?
     let count: u64 = jobs.len()
     for job in jobs {
-        let now: i64 = vessel.store.now_ns()
         let known: vessel.deploy.JobResult = match vessel.model.decode_json<vessel.deploy.JobResult>(job.result.clone()) {
             Result.Ok(v) => v,
             Result.Err(_) => vessel.deploy.JobResult {},
         }
+        let finished: bool = false
         match vessel.store.get_release(known.release)? {
             Option.Some(rel) => {
-                if job.kind == "deploy" { vessel.store.set_release_state(rel.id, "failed")? }
-                if job.state == "running" {
-                    match vessel.store.get_placement(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone())? {
-                        Option.Some(p) => vessel.store.set_placement_active(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone(), p.active_release, "interrupted", now)?,
-                        Option.None => (),
+                finished = job.state == "running" && vessel.deploy.is_active(rel.id)?
+                if finished {
+                    vessel.deploy.sweep(rel.clone(), "daemon-${job.id}", run)
+                } else {
+                    if job.kind == "deploy" { vessel.store.set_release_state(rel.id, "failed")? }
+                    if job.state == "running" && !vessel.deploy.put_back(rel.id, "daemon-${job.id}", run) {
+                        match vessel.store.get_placement(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone())? {
+                            Option.Some(p) => vessel.store.set_placement_active(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone(), p.active_release, "interrupted", vessel.store.now_ns())?,
+                            Option.None => (),
+                        }
                     }
                 }
             }
             Option.None => (),
         }
-        let result_json: str = std.json.encode(vessel.deploy.JobResult { release: known.release, image: known.image.clone(), error: vessel.deploy.INTERRUPTED.clone() })
-        vessel.store.set_job_progress(job.id, "failed", job.stage.clone(), result_json, job.output.clone(), now)?
-        vessel.store.insert_event(now, job.principal.clone(), job.role.clone(), job.kind.clone(), job.target.clone(), "failed", "interrupted")?
+        let now: i64 = vessel.store.now_ns()
+        if finished {
+            vessel.store.set_job_progress(job.id, "done", "done", job.result.clone(), job.output.clone(), now)?
+            vessel.store.insert_event(now, job.principal.clone(), job.role.clone(), job.kind.clone(), job.target.clone(), "ok", "release ${known.release}")?
+        } else {
+            let result_json: str = std.json.encode(vessel.deploy.JobResult { release: known.release, image: known.image.clone(), error: vessel.deploy.INTERRUPTED.clone() })
+            vessel.store.set_job_progress(job.id, "failed", job.stage.clone(), result_json, job.output.clone(), now)?
+            vessel.store.insert_event(now, job.principal.clone(), job.role.clone(), job.kind.clone(), job.target.clone(), "failed", "interrupted")?
+        }
     }
     count
 }

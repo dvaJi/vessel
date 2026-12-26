@@ -1,6 +1,6 @@
 # Vessel, Gocker, Dokploy and Coolify
 
-As of 24 December 2026. **Choose one of the other three if you want a finished panel.** Vessel is a pre-alpha MVP with far fewer features. It is meant for agents and CI that deploy ready-made images, with small roles, digests and an audit trail.
+As of 25 December 2026. **Choose one of the other three if you want a finished panel.** Vessel is a pre-alpha MVP with far fewer features. It is meant for agents and CI that deploy ready-made images, with small roles, digests and an audit trail.
 
 ## What each one does
 
@@ -10,8 +10,8 @@ As of 24 December 2026. **Choose one of the other three if you want a finished p
 | Web page | read-only, optional | full panel | full panel | full panel |
 | Builds from Git | no, images only | yes | yes | yes |
 | Preview for pull requests | no | yes | yes (automatic for GitHub) | yes |
-| Update without a gap | no, Compose recreate | yes, for apps without volumes | yes, with a Swarm health check | rolling; not for Compose, and not guaranteed |
-| Goes back when a deploy fails | yes, if a readiness check is set or Docker reports an error | yes | not checked | not checked |
+| Update without a gap | yes, for apps without volumes, with the optional proxy | yes, for apps without volumes | yes, with a Swarm health check | rolling; not for Compose, and not guaranteed |
+| Goes back when a deploy fails | yes | yes | not checked | not checked |
 | Rollback to an older release | yes | yes | yes | yes, while the image is still there |
 | Digest required in production | yes | not checked | not checked | not checked |
 | Plan, then apply, for routes | yes | not checked | not checked | not checked |
@@ -35,7 +35,7 @@ As of 24 December 2026. **Choose one of the other three if you want a finished p
 
 **These numbers do not come from the same machine or script.** We measured Vessel on a laptop with Ubuntu 24.04 on 24 December 2026: this version's daemon, a small database, 15 seconds of rest, then 8 samples in 40 seconds. The other numbers are from [Gocker's own benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md) on fresh GitHub runners after ten minutes of rest; we did not repeat them.
 
-It is also not a like-for-like comparison. The others include a web server for your apps, and Dokploy and Coolify a database server and more. Vessel leaves that work to `cloudflared`, which needs memory of its own that is not counted here.
+It is also not a like-for-like comparison. The others include a web server for your apps, and Dokploy and Coolify a database server and more. Vessel leaves that work to `cloudflared`, which needs memory of its own that is not counted here. **Updates without a gap need Vessel's optional proxy**, a second small process. It adds about 5 MB, measured on the same laptop with one app; the table shows Vessel without it.
 
 ## Sources
 

@@ -88,6 +88,9 @@ Commands:
   job get JOB_ID
   logs WORKLOAD --server ALIAS [--env ENV] [--project NAME]
   history WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+  proxy run [--state-dir DIR]     (the proxy process, for updates without a gap)
+  proxy enable [--state-dir DIR]
+  proxy disable | proxy status
   principal add NAME --role ROLE --uid UID
   secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]
   audit list [--json]
@@ -413,6 +416,24 @@ priv fn handle_rollback(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clo
     0u8
 }
 
+priv fn handle_proxy(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let status = if sub == "enable" {
+        vessel.proxy.enable(vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run(spec) })?
+    } else if sub == "disable" {
+        vessel.proxy.disable()?
+    } else if sub == "status" {
+        vessel.proxy.status()?
+    } else {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel proxy run|enable|disable|status" }
+    }
+    if sub != "status" {
+        vessel.store.insert_event(vessel.store.now_ns(), "operator", "administrator", "proxy.${sub}", "proxy", "ok", "")?
+    }
+    let _ = vessel.cli.output(status)
+    0u8
+}
+
 priv fn handle_job(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(1u64) ?? ""
     if sub == "get" {
@@ -533,6 +554,8 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_deploy(args)?
     } else if cmd == "rollback" {
         return vessel.cli.handle_rollback(args)?
+    } else if cmd == "proxy" {
+        return vessel.cli.handle_proxy(args)?
     } else if cmd == "job" {
         return vessel.cli.handle_job(args)?
     } else if cmd == "logs" || cmd == "history" {
@@ -555,6 +578,26 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.daemon.serve(sock, db, sd, provider, cf_path)?
     }
     fail vessel.err.VError.BadRequest { message: "unknown command '${cmd}'" }
+}
+
+/// `vessel proxy run`: no database, so it neither waits for the daemon nor keeps it waiting.
+pub fn run_proxy(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
+    let outcome: Result<u8, vessel.err.VError> = try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) {
+            Result.Ok(a) => a,
+            Result.Err(e) => fail e,
+        }
+        Result.Ok(vessel.relay.serve(vessel.proxy.dir_of(vessel.cli.state_dir_of(args)))?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
 }
 
 pub fn run_ui(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } {
