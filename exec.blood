@@ -178,6 +178,15 @@ pub fn probe(port: u64, path: str) -> vessel.exec.RunSpec {
     }
 }
 
+/// The same request for a host name, as the proxy tells previews apart by it.
+pub fn for_host(spec: vessel.exec.RunSpec, host: str) -> vessel.exec.RunSpec {
+    if host.len() == 0u64 { return spec.clone() }
+    let out: vessel.exec.RunSpec = spec.clone()
+    out.argv.push("--header")
+    out.argv.push("Host: ${host}")
+    out
+}
+
 pub fn ssh_status(ssh_host: str) -> vessel.exec.RunSpec {
     vessel.exec.RunSpec {
         argv: ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", ssh_host.clone(), "vessel", "status"],

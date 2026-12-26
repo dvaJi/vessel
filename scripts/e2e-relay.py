@@ -231,6 +231,23 @@ try:
     time.sleep(2); st = control("/status")[1]; check("no connection is left over", st["connections"] <= 20, st)
     c0 = cpu(proxy); time.sleep(2); check("idle costs no CPU", cpu(proxy) - c0 <= 3, cpu(proxy) - c0)
 
+    # Previews share a port and are told apart by the host name of every request.
+    def named(*pairs, **more):
+        json.dump({"version": 1, "routes": [{"listen": LISTEN, "upstream": A, "target": "t"}], "named": [{"listen": SECOND, "upstream": u, "target": "p", "host": h} for h, u in pairs]}, open(DIR + "/routes.new", "w"))
+        os.rename(DIR + "/routes.new", DIR + "/routes.json"); return control("/reload")
+    def ask(c, *hosts): return c.send(b"GET / HTTP/1.1\r\n" + b"".join(b"Host: %s\r\n" % h for h in hosts) + b"\r\n").answer()
+    r = named(("pr-1.example.com", A), ("pr-2.example.com", B)); check("takes routes with host names", r[0] == 200 and len(r[1]["routes"]) == 3, r)
+    c = Client(SECOND); got = [ask(c, h)[1][:1] for h in (b"pr-1.example.com", b"pr-2.example.com", b"PR-1.Example.com:443", b"pr-2.example.com", b"pr-1.example.com")]
+    check("one connection, each request to its own host", got == [b"A", b"B", b"A", b"B", b"A"], got)
+    c = Client(SECOND); c.send(b"GET / HTTP/1.1\r\nHost: pr-1.example.com\r\n\r\nGET / HTTP/1.1\r\nHost: pr-2.example.com\r\n\r\n"); got = [c.answer()[1][:1], c.answer()[1][:1]]
+    check("also when the requests come at once", got == [b"A", b"B"], got)
+    check("a host that nobody has", ask(Client(SECOND), b"pr-3.example.com")[0] == 404)
+    r = [ask(Client(SECOND))[0], ask(Client(SECOND), b"pr-1.example.com", b"pr-2.example.com")[0]]; check("no host or two hosts", r == [400, 400], r)
+    c = Client(SECOND); ask(c, b"pr-1.example.com"); named(("pr-2.example.com", B)); r = ask(c, b"pr-1.example.com"); check("a preview that is gone, on a kept connection", r[0] == 404, r)
+    check("the other one and the apps stay", ask(Client(SECOND), b"pr-2.example.com")[1][:1] == b"B" and Client().get("/").answer()[1][:1] == b"A")
+    r = named(("pr-2.example.com", A), ("pr-2.example.com", B)); check("the same host twice is refused", r[0] == 409, r)
+    r = routes((LISTEN, A)); check("the port closes with the last preview", r[0] == 200 and socket.socket().connect_ex(("127.0.0.1", SECOND)) != 0, r)
+
     second = subprocess.run([BIN, "proxy", "run", "--state-dir", TMP], capture_output=True, text=True, timeout=10)
     check("a second proxy refuses to start", second.returncode == 2 and "already runs" in second.stdout, second.stdout)
     proxy.kill(); proxy.wait(); routes_ok = open(DIR + "/routes.json").read(); proxy = start(limit=64)

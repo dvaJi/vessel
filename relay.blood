@@ -1,8 +1,8 @@
 // vessel.relay - the proxy process: owns the stable loopback ports and passes each request to the release
 // that serves now.
 //
-// One thread, one poller, no TLS and no host names: every app has its own port, and cloudflared is the only
-// client. Bytes go through unchanged in both directions. HTTP is parsed only to find where a request and its
+// One thread, one poller, no TLS: every app has its own port, and cloudflared is the only client. Previews of
+// pull requests come and go, so they share a port and are told apart by the host name of each request. Bytes go through unchanged in both directions. HTTP is parsed only to find where a request and its
 // response end, because that is where a kept connection can move to another release without anyone noticing.
 // After `101 Switching Protocols` the rest of the connection is copied blindly (WebSocket).
 //
@@ -33,12 +33,17 @@ pub struct Route {
     pub listen: i64,
     pub upstream: i64,
     pub target: str = "",
+    /// Only in `named`: requests for this host name.
+    pub host: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct Routes {
     pub version: i64 = 1,
     pub routes: Vec<vessel.relay.Route> = [],
+    /// Routes that share a port. Apart from the others, so that a proxy from before it knew them keeps
+    /// serving the apps.
+    pub named: Vec<vessel.relay.Route> = [],
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -244,6 +249,8 @@ struct Conn {
     app: i32 = -1i32,
     dialing: bool = false,
     listen: i64 = 0i64,
+    /// Host of the current request, on a port that several routes share.
+    host: str = "",
     /// Port `app` is connected to.
     port: i64 = 0i64,
     from_client: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -272,6 +279,7 @@ struct Conn {
 struct Listener {
     fd: i32,
     port: i64,
+    /// 0 when the host name decides.
     upstream: i64,
     target: str,
     paused: bool = false,
@@ -282,6 +290,7 @@ struct Relay {
     poll: std.sys.Poller,
     control: i32,
     listeners: Vec<vessel.relay.Listener> = [],
+    named: Vec<vessel.relay.Route> = [],
     conns: Vec<vessel.relay.Conn> = [],
     free: Vec<u64> = [],
     /// Routes whose port was not free when the proxy started. They are tried again every second.
@@ -391,13 +400,35 @@ priv fn drop_conn(mut r: vessel.relay.Relay, i: u64) needs { std.sys.Poll, std.s
     r.free.push(i)
 }
 
-priv fn upstream_of(r: vessel.relay.Relay, listen: i64) -> i64 {
-    for l in r.listeners { if l.port == listen { return l.upstream } }
+priv fn upstream_of(r: vessel.relay.Relay, listen: i64, host: str) -> i64 {
+    for l in r.listeners { if l.port == listen && l.upstream > 0i64 { return l.upstream } }
+    for x in r.named { if x.listen == listen && x.host == host { return x.upstream } }
     0i64
 }
 
+priv fn is_open(r: vessel.relay.Relay, listen: i64) -> bool {
+    for l in r.listeners { if l.port == listen { return true } }
+    false
+}
+
+priv fn is_shared(r: vessel.relay.Relay, listen: i64) -> bool {
+    for l in r.listeners { if l.port == listen { return l.upstream == 0i64 } }
+    false
+}
+
+/// The host name a request is for, in small letters and without a port. None unless there is exactly one.
+pub fn host_of(head: [u8]) -> Option<str> {
+    let found: Vec<str> = []
+    for line in vessel.model.ascii_lower(std.text.from_utf8_lossy(head)).split("\r\n") {
+        if line.starts_with("host:") { found.push(vessel.settings.slice(line, 5u64, line.len()).trim().clone()) }
+    }
+    if found.len() != 1u64 { return Option.None }
+    let host: str = (found[0].split(":").get_cloned(0u64) ?? "").clone()
+    if host.len() == 0u64 { Option.None } else { Option.Some(host) }
+}
+
 priv fn refuse(mut r: vessel.relay.Relay, i: u64, status: u16) {
-    let reason: str = if status == 502u16 { "Bad Gateway" } else if status == 503u16 { "Service Unavailable" } else { "Bad Request" }
+    let reason: str = if status == 502u16 { "Bad Gateway" } else if status == 503u16 { "Service Unavailable" } else if status == 404u16 { "Not Found" } else { "Bad Request" }
     let body: str = "vessel: ${reason}\n"
     r.conns[i].to_client.push_str("HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
     r.conns[i].closing = true
@@ -406,7 +437,7 @@ priv fn refuse(mut r: vessel.relay.Relay, i: u64, status: u16) {
 /// Starts a connection to the app. A failure is retried until the time for it is over, because an app that
 /// restarts is back in a moment.
 priv fn dial(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sys.Poll, std.sys.Net } {
-    let port: i64 = vessel.relay.upstream_of(r, r.conns[i].listen)
+    let port: i64 = vessel.relay.upstream_of(r, r.conns[i].listen, r.conns[i].host)
     if port == 0i64 { vessel.relay.refuse(mut r, i, 503u16); return }
     let done: bool = false
     let fd: i32 = try {
@@ -442,8 +473,15 @@ priv fn take_request(mut r: vessel.relay.Relay, i: u64, now: u64) needs { std.sy
                     vessel.relay.answer_control(mut r, i, path)
                     return
                 }
+                if vessel.relay.is_shared(r, r.conns[i].listen) {
+                    // For every request: cloudflared uses one connection for many host names.
+                    let host: str = vessel.relay.host_of(r.conns[i].from_client.view_range(0u64, len)) ?? ""
+                    if host.len() == 0u64 { vessel.relay.refuse(mut r, i, 400u16); return }
+                    r.conns[i].host = host.clone()
+                    if vessel.relay.upstream_of(r, r.conns[i].listen, host) == 0i64 { vessel.relay.refuse(mut r, i, 404u16); return }
+                }
                 let c_port: i64 = r.conns[i].port
-                let stale: bool = r.conns[i].app >= 0i32 && (c_port != vessel.relay.upstream_of(r, r.conns[i].listen) || now - r.conns[i].since_ms > vessel.relay.REUSE_MS)
+                let stale: bool = r.conns[i].app >= 0i32 && (c_port != vessel.relay.upstream_of(r, r.conns[i].listen, r.conns[i].host) || now - r.conns[i].since_ms > vessel.relay.REUSE_MS)
                 // Between two requests: the moment to follow a switch.
                 if stale { vessel.relay.drop_app(mut r, i) }
                 r.conns[i].busy = true
@@ -662,10 +700,10 @@ pub fn routes_file(dir: str) -> str { "${dir}/routes.json" }
 pub fn control_socket(dir: str) -> str { "${dir}/control.sock" }
 
 /// Reads and checks the wanted routes. A missing file means none.
-priv fn wanted(dir: str) -> Result<Vec<vessel.relay.Route>, str> needs { std.sys.Fs } {
+priv fn wanted(dir: str) -> Result<vessel.relay.Routes, str> needs { std.sys.Fs } {
     let path: str = vessel.relay.routes_file(dir)
     let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
-    if !exists { return Result.Ok([]) }
+    if !exists { return Result.Ok(Routes {}) }
     let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return Result.Err("cannot read ${path}") }
     match vessel.model.decode_json<vessel.relay.Routes>(text) {
         Result.Err(_) => Result.Err("${path} is not valid"),
@@ -676,7 +714,14 @@ priv fn wanted(dir: str) -> Result<Vec<vessel.relay.Route>, str> needs { std.sys
                 if seen.contains(x.listen) { return Result.Err("port ${x.listen} is listed twice") }
                 seen.push(x.listen)
             }
-            Result.Ok(all.routes.clone())
+            let hosts: Vec<str> = []
+            for x in all.named {
+                if x.listen < 1i64 || x.listen > 65535i64 || x.upstream < 1i64 || x.upstream > 65535i64 { return Result.Err("port out of range in ${path}") }
+                if seen.contains(x.listen) { return Result.Err("port ${x.listen} belongs to an app and to previews") }
+                if x.host.len() == 0u64 || hosts.contains("${x.listen} ${x.host}") { return Result.Err("host '${x.host}' is missing or listed twice") }
+                hosts.push("${x.listen} ${x.host}")
+            }
+            Result.Ok(all.clone())
         }
     }
 }
@@ -687,14 +732,22 @@ priv fn wanted(dir: str) -> Result<Vec<vessel.relay.Route>, str> needs { std.sys
 /// `partly` is for the start: one busy port must not take the other apps down, so it goes to `missing`. A route
 /// that is missing already does not stop later changes to others either.
 priv fn apply_routes(mut r: vessel.relay.Relay, partly: bool) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    let want: Vec<vessel.relay.Route> = match vessel.relay.wanted(r.dir.clone()) {
+    let all: vessel.relay.Routes = match vessel.relay.wanted(r.dir.clone()) {
         Result.Ok(v) => v.clone(),
         Result.Err(why) => return why.clone(),
+    }
+    let want: Vec<vessel.relay.Route> = all.routes.clone()
+    let shared: Vec<i64> = []
+    for x in all.named {
+        if !shared.contains(x.listen) {
+            shared.push(x.listen)
+            want.push(Route { listen: x.listen, upstream: 0i64, target: "previews" })
+        }
     }
     let opened: Vec<vessel.relay.Listener> = []
     let missing: Vec<vessel.relay.Route> = []
     for x in want {
-        if vessel.relay.upstream_of(r, x.listen) == 0i64 {
+        if !vessel.relay.is_open(r, x.listen) {
             let fd: i32 = try {
                 let f = std.sys.Net.listen(std.sys.SocketAddr.localhost(x.listen.to_u16()), std.sys.ListenOptions { backlog: 1024i32 })?
                 std.os.into_raw(move f)
@@ -730,6 +783,7 @@ priv fn apply_routes(mut r: vessel.relay.Relay, partly: bool) -> str needs { std
     }
     for o in opened { kept.push(o.clone()) }
     r.listeners = kept
+    r.named = all.named.clone()
     r.missing = missing
     // Whoever takes over a released port must get the next request, so idle connections to it end now.
     for i in 0..r.conns.len() {
@@ -747,7 +801,8 @@ priv fn missing_text(r: vessel.relay.Relay) -> str {
 priv fn answer_control(mut r: vessel.relay.Relay, i: u64, path: str) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
     let problem: str = if path == "/reload" { vessel.relay.apply_routes(mut r, false) } else if path == "/status" { "" } else { "unknown command" }
     let routes: Vec<vessel.relay.Route> = []
-    for l in r.listeners { routes.push(Route { listen: l.port, upstream: l.upstream, target: l.target.clone() }) }
+    for l in r.listeners { if l.upstream > 0i64 { routes.push(Route { listen: l.port, upstream: l.upstream, target: l.target.clone() }) } }
+    for x in r.named { routes.push(x.clone()) }
     let open: i64 = 0i64
     for c in r.conns { if c.open && !c.control { open = open + 1i64 } }
     let ok: bool = problem.len() == 0u64

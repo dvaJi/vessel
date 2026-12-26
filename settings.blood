@@ -219,8 +219,14 @@ priv fn require_place(server: str, project: str, environment: str, workload: str
     // would never get its value, so that one is checked.
     if workload.len() > 0u64 {
         match vessel.store.get_workload(server.clone(), project.clone(), environment.clone(), workload.clone())? {
-            Option.Some(_) => (),
-            Option.None => fail vessel.err.VError.NotFound { what: "workload '${workload}' in '${server}/${project}/${environment}'" },
+            Option.Some(_) => {
+                // All previews of an app have the same values, under the name of the app.
+                match vessel.preview.store.named(server.clone(), project.clone(), environment.clone(), workload.clone())? {
+                    Option.Some(p) => fail vessel.err.VError.BadRequest { message: "previews of '${p.workload}' share their variables and secrets; set them for '${p.workload}' in '${environment}'" },
+                    Option.None => (),
+                }
+            }
+            Option.None => if environment != vessel.preview.store.ENVIRONMENT || !vessel.preview.is_source(server.clone(), project.clone(), workload.clone())? { fail vessel.err.VError.NotFound { what: "workload '${workload}' in '${server}/${project}/${environment}'" } },
         }
     }
 }
@@ -400,15 +406,16 @@ pub fn redeploy_needed(server: str, project: str, environment: str) -> Vec<vesse
         if p.project == project && p.environment == environment && p.active_release > 0i64 {
             match vessel.store.get_release(p.active_release)? {
                 Option.Some(rel) => {
+                    let mine: str = vessel.preview.store.settings_name(server.clone(), project.clone(), environment.clone(), p.workload.clone())?
                     let names: Vec<str> = []
                     let live: Vec<vessel.settings.NamedValue> = []
-                    for r in vessel.settings.effective(rows.clone(), p.workload.clone()) { if r.secret == 1i64 { live.push(NamedValue { name: r.name.clone(), value: r.value.clone() }) } }
+                    for r in vessel.settings.effective(rows.clone(), mine.clone()) { if r.secret == 1i64 { live.push(NamedValue { name: r.name.clone(), value: r.value.clone() }) } }
                     let had: Vec<vessel.settings.NamedValue> = vessel.settings.started_with(rel.id)?
                     for s in live { if vessel.settings.value_of(had.clone(), s.name.clone()) != s.value { names.push(s.name.clone()) } }
                     for s in had { if vessel.settings.value_of(live.clone(), s.name.clone()) == "" { names.push(s.name.clone()) } }
                     for r in rows {
-                        let own: bool = r.workload == p.workload
-                        let hidden: bool = !own && match vessel.settings.find(rows.clone(), p.workload.clone(), r.name.clone()) { Option.Some(o) => o.deleted == 0i64, Option.None => false }
+                        let own: bool = r.workload == mine
+                        let hidden: bool = !own && match vessel.settings.find(rows.clone(), mine.clone(), r.name.clone()) { Option.Some(o) => o.deleted == 0i64, Option.None => false }
                         if r.secret == 0i64 && (own || r.workload.len() == 0u64) && !hidden && r.updated_at > rel.created_at && !names.contains(r.name.clone()) { names.push(r.name.clone()) }
                     }
                     if names.len() > 0u64 { out.push(Redeploy { workload: p.workload.clone(), release: rel.id, names }) }
@@ -440,7 +447,7 @@ pub fn needed_now(rel: vessel.store.ReleaseRow) -> Vec<vessel.settings.NamedValu
     let names: Vec<str> = vessel.settings.needed_by(rel.compose_path.clone())?
     let out: Vec<vessel.settings.NamedValue> = []
     if names.len() == 0u64 { return out }
-    let rows: Vec<vessel.store.SettingRow> = vessel.settings.effective(vessel.store.list_settings(rel.server.clone(), rel.project.clone(), rel.environment.clone())?, rel.workload.clone())
+    let rows: Vec<vessel.store.SettingRow> = vessel.settings.effective(vessel.store.list_settings(rel.server.clone(), rel.project.clone(), rel.environment.clone())?, vessel.preview.store.settings_name(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone())?)
     for name in names {
         let sealed: str = ""
         for r in rows { if r.name == name && r.secret == 1i64 { sealed = r.value.clone() } }

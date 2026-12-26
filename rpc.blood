@@ -216,6 +216,9 @@ priv fn builds(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
     if req.op == "build.list" { return std.json.encode(vessel.build.list(vessel.rpc.payload<vessel.build.AppName>(req)?, who.role.clone())?) }
     if req.op == "build.log" { return std.json.encode(vessel.build.log(vessel.rpc.payload<vessel.build.LogRequest>(req)?, who.role.clone(), state_dir, run)?) }
     if req.op == "build.auto" { return std.json.encode(vessel.build.set_auto(vessel.rpc.payload<vessel.build.AutoRequest>(req)?, who.name.clone(), who.role.clone())?) }
+    if req.op == "preview.list" { return std.json.encode(vessel.preview.list(vessel.rpc.payload<vessel.build.AppName>(req)?, who.role.clone())?) }
+    if req.op == "preview.approve" { return std.json.encode(vessel.preview.approve(vessel.rpc.payload<vessel.preview.ApproveRequest>(req)?, who.name.clone(), who.role.clone())?) }
+    if req.op == "preview.remove" { return std.json.encode(vessel.preview.remove(vessel.rpc.payload<vessel.preview.RemoveRequest>(req)?, who.name.clone(), who.role.clone())?) }
     if req.op == "builder.get" { return std.json.encode(vessel.build.read_limits(who.role.clone())?) }
     if req.op == "builder.set" { return std.json.encode(vessel.build.set_limits(vessel.rpc.payload<vessel.build.Limits>(req)?, who.name.clone(), who.role.clone())?) }
     if req.op == "github.status" { return std.json.encode(vessel.github.status(vessel.rpc.payload<vessel.github.StatusRequest>(req)?, who.role.clone(), run)?) }
@@ -471,7 +474,7 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 
-    if req.op == "build" || req.op.starts_with("build.") || req.op.starts_with("builder.") || req.op.starts_with("github.") {
+    if req.op == "build" || req.op.starts_with("build.") || req.op.starts_with("builder.") || req.op.starts_with("preview.") || req.op.starts_with("github.") {
         let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.builds(identity, req, state_dir, submit, run)?) } catch { e => Result.Err(e) }
         return vessel.rpc.respond(req_id.clone(), outcome)
     }

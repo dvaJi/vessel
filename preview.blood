@@ -1,0 +1,420 @@
+// vessel.preview - an address of its own for every open pull request of an app.
+//
+// A preview is an ordinary workload in the environment `preview`, so building, deploying, logs and rollbacks
+// work as for any app. It gets the variables and secrets of that environment and never those of production:
+// what the manifest gives the app (env, secret files, its volume) stays behind as well.
+//
+// The daemon asks GitHub once a minute. The code of a fork is only built after somebody allowed that very commit.
+// Nothing is removed because GitHub did not mention a pull request: Vessel asks about each one first.
+namespace vessel.preview;
+
+pub const REMOVE: str = "preview-remove"
+const EDGE: str = "preview.edge."
+const SEEN: str = "preview.seen."
+/// A removal that failed is tried again after this time.
+const AGAIN_NS: i64 = 600_000_000_000i64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PreviewView {
+    pub preview: vessel.preview.store.PreviewRow,
+    /// approval, waiting, building, running, failed, closing or stopped.
+    pub status: str,
+    /// Its newest build, or 0.
+    pub build: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PreviewList {
+    pub spec: vessel.model.PreviewSpec,
+    pub previews: Vec<vessel.preview.PreviewView>,
+    pub checked_at: i64,
+    /// Why GitHub could not be asked, or "".
+    pub error: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApproveRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    pub pr: i64,
+    /// The commit that was looked at, in full.
+    pub commit: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RemoveRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    pub pr: i64,
+}
+
+@derive(std.Json)
+struct Seen { at: i64 = 0i64, error: str = "" }
+@derive(std.Json)
+struct Detail { state_dir: str }
+
+priv fn app_of(p: vessel.preview.store.PreviewRow) -> vessel.build.AppName {
+    vessel.build.AppName { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone() }
+}
+
+priv fn key(a: vessel.build.AppName) -> str { vessel.deploy.job_target(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone()) }
+
+/// The preview as a target of jobs.
+priv fn place(p: vessel.preview.store.PreviewRow) -> str { vessel.deploy.job_target(p.server.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone()) }
+
+pub fn name_of(workload: str, pr: i64) -> str { "${workload}-pr-${pr}" }
+
+/// Remembers what the addresses of an app's previews need. Called when a plan is applied.
+pub fn remember(server: str, project: str, environment: str, routes: Vec<vessel.model.PlanRoute>) needs { sql.Db } fails { vessel.err.VError } {
+    for r in routes { vessel.store.set_meta("${EDGE}${vessel.deploy.job_target(server.clone(), project.clone(), environment.clone(), r.workload.clone())}", std.json.encode(r.clone()))? }
+}
+
+/// The spec of an app whose previews are wanted, or None.
+priv fn source(a: vessel.build.AppName) -> Option<vessel.model.WorkloadSpec> needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_workload(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? {
+        Option.Some(_) => {
+            let w = vessel.deploy.load_spec(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?
+            if w.git.repo.len() > 0u64 && w.git.previews.host.len() > 0u64 { Option.Some(w) } else { Option.None }
+        }
+        Option.None => Option.None,
+    }
+}
+
+/// Whether some app of the project has previews and this name, so that values for them can be set before
+/// the first pull request.
+pub fn is_source(server: str, project: str, workload: str) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    for p in vessel.store.list_placements(server.clone())? {
+        if p.project == project && p.workload == workload && p.environment != vessel.preview.store.ENVIRONMENT {
+            if vessel.preview.source(vessel.build.AppName { server: server.clone(), project: project.clone(), environment: p.environment.clone(), workload: workload.clone() })? is Option.Some(_) { return true }
+        }
+    }
+    false
+}
+
+/// What a preview runs as. Everything that could lead to production is left out.
+pub fn derive(w: vessel.model.WorkloadSpec, p: vessel.preview.store.PreviewRow) -> vessel.model.WorkloadSpec {
+    let git: vessel.model.GitSource = w.git.clone()
+    git.branch = "pull/${p.pr}"
+    git.auto = false
+    git.previews = vessel.model.PreviewSpec {}
+    vessel.model.WorkloadSpec {
+        name: p.name.clone(), port: w.port, host_port: w.git.previews.port, readiness: w.readiness.clone(), readiness_timeout: w.readiness_timeout,
+        memory: if w.git.previews.memory.len() > 0u64 { w.git.previews.memory.clone() } else if w.memory.len() > 0u64 { w.memory.clone() } else { "512m" },
+        routes: [vessel.model.RouteSpec { host: p.host.clone(), exposure: p.exposure.clone() }], command: w.command.clone(), git,
+    }
+}
+
+priv fn may_build(p: vessel.preview.store.PreviewRow) -> bool { p.fork == 0i64 || p.approved == p.head }
+
+/// The one commit that may be built for a preview now.
+pub fn commit_for(p: vessel.preview.store.PreviewRow, wanted: str) -> str fails { vessel.err.VError } {
+    if p.state != vessel.preview.store.OPEN { fail vessel.err.VError.Conflict { message: "the preview of pull request ${p.pr} is being removed" } }
+    if wanted.len() > 0u64 && !p.head.starts_with(wanted.clone()) { fail vessel.err.VError.BadRequest { message: "a preview is always built from the newest commit of its pull request" } }
+    if !vessel.preview.may_build(p.clone()) { fail vessel.err.VError.Forbidden { message: "pull request ${p.pr} comes from a fork; an administrator has to allow the commit ${vessel.deploy.clip(p.head, 12u64)} first" } }
+    p.head.clone()
+}
+
+priv fn save(p: vessel.preview.store.PreviewRow) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let next: vessel.preview.store.PreviewRow = p.clone()
+    next.updated_at = vessel.store.now_ns()
+    vessel.preview.store.put(next)?
+}
+
+// ---- what people ask for
+
+priv fn find(a: vessel.build.AppName, pr: i64) -> vessel.preview.store.PreviewRow needs { sql.Db } fails { vessel.err.VError } {
+    for p in vessel.preview.store.of_app(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? { if p.pr == pr { return p.clone() } }
+    fail vessel.err.VError.NotFound { what: "a preview of pull request ${pr}" }
+}
+
+pub fn list(a: vessel.build.AppName, role: str) -> vessel.preview.PreviewList needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "preview.list") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot list previews" } }
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?
+    let previews: Vec<vessel.preview.PreviewView> = []
+    for p in vessel.preview.store.of_app(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? {
+        let build: i64 = 0i64
+        let status: str = if p.error.len() > 0u64 { "waiting" } else { "building" }
+        match vessel.build.store.list(p.server.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone(), 1i64)?.get_cloned(0u64) {
+            Option.Some(b) => {
+                if b.commit_id == p.built {
+                    build = b.job
+                    let last: str = match vessel.store.get_job(if b.deploy_job > 0i64 { b.deploy_job } else { b.job })? { Option.Some(j) => j.state.clone(), Option.None => "" }
+                    if last == "failed" { status = "failed" } else if last == "done" && b.deploy_job > 0i64 { status = "running" }
+                }
+            }
+            Option.None => (),
+        }
+        if p.state == vessel.preview.store.STOPPED { status = "stopped" } else if p.state != vessel.preview.store.OPEN { status = "closing" } else if !vessel.preview.may_build(p.clone()) { status = "approval" }
+        previews.push(PreviewView { preview: p.clone(), status, build })
+    }
+    let seen: Seen = vessel.preview.last_look(a)?
+    PreviewList { spec: w.git.previews.clone(), previews, checked_at: seen.at, error: seen.error.clone() }
+}
+
+priv fn last_look(a: vessel.build.AppName) -> Seen needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.get_meta("${SEEN}${vessel.preview.key(a)}")?
+    if text.len() == 0u64 { return Seen {} }
+    match vessel.model.decode_json<Seen>(text) { Result.Ok(s) => s, Result.Err(e) => fail e }
+}
+
+/// Allows one commit of a fork to be built and run here. The next push needs a new look.
+pub fn approve(q: vessel.preview.ApproveRequest, principal: str, role: str) -> vessel.preview.PreviewList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "preview.approve") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot allow the code of forks" } }
+    let a = vessel.build.AppName { server: q.server.clone(), project: q.project.clone(), environment: q.environment.clone(), workload: q.workload.clone() }
+    let p: vessel.preview.store.PreviewRow = vessel.preview.find(a.clone(), q.pr)?
+    if !vessel.github.is_commit(q.commit.clone()) { fail vessel.err.VError.BadRequest { message: "name the commit in full, 40 digits" } }
+    if q.commit != p.head { fail vessel.err.VError.Conflict { message: "pull request ${q.pr} has a newer commit, ${p.head}; look at that one" } }
+    p.approved = q.commit.clone()
+    p.approved_by = principal.clone()
+    vessel.preview.save(p.clone())?
+    vessel.store.insert_event(vessel.store.now_ns(), principal, role.clone(), "preview.approve", vessel.preview.place(p), "ok", q.commit.clone())?
+    vessel.preview.list(a, role)?
+}
+
+/// Takes a preview down until its next commit.
+pub fn remove(q: vessel.preview.RemoveRequest, principal: str, role: str) -> vessel.preview.PreviewList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "preview.remove") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot remove previews" } }
+    let a = vessel.build.AppName { server: q.server.clone(), project: q.project.clone(), environment: q.environment.clone(), workload: q.workload.clone() }
+    let p: vessel.preview.store.PreviewRow = vessel.preview.find(a.clone(), q.pr)?
+    if p.state == vessel.preview.store.OPEN {
+        p.state = vessel.preview.store.STOPPING.clone()
+        // Else it would come back for the commit that is there now.
+        p.built = p.head.clone()
+        p.approved = ""
+        p.error = ""
+        vessel.preview.save(p.clone())?
+        vessel.store.insert_event(vessel.store.now_ns(), principal, role.clone(), "preview.remove", vessel.preview.place(p), "ok", "")?
+    }
+    vessel.preview.list(a, role)?
+}
+
+// ---- once a minute
+
+/// Brings the rows of an app up to what GitHub says.
+priv fn refresh(a: vessel.build.AppName, w: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let pulls: Vec<vessel.github.Pull> = vessel.github.pulls(w.git.repo.clone(), run)?
+    let rows: Vec<vessel.preview.store.PreviewRow> = vessel.preview.store.of_app(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?
+    let known: Vec<i64> = []
+    for p in rows {
+        known.push(p.pr)
+        if p.state == vessel.preview.store.CLOSING || p.state == vessel.preview.store.STOPPING { continue }
+        let now: Option<vessel.github.Pull> = Option.None
+        for x in pulls { if x.number == p.pr { now = Option.Some(x.clone()) } }
+        let same: bool = p.repo == w.git.repo && p.host == vessel.model.preview_host(w.git.previews.clone(), p.pr) && p.exposure == w.git.previews.exposure
+        // Not in the list is no proof: there may be more pull requests than Vessel reads.
+        let x: vessel.github.Pull = if !same { vessel.github.Pull { number: p.pr, title: "", author: "", open: false, head: "", fork: false } } else { match now { Option.Some(x) => x.clone(), Option.None => vessel.github.pull(w.git.repo.clone(), p.pr, run)? } }
+        let next: vessel.preview.store.PreviewRow = p.clone()
+        if !x.open {
+            next.state = vessel.preview.store.CLOSING.clone()
+            next.error = ""
+        } else {
+            next.title = x.title.clone()
+            next.head = x.head.clone()
+            next.fork = if x.fork { 1i64 } else { 0i64 }
+            if p.state == vessel.preview.store.STOPPED && x.head != p.built { next.state = vessel.preview.store.OPEN.clone(); next.built = "" }
+        }
+        if next != p { vessel.preview.save(next)? }
+    }
+    for x in pulls {
+        if known.contains(x.number) { continue }
+        vessel.preview.save(vessel.preview.store.PreviewRow {
+            server: a.server.clone(), project: a.project.clone(), environment: a.environment.clone(), workload: a.workload.clone(), pr: x.number, name: vessel.preview.name_of(a.workload.clone(), x.number),
+            host: vessel.model.preview_host(w.git.previews.clone(), x.number), exposure: w.git.previews.exposure.clone(), repo: w.git.repo.clone(), title: x.title.clone(), author: x.author.clone(),
+            fork: if x.fork { 1i64 } else { 0i64 }, head: x.head.clone(), approved: "", approved_by: "", built: "", state: vessel.preview.store.OPEN.clone(), error: "", access_app_id: "", updated_at: 0i64,
+        })?
+    }
+}
+
+priv fn edge_op(kind: str, p: vessel.preview.store.PreviewRow, target: str) -> vessel.edge.EdgeOp needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.get_meta("${EDGE}${vessel.preview.key(vessel.preview.app_of(p.clone()))}")?
+    let r: vessel.model.PlanRoute = match vessel.model.decode_json<vessel.model.PlanRoute>(text) { Result.Ok(r) => r, Result.Err(_) => fail vessel.err.VError.Conflict { message: "apply a plan with the previews first" } }
+    vessel.edge.EdgeOp { kind: kind.clone(), host: p.host.clone(), zone: r.zone.clone(), target: target.clone(), project: p.project.clone(), environment: vessel.preview.store.ENVIRONMENT.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: "http://127.0.0.1:${r.host_port}" }
+}
+
+/// Makes the address: first the protection, then the name.
+priv fn publish(mut p: vessel.preview.store.PreviewRow, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    match vessel.store.get_route(p.host.clone())? {
+        Option.Some(r) => {
+            if r.server != p.server || r.project != p.project || r.environment != vessel.preview.store.ENVIRONMENT || r.workload != p.name { fail vessel.err.VError.Conflict { message: "the address ${p.host} belongs to another app" } }
+            if r.state == "active" { return }
+        }
+        Option.None => (),
+    }
+    let access: str = ""
+    if p.exposure == vessel.model.EXPOSURE_ACCESS {
+        let made = edge(vessel.preview.edge_op(vessel.edge.OP_ENSURE_ACCESS, p.clone(), p.name.clone())?)
+        if !made.ok { fail vessel.err.VError.Execution { message: "cannot protect ${p.host}: ${made.error}" } }
+        access = made.id.clone()
+        // One that was there before is somebody else's, and stays when the preview goes.
+        if made.made { p.access_app_id = made.id.clone(); vessel.preview.save(p.clone())? }
+    }
+    let dns = edge(vessel.preview.edge_op(vessel.edge.OP_ENSURE_DNS, p.clone(), p.server.clone())?)
+    if !dns.ok { fail vessel.err.VError.Execution { message: "cannot make the address ${p.host}: ${dns.error}" } }
+    vessel.store.upsert_route(p.host.clone(), "/", p.exposure.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone(), p.server.clone(), "", access, dns.id.clone(), "active", vessel.store.now_ns())?
+}
+
+/// Takes the address away: first the name, then the protection. Safe to repeat.
+priv fn unpublish(mut p: vessel.preview.store.PreviewRow, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let mine: bool = match vessel.store.get_route(p.host.clone())? { Option.Some(r) => r.server == p.server && r.environment == vessel.preview.store.ENVIRONMENT && r.workload == p.name && r.state == "active", Option.None => false }
+    if mine {
+        let dns = edge(vessel.preview.edge_op(vessel.edge.OP_REMOVE_DNS, p.clone(), p.server.clone())?)
+        if !dns.ok { fail vessel.err.VError.Execution { message: "cannot remove the address ${p.host}: ${dns.error}" } }
+        vessel.store.clear_route_dns(p.host.clone(), vessel.store.now_ns())?
+    }
+    if p.access_app_id.len() > 0u64 {
+        let gone = edge(vessel.preview.edge_op(vessel.edge.OP_REMOVE_ACCESS, p.clone(), p.access_app_id.clone())?)
+        if !gone.ok { fail vessel.err.VError.Execution { message: "cannot remove the protection of ${p.host}: ${gone.error}" } }
+        p.access_app_id = ""
+        vessel.preview.save(p.clone())?
+    }
+}
+
+/// Previews of an app that have a place, without this one.
+priv fn others(p: vessel.preview.store.PreviewRow) -> u64 needs { sql.Db } fails { vessel.err.VError } {
+    let n: u64 = 0u64
+    for x in vessel.preview.store.of_app(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())? { if x.pr != p.pr && x.built.len() > 0u64 && x.state != vessel.preview.store.STOPPED { n = n + 1u64 } }
+    n
+}
+
+/// Builds the newest commit when there is one that may be built.
+priv fn bring_up(mut p: vessel.preview.store.PreviewRow, w: vessel.model.WorkloadSpec, state_dir: str, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, submit: (vessel.deploy.JobWork) -> ()) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if p.built == p.head || !vessel.preview.may_build(p.clone()) { return }
+    if vessel.store.open_jobs(vessel.preview.place(p.clone()), vessel.store.now_ns())?.len() > 0u64 { return }
+    if p.built.len() == 0u64 && vessel.preview.others(p.clone())? >= w.git.previews.limit { fail vessel.err.VError.Conflict { message: "${w.git.previews.limit} previews are the limit of this app; it starts when another one ends" } }
+    if !vessel.proxy.enabled()? { fail vessel.err.VError.Conflict { message: "previews need Vessel's proxy on this server: vessel proxy enable" } }
+    match vessel.preview.store.named(p.server.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone())? {
+        Option.Some(x) => { if x.environment != p.environment { fail vessel.err.VError.Conflict { message: "the app has previews in '${x.environment}' already" } } }
+        Option.None => (),
+    }
+    vessel.preview.publish(mut p, edge)?
+    let generation: i64 = vessel.store.server_generation(p.server.clone())?
+    vessel.store.upsert_workload(p.server.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone(), std.json.encode(vessel.preview.derive(w, p.clone())), generation)?
+    vessel.store.upsert_placement(p.server.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone(), generation, vessel.store.now_ns())?
+    let req = vessel.build.BuildRequest { server: p.server.clone(), project: p.project.clone(), environment: vessel.preview.store.ENVIRONMENT.clone(), workload: p.name.clone() }
+    let prepared = vessel.build.prepare(req, vessel.build.WATCHER.clone(), vessel.policy.ROLE_PRODUCTION_CI.clone(), state_dir)?
+    p.built = p.head.clone()
+    p.error = ""
+    vessel.preview.save(p.clone())?
+    match prepared.work.clone() { Option.Some(work) => submit(work), Option.None => () }
+}
+
+/// Takes the address away, then has everything else removed. Waits for work that is still under way.
+priv fn take_down(mut p: vessel.preview.store.PreviewRow, state_dir: str, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, submit: (vessel.deploy.JobWork) -> ()) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    if p.error.len() > 0u64 && now - p.updated_at < AGAIN_NS { return }
+    let target: str = vessel.preview.place(p.clone())
+    if vessel.store.open_jobs(target.clone(), now)?.len() > 0u64 { return }
+    if p.built.len() == 0u64 && p.state == vessel.preview.store.CLOSING && vessel.store.get_placement(p.server.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone())? is Option.None {
+        // It never became an app.
+        vessel.preview.unpublish(mut p, edge)?
+        vessel.preview.store.drop(p.clone())?
+        return
+    }
+    vessel.preview.unpublish(mut p, edge)?
+    let role: str = vessel.policy.ROLE_PRODUCTION_CI.clone()
+    let id: i64 = vessel.store.insert_job(vessel.build.WATCHER.clone(), role.clone(), REMOVE.clone(), target, "", "", "", now)?
+    vessel.store.set_job_progress(id, "queued", "queued", std.json.encode(vessel.deploy.JobResult {}), "", now)?
+    submit(vessel.deploy.JobWork {
+        job_id: id, kind: REMOVE.clone(), server: p.server.clone(), project: p.project.clone(), environment: vessel.preview.store.ENVIRONMENT.clone(), workload: p.name.clone(), release: 0i64, image: "",
+        principal: vessel.build.WATCHER.clone(), role, detail: std.json.encode(Detail { state_dir: state_dir.clone() }),
+    })
+}
+
+/// Looks at every app with previews. Trouble with one says so there and holds up no other.
+pub fn tick(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, submit: (vessel.deploy.JobWork) -> ()) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if vessel.github.load()?.kind.len() > 0u64 {
+        for x in vessel.store.list_placements("")? {
+            let a = vessel.build.AppName { server: x.server.clone(), project: x.project.clone(), environment: x.environment.clone(), workload: x.workload.clone() }
+            match vessel.preview.source(a.clone())? {
+                Option.Some(w) => {
+                    let why: str = try { vessel.preview.refresh(a.clone(), w, run)?; "" } catch { e => vessel.build.text_of(e) }
+                    vessel.store.set_meta("${SEEN}${vessel.preview.key(a)}", std.json.encode(Seen { at: vessel.store.now_ns(), error: why }))?
+                }
+                Option.None => (),
+            }
+        }
+    }
+    for p in vessel.preview.store.all()? {
+        let row: vessel.preview.store.PreviewRow = p.clone()
+        let why: str = try {
+            let w: Option<vessel.model.WorkloadSpec> = vessel.preview.source(vessel.preview.app_of(p.clone()))?
+            if w is Option.None && row.state != vessel.preview.store.CLOSING {
+                row.state = vessel.preview.store.CLOSING.clone()
+                row.error = ""
+                vessel.preview.save(row.clone())?
+            }
+            if row.state == vessel.preview.store.CLOSING || row.state == vessel.preview.store.STOPPING {
+                vessel.preview.take_down(mut row, state_dir.clone(), edge, submit)?
+            } else if row.state == vessel.preview.store.OPEN {
+                match w { Option.Some(spec) => vessel.preview.bring_up(mut row, spec, state_dir.clone(), edge, submit)?, Option.None => () }
+            }
+            ""
+        } catch { e => vessel.build.text_of(e) }
+        if why.len() > 0u64 && (why != row.error || row.state != vessel.preview.store.OPEN) {
+            row.error = why
+            vessel.preview.save(row)?
+        }
+    }
+}
+
+// ---- the removal, as a job after all deploys that were asked for before
+
+/// Removes every container of the preview, by its labels: files of a release may be gone.
+priv fn drop_containers(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
+    run(vessel.exec.RunSpec {
+        argv: ["sh", "-c", r#"ids=$(docker ps -aq --filter "label=vessel.server=$1" --filter "label=vessel.project=$2" --filter "label=vessel.environment=$3" --filter "label=vessel.workload=$4") || exit 1; [ -z "$ids" ] || docker rm -f -v $ids"#, "sh", work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone()],
+        timeout_ns: 120_000_000_000u64,
+    })
+}
+
+priv fn clear(p: vessel.preview.store.PreviewRow, work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let state_dir: str = match vessel.model.decode_json<Detail>(work.detail.clone()) { Result.Ok(d) => d.state_dir.clone(), Result.Err(e) => fail e }
+    let owner: str = "daemon-${work.job_id}"
+    defer vessel.proxy.unlock(owner.clone())
+    let releases: Vec<vessel.store.ReleaseRow> = vessel.store.list_releases(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    if releases.len() > 0u64 {
+        vessel.proxy.lock(owner.clone())?
+        // First out of the way of the traffic, then gone.
+        vessel.store.set_placement_active(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone(), 0i64, "removed", vessel.store.now_ns())?
+        let res: vessel.exec.RunResult = vessel.proxy.load(Option.None, run)?
+        if !res.ok { fail vessel.err.VError.Execution { message: "the proxy does not let go of the preview: ${vessel.deploy.step_line(res)}" } }
+        vessel.proxy.unlock(owner.clone())
+    }
+    let res: vessel.exec.RunResult = vessel.preview.drop_containers(work.clone(), run)
+    if !res.ok { fail vessel.err.VError.Execution { message: "cannot remove the container: ${vessel.deploy.step_line(res)}" } }
+    vessel.build.forget_all(vessel.build.AppName { server: work.server.clone(), project: work.project.clone(), environment: work.environment.clone(), workload: work.workload.clone() }, state_dir.clone(), run)?
+    for r in releases { vessel.build.drop_dir("${state_dir}/releases/${r.id}", run) }
+    vessel.preview.store.forget_app(p.clone())?
+    if p.state == vessel.preview.store.STOPPING {
+        let next: vessel.preview.store.PreviewRow = p.clone()
+        next.state = vessel.preview.store.STOPPED.clone()
+        next.error = ""
+        vessel.preview.save(next)?
+    } else {
+        vessel.preview.store.drop(p)?
+    }
+}
+
+/// Runs a removal to its end. After a failure the preview stays marked, and the daemon tries again.
+pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.store.set_job_progress(work.job_id, "running", "remove", std.json.encode(vessel.deploy.JobResult {}), "", vessel.store.now_ns())?
+    let row: Option<vessel.preview.store.PreviewRow> = vessel.preview.store.named(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let why: str = try {
+        match row.clone() {
+            Option.Some(p) => { if p.state == vessel.preview.store.CLOSING || p.state == vessel.preview.store.STOPPING { vessel.preview.clear(p, work.clone(), run)? } }
+            Option.None => (),
+        }
+        ""
+    } catch { e => vessel.build.text_of(e) }
+    if why.len() > 0u64 {
+        match row { Option.Some(p) => { p.error = why.clone(); vessel.preview.save(p)? }, Option.None => () }
+    }
+    let ok: bool = why.len() == 0u64
+    let at: i64 = vessel.store.now_ns()
+    vessel.store.set_job_progress(work.job_id, if ok { "done" } else { "failed" }, if ok { "done" } else { "remove" }, std.json.encode(vessel.deploy.JobResult { error: why.clone() }), if ok { "container, images and address removed\n" } else { "" }, at)?
+    vessel.store.insert_event(at, work.principal.clone(), work.role.clone(), REMOVE.clone(), vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone()), if ok { "ok" } else { "failed" }, why)?
+}

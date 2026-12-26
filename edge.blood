@@ -6,6 +6,8 @@ pub const OP_ENSURE_ROUTE: str = "ensure_route"
 pub const OP_ENSURE_DNS: str = "ensure_dns"
 pub const OP_REMOVE_ROUTE: str = "remove_route"
 pub const OP_REMOVE_DNS: str = "remove_dns"
+/// `target` is the id of the Access application.
+pub const OP_REMOVE_ACCESS: str = "remove_access"
 
 pub const CF_API_BASE: str = "https://api.cloudflare.com/client/v4"
 
@@ -29,6 +31,8 @@ pub struct EdgeOutcome {
     pub ok: bool,
     pub id: str = "",
     pub error: str = "",
+    /// Set when `ensure_access` made the application, and did not find one.
+    pub made: bool = false,
 }
 
 pub fn memory_provider(op: vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome {
@@ -196,10 +200,11 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
             return vessel.edge.failure(msg)
         }
         let app_id: str = ""
-        if apps.result.len() > 0u64 {
-            let first_app: vessel.edge.CfAccessApp = apps.result.get_cloned(0u64) ?? vessel.edge.CfAccessApp {}
-            app_id = first_app.id.clone()
-        } else {
+        let made: bool = false
+        // Only one for this very host: any other would leave it open.
+        for app in apps.result { if app_id.len() == 0u64 && app.domain == op.host { app_id = app.id.clone() } }
+        if app_id.len() == 0u64 {
+            made = true
             let body: str = "{\"name\":\"${op.host}\",\"domain\":\"${op.host}\",\"type\":\"self_hosted\",\"session_duration\":\"24h\"}"
             let created: vessel.edge.CfReply = vessel.edge.cf_call("POST", apps_url.clone(), body, config_path.clone(), run)
             if !created.ok {
@@ -246,7 +251,7 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
                 return vessel.edge.failure(msg)
             }
         }
-        return vessel.edge.EdgeOutcome { ok: true, id: app_id.clone(), error: "" }
+        return vessel.edge.EdgeOutcome { ok: true, id: app_id.clone(), error: "", made }
     }
 
     if op.kind == vessel.edge.OP_ENSURE_ROUTE {
@@ -344,6 +349,17 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
             return vessel.edge.failure(msg)
         }
         return vessel.edge.EdgeOutcome { ok: true, id: rec.id.clone(), error: "" }
+    }
+
+    if op.kind == vessel.edge.OP_REMOVE_ACCESS {
+        if !vessel.edge.valid_cf_id(op.account_id.clone()) || !vessel.edge.valid_cf_id(op.target.clone()) {
+            return vessel.edge.failure("cloudflare remove_access needs a valid account id and application id")
+        }
+        let url: str = "${vessel.edge.CF_API_BASE}/accounts/${op.account_id}/access/apps/${op.target}"
+        let deleted: vessel.edge.CfReply = vessel.edge.cf_call("DELETE", url, "", config_path.clone(), run)
+        // One that is gone already is what was wanted.
+        if !deleted.ok && !deleted.error.contains("404") { return vessel.edge.failure("cloudflare remove_access: ${deleted.error}") }
+        return vessel.edge.EdgeOutcome { ok: true, id: op.target.clone(), error: "" }
     }
 
     if op.kind == vessel.edge.OP_REMOVE_ROUTE {

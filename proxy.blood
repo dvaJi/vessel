@@ -77,11 +77,13 @@ pub fn pick_port(release_id: i64) -> u64 needs { sql.Db } fails { vessel.err.VEr
 
 /// Refuses a stable port that another app already serves on. Docker does this for ports it publishes;
 /// behind the proxy both containers would start, and one app would get the other's traffic.
-pub fn require_free_port(server: str, project: str, environment: str, workload: str, port: i64) needs { sql.Db } fails { vessel.err.VError } {
+pub fn require_free_port(server: str, project: str, environment: str, workload: str, port: i64, host: str) needs { sql.Db } fails { vessel.err.VError } {
     if port == 0i64 { return }
     for r in vessel.store.list_proxied_releases()? {
         let same: bool = r.server == server && r.project == project && r.environment == environment && r.workload == workload
-        if !same && r.listen_port == port {
+        // Previews share a port, each under its own host name.
+        let apart: bool = host.len() > 0u64 && r.host.len() > 0u64 && r.host != host
+        if !same && !apart && r.listen_port == port {
             fail vessel.err.VError.Conflict { message: "host port ${port} already serves '${vessel.deploy.job_target(r.server.clone(), r.project.clone(), r.environment.clone(), r.workload.clone())}'; give this workload another host_port" }
         }
     }
@@ -90,14 +92,17 @@ pub fn require_free_port(server: str, project: str, environment: str, workload: 
 /// Everything the proxy process needs to know, in port order.
 pub fn render_routes(rows: Vec<vessel.store.ReleaseRow>) -> str {
     let routes: Vec<vessel.relay.Route> = []
+    let named: Vec<vessel.relay.Route> = []
     for r in rows {
-        routes.push(vessel.relay.Route {
+        let route = vessel.relay.Route {
             listen: r.listen_port,
             upstream: r.upstream_port,
             target: vessel.deploy.job_target(r.server.clone(), r.project.clone(), r.environment.clone(), r.workload.clone()),
-        })
+            host: r.host.clone(),
+        }
+        if r.host.len() > 0u64 { named.push(route) } else { routes.push(route) }
     }
-    "${std.json.encode(vessel.relay.Routes { routes })}\n"
+    "${std.json.encode(vessel.relay.Routes { routes, named })}\n"
 }
 
 /// Talks to the proxy process on its socket. Only the user it runs as, and root, can open that.

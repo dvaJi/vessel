@@ -1,0 +1,289 @@
+// Previews of pull requests: who gets one, what it gets, and how it goes away.
+namespace vessel.preview.tests;
+
+const C1: str = "1111111111111111111111111111111111111111"
+const C2: str = "2222222222222222222222222222222222222222"
+
+/// What GitHub has. `down` makes it answer 500.
+struct Hub { pulls: Vec<(i64, str, str)> = [], closed: Vec<i64> = [], down: bool = false, broken: str = "", calls: Vec<str> = [], files: bool = true }
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } {
+    let dir: str = ""
+    for part in path.split("/") { if !path.ends_with("/${part}") && part.len() > 0u64 { dir = "${dir}/${part}" } }
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(path.clone(), text.clone())?; true } catch { _ => false }
+}
+
+priv fn info(number: i64, sha: str, from: str, state: str) -> str {
+    let repo: str = if from.len() == 0u64 { "null" } else { "{\"full_name\":\"${from}\"}" }
+    "{\"number\":${number},\"state\":\"${state}\",\"title\":\"Change ${number}\",\"user\":{\"login\":\"bob\"},\"head\":{\"sha\":\"${sha}\",\"repo\":${repo}}}"
+}
+
+priv fn github(h: Hub, url: str) -> str {
+    if h.down { return "{\"message\":\"no\"}\n500" }
+    if url.contains("/rate_limit") { return "{}\n200" }
+    if url.contains("/pulls?") {
+        let out: str = ""
+        for p in h.pulls { if !h.closed.contains(p.0) { out = "${out}${if out.len() > 0u64 { "," } else { "" }}${info(p.0, p.1.clone(), p.2.clone(), "open")}" } }
+        return "[${out}]\n200"
+    }
+    for p in h.pulls { if url.contains("/pulls/${p.0}\"") { return "${info(p.0, p.1.clone(), p.2.clone(), if h.closed.contains(p.0) { "closed" } else { "open" })}\n200" } }
+    for c in [C1, C2] { if url.contains("/commits/${c}") { return "{\"sha\":\"${c}\",\"commit\":{\"message\":\"m\",\"author\":{\"name\":\"bob\"}}}\n200" } }
+    "{\"message\":\"Not Found\"}\n404"
+}
+
+priv fn fake(mut h: Hub, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    let line: str = ""
+    for a in spec.argv { line = "${line}${a} " }
+    let vars: str = ""
+    for e in spec.env { vars = "${vars}${e};" }
+    h.calls.push("${line}|${vars}|${spec.stdin}")
+    if h.broken.len() > 0u64 && line.contains(h.broken.clone()) { return vessel.exec.RunResult { exit_code: 1i64, stderr: "it broke\n" } }
+    let out: str = ""
+    if line.starts_with("curl --disable") { out = github(h.clone(), (spec.stdin.split("\n").get_cloned(0u64) ?? "").clone()) }
+    if line.starts_with("age-keygen -o") { put_file(spec.argv[2].clone(), "key") }
+    if line.starts_with("age-keygen -y") { out = "age1test\n" }
+    if line.starts_with("age -r") { out = "-----BEGIN AGE TEST\n${spec.stdin}" }
+    if line.starts_with("age -d") { out = spec.stdin.replace("-----BEGIN AGE TEST\n", "") }
+    if line.starts_with("od ") { for _ in 0u64..32u64 { out = "${out} ab" } }
+    if line.contains("/src https://github.com/") {
+        let dir: str = (line.split("dest=").get_cloned(1u64) ?? "").split(" ").get_cloned(0u64) ?? ""
+        put_file("${dir}/Dockerfile", "FROM scratch\n")
+    }
+    if line.contains("image inspect") { out = "sha256:1234\n" }
+    if line.starts_with("docker inspect") { out = "running 0 1\n" }
+    if line.contains("compose") && line.contains(" ps ") { out = "c1\n" }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+/// Edge that writes down what it is asked.
+priv fn edge(mut seen: Vec<str>, bad: str, op: vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome {
+    seen.push("${op.kind} ${op.host} ${op.target}")
+    if op.kind == bad { return vessel.edge.failure("no") }
+    vessel.edge.EdgeOutcome { ok: true, id: "id-${op.kind}", made: op.kind == "ensure_access" }
+}
+
+priv fn app(v: vessel.model.PreviewSpec) -> vessel.model.WorkloadSpec {
+    vessel.model.WorkloadSpec {
+        name: "web", port: 8080u64, volume: "data", secrets: ["PROD_FILE"], env: [vessel.model.EnvVar { name: "PROD_URL", value: "prod-value" }],
+        routes: [vessel.model.RouteSpec { host: "shop.example.com", exposure: "public" }],
+        git: vessel.model.GitSource { repo: "ann/shop", auto: true, previews: v.clone() },
+    }
+}
+
+priv fn apply(w: vessel.model.WorkloadSpec) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let m = vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: [w.clone()] }
+    let inventory = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", tunnel_id: "t1" }], zones: [vessel.model.ZoneSpec { name: "example.com", account: "a1", zone_id: "z1" }] }
+    let plan = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory }, "ann", "administrator")?
+    let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: plan.plan_id }, "ann", "administrator", { op => vessel.edge.memory_provider(op) })?
+}
+
+priv fn put(environment: str, workload: str, name: str, value: str, secret: bool, build: bool, mut h: Hub) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let req = vessel.settings.SetRequest { server: "hel-1", project: "shop", environment: environment.clone(), workload: workload.clone(), build, secret, values: [vessel.settings.NamedValue { name: name.clone(), value: value.clone() }] }
+    let _ = vessel.settings.set(req, "ann", "administrator", "/state", { spec => fake(mut h, spec) })?
+}
+
+priv fn setup(mut h: Hub) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    apply(app(vessel.model.PreviewSpec { host: "pr-{pr}-shop.example.com" }))?
+    let _ = vessel.github.connect_token(vessel.github.TokenRequest { token: "ghp_x\n" }, "ann", "administrator", "/state", { spec => fake(mut h, spec) })?
+    vessel.store.set_meta(vessel.proxy.ENABLED_KEY.clone(), "1")?
+    vessel.store.set_meta(vessel.proxy.DIR_KEY.clone(), "/state/proxy")?
+}
+
+/// One look, with everything it asks for done right after.
+priv fn minute(mut h: Hub, mut seen: Vec<str>) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let todo: Vec<vessel.deploy.JobWork> = []
+    vessel.preview.tick("/state", { spec => fake(mut h, spec) }, { op => edge(mut seen, "", op) }, { w => todo.push(w.clone()) })?
+    for w in todo { run(w.clone(), mut h)? }
+    todo.len()
+}
+
+priv fn run(w: vessel.deploy.JobWork, mut h: Hub) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if w.kind == vessel.build.JOB {
+        match vessel.build.execute(w.clone(), { spec => fake(mut h, spec) })? { Option.Some(d) => vessel.deploy.execute(d, { spec => fake(mut h, spec) })?, Option.None => () }
+    } else { vessel.deploy.execute(w.clone(), { spec => fake(mut h, spec) })? }
+}
+
+priv fn place() -> vessel.build.AppName { vessel.build.AppName { server: "hel-1", project: "shop", workload: "web" } }
+
+/// "12:running 13:approval"
+priv fn statuses() -> str needs { sql.Db } fails { vessel.err.VError } {
+    let out: str = ""
+    for p in vessel.preview.list(place(), "observer")?.previews { out = "${out}${if out.len() > 0u64 { " " } else { "" }}${p.preview.pr}:${p.status}" }
+    out
+}
+
+priv fn code<T>(outcome: Result<T, vessel.err.VError>) -> str {
+    match outcome { Result.Ok(_) => "ok", Result.Err(e) => { let d = vessel.err.detail(e.clone()); "${d.code}: ${d.message}" } }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path.clone())? } catch { _ => "nothing" } }
+
+priv fn all(calls: Vec<str>) -> str { let out: str = ""; for c in calls { out = "${out}${c}\n" }; out }
+
+test "a pull request gets an address, and nothing of production" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { pulls: [(12i64, C1, "Ann/Shop")] }
+        let seen: Vec<str> = []
+        setup(mut h)?
+        put("production", "web", "DATABASE_URL", "prod-secret-1", true, false, mut h)?
+        put("production", "web", "NPM_TOKEN", "prod-secret-2", true, true, mut h)?
+        put("preview", "web", "DATABASE_URL", "test-secret-1", true, false, mut h)?
+        put("preview", "web", "NPM_TOKEN", "test-secret-2", true, true, mut h)?
+        put("preview", "", "COLOR", "blue", false, false, mut h)?
+        h.calls.clear()
+        assert minute(mut h, mut seen)? == 1u64
+        assert statuses()? == "12:running"
+        // The protection comes before the name.
+        assert seen[0] == "ensure_access pr-12-shop.example.com web-pr-12" && seen[1] == "ensure_dns pr-12-shop.example.com hel-1" && seen.len() == 2u64
+        let text: str = all(h.calls.clone())
+        assert text.contains("test-secret-1") && text.contains("test-secret-2") && !text.contains("prod-secret") && !text.contains("prod-value")
+        let p = match vessel.store.get_placement("hel-1", "shop", "preview", "web-pr-12")? { Option.Some(p) => p, Option.None => fail vessel.err.VError.NotFound { what: "preview" } }
+        let compose: str = read("/state/releases/${p.active_release}/compose.yaml")
+        assert compose.contains("COLOR: \"blue\"") && compose.contains("mem_limit: \"512m\"") && !compose.contains("prod") && !compose.contains("PROD") && !compose.contains("volumes:")
+        let routes: str = read("/state/proxy/routes.json")
+        assert routes.contains("\"host\":\"pr-12-shop.example.com\"") && routes.contains("\"listen\":8099")
+        // Nothing new, nothing to do. A new commit is.
+        assert minute(mut h, mut seen)? == 0u64
+        h.pulls = [(12i64, C2, "ann/shop")]
+        assert minute(mut h, mut seen)? == 1u64 && seen.len() == 2u64
+        // Its values belong to all previews of the app, and the normal branch is never built into it.
+        assert code(try { Result.Ok(put("preview", "web-pr-12", "A", "b", false, false, mut h)?) } catch { e => Result.Err(e) }).contains("previews of 'web' share")
+        assert code(try { Result.Ok(vessel.build.set_auto(vessel.build.AutoRequest { server: "hel-1", project: "shop", environment: "preview", workload: "web-pr-12", auto: true }, "ann", "administrator")?) } catch { e => Result.Err(e) }).starts_with("bad_request")
+        assert code(try { Result.Ok(vessel.build.prepare(vessel.build.BuildRequest { server: "hel-1", environment: "preview", workload: "web-pr-12", commit: C1 }, "ann", "administrator", "/state")?) } catch { e => Result.Err(e) }).contains("newest commit")
+        // A secret that changes says so for the preview.
+        put("preview", "web", "DATABASE_URL", "test-secret-3", true, false, mut h)?
+        assert vessel.settings.redeploy_needed("hel-1", "shop", "preview")?.len() == 1u64
+    }
+}
+
+test "the code of a fork waits for somebody who looked at that commit" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        // 14 comes from a repository that was deleted.
+        let h = Hub { pulls: [(14i64, C1, ""), (13i64, C1, "eve/shop")] }
+        let seen: Vec<str> = []
+        setup(mut h)?
+        assert minute(mut h, mut seen)? == 0u64
+        assert statuses()? == "14:approval 13:approval" && seen.len() == 0u64
+        let ask = vessel.preview.ApproveRequest { server: "hel-1", project: "shop", workload: "web", pr: 13i64, commit: C1 }
+        assert code(try { Result.Ok(vessel.preview.approve(ask.clone(), "bot", "deployment_agent")?) } catch { e => Result.Err(e) }).starts_with("forbidden")
+        let _ = vessel.preview.approve(ask.clone(), "ann", "administrator")?
+        assert minute(mut h, mut seen)? == 1u64
+        assert statuses()? == "14:approval 13:running"
+        // Another push: what runs stays, the new code waits. Also when somebody asks for the build by hand.
+        h.pulls = [(14i64, C1, ""), (13i64, C2, "eve/shop")]
+        assert minute(mut h, mut seen)? == 0u64
+        assert statuses()? == "14:approval 13:approval"
+        assert code(try { Result.Ok(vessel.build.prepare(vessel.build.BuildRequest { server: "hel-1", environment: "preview", workload: "web-pr-13" }, "ann", "administrator", "/state")?) } catch { e => Result.Err(e) }).starts_with("forbidden")
+        assert code(try { Result.Ok(vessel.preview.approve(ask, "ann", "administrator")?) } catch { e => Result.Err(e) }).starts_with("conflict")
+    }
+}
+
+test "a preview goes when its pull request is closed, and not before" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { pulls: [(12i64, C1, "ann/shop")] }
+        let seen: Vec<str> = []
+        setup(mut h)?
+        let _ = minute(mut h, mut seen)?
+        h.down = true
+        assert minute(mut h, mut seen)? == 0u64 && statuses()? == "12:running"
+        assert vessel.preview.list(place(), "observer")?.error.contains("500")
+        h.down = false
+        h.closed = [12i64]
+        // The container cannot be removed: the preview stays marked, and it is tried again later.
+        h.broken = "docker ps -aq"
+        assert minute(mut h, mut seen)? == 1u64 && statuses()? == "12:closing"
+        assert minute(mut h, mut seen)? == 0u64
+        h.broken = ""
+        std.sys.Clock.sleep(std.time.millis(700000i64))
+        h.calls.clear()
+        assert minute(mut h, mut seen)? == 1u64 && statuses()? == ""
+        assert all(h.calls.clone()).contains("docker image rm vessel.local/build:")
+        assert seen.contains("remove_dns pr-12-shop.example.com hel-1") && seen.contains("remove_access pr-12-shop.example.com id-ensure_access")
+        assert vessel.store.get_placement("hel-1", "shop", "preview", "web-pr-12")? is Option.None && vessel.store.get_route("pr-12-shop.example.com")? is Option.None
+        assert !read("/state/proxy/routes.json").contains("pr-12")
+        // The app itself is as it was.
+        assert vessel.store.get_placement("hel-1", "shop", "production", "web")? is Option.Some(_)
+        // Opened again, it comes back.
+        h.closed = []
+        assert minute(mut h, mut seen)? == 1u64 && statuses()? == "12:running"
+    }
+}
+
+test "a pull request that closes during its build is removed after it, also across a restart" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { pulls: [(12i64, C1, "ann/shop")] }
+        let seen: Vec<str> = []
+        let todo: Vec<vessel.deploy.JobWork> = []
+        setup(mut h)?
+        vessel.preview.tick("/state", { spec => fake(mut h, spec) }, { op => edge(mut seen, "", op) }, { w => todo.push(w.clone()) })?
+        h.closed = [12i64]
+        vessel.preview.tick("/state", { spec => fake(mut h, spec) }, { op => edge(mut seen, "", op) }, { w => todo.push(w.clone()) })?
+        assert todo.len() == 1u64 && statuses()? == "12:closing"
+        run(todo[0].clone(), mut h)?
+        vessel.preview.tick("/state", { spec => fake(mut h, spec) }, { op => edge(mut seen, "", op) }, { w => todo.push(w.clone()) })?
+        assert todo.len() == 2u64 && todo[1].kind == vessel.preview.REMOVE
+        // The daemon dies before the removal runs, with a deploy behind it.
+        let _ = vessel.deploy.recover_interrupted({ spec => fake(mut h, spec) })?
+        assert minute(mut h, mut seen)? == 1u64 && statuses()? == ""
+        // A deploy that was asked for too late finds nothing, and the next start copes with it.
+        let late: i64 = vessel.store.insert_job("ann", "administrator", "deploy", "hel-1/shop/preview/web-pr-12", "", "", "", vessel.store.now_ns())?
+        vessel.store.set_job_progress(late, "running", "up", "{\"release\":1,\"image\":\"\",\"error\":\"\"}", "", vessel.store.now_ns())?
+        assert vessel.deploy.recover_interrupted({ spec => fake(mut h, spec) })? == 1u64
+    }
+}
+
+test "trouble with one preview holds up no other" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { pulls: [(12i64, C1, "ann/shop"), (13i64, C1, "ann/shop"), (14i64, C1, "ann/shop")] }
+        let seen: Vec<str> = []
+        setup(mut h)?
+        apply(app(vessel.model.PreviewSpec { host: "pr-{pr}-shop.example.com", limit: 1u64 }))?
+        // Somebody else has that address.
+        vessel.store.upsert_route("pr-12-shop.example.com", "/", "public", "other", "production", "x", "hel-1", "", "", "", "active", 1i64)?
+        assert minute(mut h, mut seen)? == 1u64
+        assert statuses()? == "14:waiting 13:running 12:waiting"
+        for p in vessel.preview.list(place(), "observer")?.previews {
+            if p.preview.pr == 12i64 { assert p.preview.error.contains("belongs to another app") || p.preview.error.contains("limit") }
+            if p.preview.pr == 14i64 { assert p.preview.error.contains("limit") }
+        }
+        // Taken down by hand: its place is free, and it stays away until the next commit.
+        let _ = vessel.preview.remove(vessel.preview.RemoveRequest { server: "hel-1", project: "shop", workload: "web", pr: 13i64 }, "bot", "deployment_agent")?
+        let _ = minute(mut h, mut seen)?
+        let _ = minute(mut h, mut seen)?
+        assert statuses()? == "14:running 13:stopped 12:waiting"
+        // Without previews in the manifest they all go.
+        apply(app(vessel.model.PreviewSpec {}))?
+        let _ = minute(mut h, mut seen)?
+        assert statuses()? == ""
+        match vessel.store.get_route("pr-12-shop.example.com")? { Option.Some(r) => assert r.project == "other", Option.None => assert false }
+    }
+}
+
+test "without its protection a preview does not start" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { pulls: [(12i64, C1, "ann/shop")] }
+        let seen: Vec<str> = []
+        let n: u64 = 0u64
+        setup(mut h)?
+        vessel.preview.tick("/state", { spec => fake(mut h, spec) }, { op => edge(mut seen, "ensure_access", op) }, { _ => n = n + 1u64 })?
+        assert n == 0u64 && seen.len() == 1u64 && statuses()? == "12:waiting"
+    }
+}
+
+priv fn said(v: vessel.model.PreviewSpec, environment: str) -> str {
+    let inv = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "x.example.net" }], zones: [vessel.model.ZoneSpec { name: "example.com" }] }
+    let out: str = ""
+    for i in vessel.model.validate_manifest(vessel.model.Manifest { project: "shop", environment: environment.clone(), destination: "hel-1", workloads: [app(v)] }, inv) { out = "${out}${i};" }
+    out
+}
+
+test "what a manifest may say about previews" {
+    assert said(vessel.model.PreviewSpec { host: "pr-{pr}.example.com" }, "production") == ""
+    assert said(vessel.model.PreviewSpec { host: "pr.example.com" }, "production").contains("{pr}")
+    assert said(vessel.model.PreviewSpec { host: "{pr}-{pr}.example.com" }, "production").contains("{pr}")
+    assert said(vessel.model.PreviewSpec { host: "pr-{pr}.example.org" }, "production").contains("not owned by any zone")
+    assert said(vessel.model.PreviewSpec { host: "pr-{pr}.example.com", port: 8080u64 }, "production").contains("not the port of the app")
+    assert said(vessel.model.PreviewSpec { host: "pr-{pr}.example.com", exposure: "all" }, "production").contains("exposure")
+    assert said(vessel.model.PreviewSpec { host: "pr-{pr}.example.com" }, "preview").contains("belongs to previews")
+}
