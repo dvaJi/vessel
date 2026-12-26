@@ -10,6 +10,7 @@ This directory is the documentation set for the Vessel functional MVP. Every doc
 | [Ready-made apps](apps.md) | n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo from built-in templates: setup, first sign-in, secrets, updates | want one of these apps running |
 | [Daemon and RPC](daemon-rpc.md) | Daemon socket lifecycle, peer-uid identity, principals, role matrix, protocol envelope, every RPC op, `vessel rpc` bridge and host wiring | are integrating an agent/CI client or running the daemon |
 | [Panel](panel.md) | `vessel panel`: sign-in, roles, several servers, Cloudflare Access, what a stolen key means | want to manage apps in a browser |
+| [MCP server](mcp.md) | `vessel mcp`: setup for assistants, tools per role, what protects you | want an assistant to look at or deploy to a host |
 | [Web page](ui.md) | `vessel ui`: what it shows, who may see it, remote hosts | want to look at a host in a browser |
 | [Comparison](comparison.md) | Vessel next to Gocker, Dokploy and Coolify, with sources | are choosing a tool |
 | [Deployment and releases](deployment.md) | Host prerequisites, build/release workflow (GitHub Actions), Docker image, systemd/sshd/cloudflared host recipe, Cloudflare edge provider, secrets sync + Restic runbook, ingress/proxy choice (direct cloudflared vs Caddy vs Traefik), automation boundaries | are installing on a server, configuring the Cloudflare provider, handling secrets/backups, or cutting a release |
@@ -20,6 +21,7 @@ This directory is the documentation set for the Vessel functional MVP. Every doc
 ## Reading paths
 
 - **New operator:** [Architecture](architecture.md) → [Manifests and Compose](manifest.md) → [CLI reference](cli.md) → [Deployment and releases](deployment.md). Keep [Manual escape path](escape.md) and [Troubleshooting](troubleshooting.md) handy.
+- **Assistant such as Claude Code:** [MCP server](mcp.md).
 - **Agent / CI integrator:** [CLI reference](cli.md) → [Daemon and RPC](daemon-rpc.md) → [Troubleshooting](troubleshooting.md). Roles and identity live in [Daemon and RPC](daemon-rpc.md).
 - **Contributor:** [Development guide](development.md) → [Architecture](architecture.md) → [Troubleshooting](troubleshooting.md). The generated code map (`blood map`) and `blood show --docs <symbol>` are the fastest way to inspect a definition.
 - **Incident response:** [Troubleshooting](troubleshooting.md) → [Manual escape path](escape.md) → [CLI reference](cli.md).

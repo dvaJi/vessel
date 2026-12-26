@@ -176,9 +176,38 @@ assert_contains "$HIST" '"state":"active"' "ui history"
 kill "$UI_PID" 2>/dev/null || true
 wait "$UI_PID" 2>/dev/null || true
 UI_PID=""
+
+# 6. the MCP server: one process answers several requests, both with and without the initialize handshake
+MCP_META='"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}'
+mcp_call() { # id, tool, arguments
+  printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{%s,"name":"%s","arguments":%s}}\n' "$1" "$MCP_META" "$2" "$3"
+}
+MCP_OUT="$( {
+  printf '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{%s}}\n' "$MCP_META"
+  mcp_call 2 whoami '{}'
+  mcp_call 3 deploy "{\"server\":\"hel-1\",\"environment\":\"production\",\"workload\":\"api\",\"image\":\"$IMG\",\"idempotency_key\":\"mcp\"}"
+  mcp_call 4 get_job '{"id":99}'
+} | timeout 10 "$BIN" mcp --socket "$SOCK")" || fail "mcp"
+[ "$(printf '%s\n' "$MCP_OUT" | wc -l)" = 4 ] || fail "mcp must answer each request with one line: $MCP_OUT"
+assert_contains "$MCP_OUT" '"supportedVersions":["2026-07-28"]' "mcp discover"
+assert_contains "$MCP_OUT" '\"role\":\"administrator\"' "mcp whoami"
+assert_contains "$MCP_OUT" '\"state\":\"queued\"' "mcp deploy"
+assert_contains "$MCP_OUT" 'not_found: job 99' "mcp error"
+wait_job 4 '\"state\":\"done\"'
+MCP_OLD="$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"deploy","arguments":{}}}' \
+  | timeout 10 "$BIN" mcp --read-only --socket "$SOCK")" || fail "mcp with initialize"
+[ "$(printf '%s\n' "$MCP_OLD" | wc -l)" = 3 ] || fail "mcp must not answer a notification: $MCP_OLD"
+assert_contains "$MCP_OLD" '"protocolVersion":"2025-06-18"' "mcp initialize"
+assert_contains "$MCP_OLD" '"name":"list_placements"' "mcp tools"
+assert_contains "$MCP_OLD" '--read-only' "mcp read-only"
+case "$MCP_OLD" in *'"name":"deploy"'*) fail "mcp --read-only lists deploy" ;; esac
 stop_daemon
 
-# 6. SOPS decrypt hook with a stand-in sops binary (fixed argv, copies to --output)
+# 7. SOPS decrypt hook with a stand-in sops binary (fixed argv, copies to --output)
 SECRETS_BASE="$TMP/secrets-out"
 SECRETS_SRC="$TMP/secrets-src"
 mkdir -p "$SECRETS_SRC/shop/production" "$TMP/bin"

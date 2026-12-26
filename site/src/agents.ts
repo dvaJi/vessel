@@ -11,6 +11,7 @@ const DOC_SUMMARIES: Record<string, string> = {
   apps: "Ready-made n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates.",
   "daemon-rpc": "Daemon socket lifecycle, peer-uid identity, role matrix, NDJSON protocol and every RPC op.",
   panel: "vessel panel: people who sign in, roles, several servers over SSH, Cloudflare Access and what a stolen key means.",
+  mcp: "vessel mcp: Model Context Protocol server on stdio, setup over SSH, tools per role, limits.",
   ui: "vessel ui: read-only loopback web page as a daemon socket client, access checks and limits.",
   deployment: "Host prerequisites, CI and release workflows, Docker image, systemd and sshd recipe, Cloudflare provider, secrets, backups and ingress choice.",
   development: "Toolchain, build and test commands, cross-platform lock caveat, test strategy, e2e scripts and extension guide.",
@@ -62,6 +63,7 @@ ${background.map(linkLine).join("\n")}
 - Live Cloudflare Access success path is not enabled on the public test account; DNS, conflict refusal, compensation and tunnel delivery are verified. No API tokens appear in this file.
 - macOS is untested. Windows supports local CLI; socket daemon mode is Linux and macOS only.
 - The daemon serializes connections; reads have a 10 second timeout.
+- On master, not in ${RELEASE_TAG}: \`vessel mcp\` serves the same operations as Model Context Protocol tools on stdio, with the role of the OS user who runs it.
 - On master, not in ${RELEASE_TAG}: RPC \`deploy\` and \`rollback\` return a queued job, so poll \`job.get\` until it is \`done\` or \`failed\`. The raw docs describe master.
 `;
 }
@@ -262,6 +264,7 @@ function docsLinks(): string {
     `- [CLI reference](${SITE_URL}/docs/cli.md)`,
     `- [Manifests and Compose](${SITE_URL}/docs/manifest.md)`,
     `- [Daemon and RPC](${SITE_URL}/docs/daemon-rpc.md)`,
+    `- [MCP server](${SITE_URL}/docs/mcp.md)`,
     `- [Deployment and releases](${SITE_URL}/docs/deployment.md)`,
     `- [Development guide](${SITE_URL}/docs/development.md)`,
     `- [Troubleshooting](${SITE_URL}/docs/troubleshooting.md)`,

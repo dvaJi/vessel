@@ -28,6 +28,7 @@ const DOC_DEFS: DocDef[] = [
   { id: "cli", source: "docs/cli.md", nav: "CLI reference", group: "Reference", rawPath: "/docs/cli.md" },
   { id: "daemon-rpc", source: "docs/daemon-rpc.md", nav: "Daemon and RPC", group: "Reference", rawPath: "/docs/daemon-rpc.md" },
   { id: "panel", source: "docs/panel.md", nav: "Panel", group: "Start", rawPath: "/docs/panel.md" },
+  { id: "mcp", source: "docs/mcp.md", nav: "MCP server", group: "Reference", rawPath: "/docs/mcp.md" },
   { id: "ui", source: "docs/ui.md", nav: "Read-only web page", group: "Reference", rawPath: "/docs/ui.md", optional: true },
   { id: "deployment", source: "docs/deployment.md", nav: "Deployment and releases", group: "Operations", rawPath: "/docs/deployment.md" },
   { id: "troubleshooting", source: "docs/troubleshooting.md", nav: "Troubleshooting", group: "Operations", rawPath: "/docs/troubleshooting.md" },

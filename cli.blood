@@ -53,6 +53,7 @@ pub struct Args {
     pub access_aud: str = "",
     pub dry_run: bool = false,
     pub json: bool = false,
+    pub read_only: bool = false,
     pub help: bool = false,
 }
 
@@ -112,6 +113,7 @@ Commands:
   secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]
   audit list [--json]
   rpc [--socket PATH]
+  mcp [--socket PATH] [--read-only]   (Model Context Protocol server for assistants)
   ui [--port N] [--socket PATH]   (read-only web page on 127.0.0.1)
   panel run [--dir DIR] [--port N] [--socket PATH] [--public-url URL]
             [--access-team TEAM --access-aud AUD]      (the web panel, for several servers)
@@ -210,6 +212,9 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             i = i + 1u64
         } else if t == "--json" {
             args.json = true
+            i = i + 1u64
+        } else if t == "--read-only" {
+            args.read_only = true
             i = i + 1u64
         } else if t == "--help" || t == "-h" {
             args.help = true
@@ -850,6 +855,26 @@ pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.s
         let _ = vessel.panel.ssh.prepare(cfg.dir.clone(), { spec => vessel.exec.live_run(spec) })?
         match vessel.cli.open_panel(cfg.clone(), args) { Result.Ok(_) => (), Result.Err(e) => fail e }
         if sub == "user" { Result.Ok(0u8) } else { Result.Ok(vessel.panel.serve(cfg)?) }
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
+}
+
+pub fn run_mcp(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let outcome: Result<u8, vessel.err.VError> = try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) {
+            Result.Ok(a) => a,
+            Result.Err(e) => fail e,
+        }
+        let sock: str = if args.socket.len() > 0u64 { args.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }
+        Result.Ok(vessel.mcp.serve(sock, args.read_only)?)
     } catch {
         e => Result.Err(e),
     }

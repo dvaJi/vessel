@@ -1,0 +1,180 @@
+// Tests for vessel.mcp: both protocol generations, the tool list per role, argument checks and error reporting.
+namespace vessel.tests.mcp;
+
+const META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+
+priv fn fake(role: str, op: str, payload: str) -> vessel.rpc.Response {
+    if op == "whoami" {
+        return vessel.rpc.Response { ok: true, result: std.json.encode(vessel.rpc.Identity { name: "bot", role: role.clone() }) }
+    }
+    if op == "job.get" { return vessel.rpc.Response { ok: false, error_code: "not_found", error_message: "job 9" } }
+    vessel.rpc.Response { ok: true, result: "${op} ${payload}" }
+}
+
+/// A request of the current revision; `params` starts with a comma or is "".
+priv fn modern(role: str, method: str, params: str) -> str {
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"${method}\",\"params\":{${META}${params}}}"
+    vessel.mcp.answer(line, vessel.mcp.Mode {}, { op, payload => fake(role, op, payload) }).text.clone()
+}
+
+priv fn call(tool: str, args: str) -> str {
+    modern("administrator", "tools/call", ",\"name\":\"${tool}\",\"arguments\":${args}")
+}
+
+priv fn plain(line: str, legacy: bool) -> vessel.mcp.Answer {
+    vessel.mcp.answer(line, vessel.mcp.Mode { legacy }, { op, payload => fake("administrator", op, payload) })
+}
+
+test "every answer is one line of valid JSON with the request's id" {
+    for text in [modern("administrator", "server/discover", ""), modern("administrator", "tools/list", ""), call("status", "{}"), call("nope", "{}"), modern("administrator", "ping", "")] {
+        assert !text.contains("\n")
+        let v = std.json.Value.parse(text)?
+        assert v.get("id")?.as_i64() == Option.Some(7i64)
+        assert v.get("jsonrpc")?.as_str() == Option.Some("2.0")
+    }
+}
+
+test "discover names the version, the tools and the server" {
+    let r = std.json.Value.parse(modern("observer", "server/discover", ""))?.get("result")?
+    assert r.get("supportedVersions")?.encode() == "[\"2026-07-28\"]"
+    assert r.get("resultType")?.as_str() == Option.Some("complete")
+    assert r.get("capabilities")?.get("tools")?.is_object()
+    assert r.get("_meta")?.get("io.modelcontextprotocol/serverInfo")?.get("name")?.as_str() == Option.Some("vessel")
+    assert r.get("ttlMs")?.is_number()
+    assert r.get("cacheScope")?.as_str() == Option.Some("private")
+}
+
+test "a version this server does not speak is refused with the one it does" {
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let v = std.json.Value.parse(plain(line, false).text.clone())?
+    assert v.get("id")?.as_str() == Option.Some("a")
+    assert v.get("error")?.get("code")?.as_i64() == Option.Some(-32022i64)
+    assert v.get("error")?.get("data")?.encode() == "{\"supported\":[\"2026-07-28\"],\"requested\":\"1900-01-01\"}"
+}
+
+test "requests without a version need initialize first" {
+    let list: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    assert plain(list, false).text.contains("-32602")
+    let hello = plain("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}", false)
+    assert hello.legacy
+    let r = std.json.Value.parse(hello.text.clone())?.get("result")?
+    assert r.get("protocolVersion")?.as_str() == Option.Some("2025-06-18")
+    assert r.get("serverInfo")?.get("version")?.as_str() == Option.Some(vessel.mcp.VERSION.clone())
+    let tools = plain(list, true)
+    assert tools.legacy
+    assert tools.text.contains("\"name\":\"deploy\"")
+    assert !tools.text.contains("resultType")
+    assert plain("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", true).text == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+}
+
+test "initialize answers an unknown version with the newest it has" {
+    let hello = plain("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}", false)
+    assert hello.text.contains("\"protocolVersion\":\"2025-11-25\"")
+}
+
+test "a request that leaves out the client's capabilities is refused" {
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"
+    assert plain(line, false).text.contains("-32602")
+}
+
+test "notifications get no answer and broken messages get an error" {
+    assert plain("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", true) == vessel.mcp.Answer { legacy: true }
+    assert plain("not json", false).text.contains("-32700")
+    assert plain("[]", false).text.contains("-32600")
+    assert plain("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", true).text.contains("-32600")
+    assert plain("{\"id\":1,\"method\":\"ping\"}", true).text.contains("-32600")
+    assert modern("observer", "resources/list", "").contains("-32601")
+}
+
+test "the list has what the role may do" {
+    let observer: str = modern("observer", "tools/list", "")
+    assert observer.contains("\"name\":\"list_placements\"")
+    assert observer.contains("\"name\":\"list_apps\"")
+    assert !observer.contains("\"name\":\"deploy\"")
+    assert !observer.contains("\"name\":\"list_audit_events\"")
+    let ci: str = modern("production_ci", "tools/list", "")
+    assert ci.contains("\"name\":\"rollback\"")
+    assert !ci.contains("\"name\":\"apply_plan\"")
+    assert !ci.contains("\"name\":\"set_variables\"")
+    // A daemon that knows no such role: list everything, so that a call can say what is wrong.
+    assert modern("", "tools/list", "").contains("\"name\":\"apply_plan\"")
+}
+
+test "read-only hides changes and refuses them" {
+    let list: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    let deploy: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"deploy\",\"arguments\":{\"server\":\"hel-1\",\"environment\":\"staging\",\"workload\":\"api\",\"image\":\"nginx\"}}}"
+    let asked: u64 = 0u64
+    let shown = vessel.mcp.answer(list, vessel.mcp.Mode { legacy: true, read_only: true }, { op, payload => fake("administrator", op, payload) })
+    assert shown.text.contains("\"name\":\"list_audit_events\"")
+    assert !shown.text.contains("\"readOnlyHint\":false")
+    let refused = vessel.mcp.answer(deploy, vessel.mcp.Mode { legacy: true, read_only: true }, { op, payload => asked = asked + 1u64; fake("administrator", op, payload) })
+    assert refused.text.contains("--read-only")
+    assert refused.text.contains("\"isError\":true")
+    assert asked == 0u64
+}
+
+test "tools are well formed" {
+    let names: Vec<str> = []
+    for t in vessel.mcp.tools() {
+        assert !names.contains(t.name.clone())
+        names.push(t.name.clone())
+        let v = std.json.Value.parse(vessel.mcp.tool_json(t.clone()))?
+        let schema = v.get("inputSchema")?
+        assert schema.get("type")?.as_str() == Option.Some("object")
+        assert schema.get("properties")?.len() == t.fields.len()
+        // Changes never fall back to production.
+        for f in t.fields {
+            if t.changes && f.name == "environment" { assert f.required }
+        }
+        if t.destructive { assert t.changes }
+    }
+}
+
+test "a call reaches the daemon with its arguments" {
+    let v = std.json.Value.parse(call("release_history", "{\"server\":\"hel-1\",\"workload\":\"api\"}"))?.get("result")?
+    assert v.get("isError")?.as_bool() == Option.Some(false)
+    assert v.get("content")?.at(0u64)?.get("text")?.as_str() == Option.Some("history {\"server\":\"hel-1\",\"workload\":\"api\"}")
+    assert call("status", "{}").contains("status {}")
+    // Clients may leave out empty arguments.
+    assert modern("observer", "tools/call", ",\"name\":\"status\"").contains("\"isError\":false")
+    // The whole audit trail is never asked for.
+    assert call("list_audit_events", "{\"before_id\":8}").contains("audit.list {\\\"limit\\\":50,\\\"before_id\\\":8}")
+}
+
+test "wrong arguments come back as something the model can fix" {
+    assert call("get_job", "{}").contains("'id' is required")
+    assert call("get_job", "{\"id\":\"3\"}").contains("'id' must be an integer")
+    assert call("get_job", "[]").contains("arguments must be an object")
+    assert call("deploy", "{\"server\":\"hel-1\",\"workload\":\"api\",\"image\":\"nginx\"}").contains("'environment' is required")
+    assert call("deploy", "{\"enviroment\":\"staging\"}").contains("unknown argument 'enviroment'")
+    assert call("get_job", "{\"id\":1,\"id\":2}").contains("given twice")
+    assert call("unset_settings", "{\"names\":[1]}").contains("a list of strings")
+    assert call("get_job", "{\"id\":9}").contains("not_found: job 9")
+    assert call("nope", "{}").contains("-32602")
+}
+
+test "secrets cannot be set" {
+    let start: str = "{\"server\":\"hel-1\",\"project\":\"shop\",\"environment\":\"staging\",\"values\":[{\"name\":\"LOG\",\"value\":\"info\"}]"
+    assert call("set_variables", "${start}}").contains("\"isError\":false")
+    assert call("set_variables", "${start},\"secret\":true}").contains("unknown argument 'secret'")
+    assert call("set_variables", "${start},\"dotenv\":\"A=b\"}").contains("unknown argument 'dotenv'")
+    assert call("set_variables", "{\"values\":[{\"name\":\"A\",\"value\":1}]}").contains("string values")
+}
+
+test "ready-made apps need no daemon" {
+    assert call("list_apps", "{}").contains("uptime-kuma")
+    let made: str = call("app_manifest", "{\"app\":\"uptime-kuma\",\"server\":\"hel-1\",\"host\":\"status.example.com\",\"exposure\":\"public\"}")
+    assert made.contains("\\\"destination\\\":\\\"hel-1\\\"")
+    assert call("app_manifest", "{\"app\":\"nope\",\"server\":\"hel-1\",\"host\":\"a.example.com\",\"exposure\":\"public\"}").contains("not_found")
+}
+
+test "long job output keeps its end" {
+    let long: str = std.text.repeat("é", 4000u64)
+    let job = vessel.store.JobRow { id: 1i64, principal: "ci", role: "production_ci", kind: "deploy", target: "t", request_id: "", idempotency_key: Option.None, payload_hash: "", state: "failed", stage: "pull", result: "", output: "${long}the reason", created_at: 1i64, updated_at: 1i64 }
+    let logs: str = std.json.encode(vessel.rpc.LogsResult { workload: "api", jobs: [job] })
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"workload_jobs\",\"arguments\":{\"server\":\"hel-1\",\"workload\":\"api\"}}}"
+    let text: str = vessel.mcp.answer(line, vessel.mcp.Mode { legacy: true }, { _, _ => vessel.rpc.Response { ok: true, result: logs.clone() } }).text.clone()
+    assert text.contains("the reason")
+    assert text.contains("start left out")
+    assert text.len() < 3000u64
+}

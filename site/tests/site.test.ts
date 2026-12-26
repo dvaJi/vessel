@@ -16,6 +16,7 @@ const DOC_IDS = [
   "apps",
   "cli",
   "daemon-rpc",
+  "mcp",
   "deployment",
   "troubleshooting",
   "escape",
@@ -257,7 +258,7 @@ describe("documentation pages", () => {
       const source = readFileSync(join(ROOT, "docs", `${doc}.md`), "utf8");
       expect(raw).toBe(source);
     }
-    for (const extra of ["ui", "comparison"]) {
+    for (const extra of ["mcp", "ui", "comparison"]) {
       if (existsSync(join(ROOT, "docs", `${extra}.md`))) {
         expect(existsSync(join(DIST, "docs", `${extra}.html`)), `${extra} html`).toBe(true);
         expect(readFileSync(join(DIST, "docs", `${extra}.md`), "utf8")).toBe(readFileSync(join(ROOT, "docs", `${extra}.md`), "utf8"));
@@ -516,7 +517,7 @@ describe("comparison page", () => {
   });
 
   test("the index draws its reading paths and the role table has its gates", () => {
-    expect((read("docs/index.html").match(/class="route"/g) ?? []).length).toBe(4);
+    expect((read("docs/index.html").match(/class="route"/g) ?? []).length).toBe(5);
     expect(read("docs/daemon-rpc.html")).toContain('data-exhibit="gates"');
   });
 });

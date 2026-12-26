@@ -25,6 +25,7 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.fleet` (`fleet.blood`) | Inventory file IO/edit helpers and fleet status fan-out via a transport callback. | `FleetStatus`, `FleetServerResult`, `add_server`, `add_zone`, `status` |
 | `vessel.rpc` (`rpc.blood`) | Framed request/response envelope, role-checked op dispatch, response encoding. | `Request`, `Response`, `Identity`, `handle` |
 | `vessel.daemon` (`daemon.blood`) | Unix-socket accept loop, peer-uid identity resolution, bounded frame reads with timeout, provider-selected connection handling, the job worker with its own DB connection, and the DB-free `vessel rpc` stdio bridge. | `serve`, `handle_conn`, `resolve_identity`, `read_line_within`, `rpc_bridge` |
+| `vessel.mcp` (`mcp.blood`) | Model Context Protocol server on stdio; a client of the daemon socket. See [MCP server](mcp.md). | `serve`, `answer`, `tools`, `check_args` |
 | `vessel.ui` (`ui.blood`, `ui_assets.blood`) | Optional read-only page on `127.0.0.1`; a client of the daemon socket. See [Web page](ui.md). | `serve`, `Page`, `host_allowed` |
 | `vessel.panel` (`panel.blood`, `panel_auth.blood`, `panel_store.blood`, `panel_ssh.blood`, `panel_assets.blood`) | Optional [panel](panel.md): its own process and `panel.db`; signs people in and asks the daemons over their socket or SSH. No Docker, no control database. | `Config`, `respond`, `serve` |
 | `vessel.runtime` (`runtime.blood`) | What Docker says about a workload now, its output, and restart. | `info`, `logs`, `prepare_restart` |

@@ -41,6 +41,7 @@
 | `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
+| `mcp` | [MCP server](mcp.md) for assistants on stdin/stdout | no | role of the OS user, via the daemon |
 | `ui` | Serve the read-only [web page](ui.md) on `127.0.0.1` | no | role of the OS user, via the daemon |
 | `panel run` | Serve the [panel](panel.md) on `127.0.0.1` | its own | role of the person who signed in, via the daemons |
 | `panel user add`, `reset`, `remove`, `list` | Manage the people of the panel | its own | local only |
@@ -274,6 +275,10 @@ Exports all audit events (`plan.create`, `apply`, `deploy`, `rollback`, `setting
 
 Reads one JSON request line (bounded to 64 KiB) from stdin, connects to the daemon socket, prints the daemon's response line to stdout. It opens no database and needs only stdio + the socket. A bridge-level failure (cannot connect, oversized/empty frame) prints the standard error envelope and exits `2`; a daemon response (even `ok:false`) is printed as-is with exit `0`. Protocol details: [Daemon and RPC](daemon-rpc.md).
 
+### `vessel mcp [--socket PATH] [--read-only]`
+
+Serves the Model Context Protocol on stdin/stdout until stdin closes, then exits `0`. It opens no database. `--read-only` leaves out the tools that change something. Linux/macOS only. See [MCP server](mcp.md).
+
 ### `vessel ui [--port N] [--socket PATH]`
 
 Serves a read-only web page on `127.0.0.1` (default port 7780) and prints `{"ok":true,"url":"..."}`. It opens no database. Linux/macOS only. See [Web page](ui.md).
@@ -328,7 +333,8 @@ Prints usage text (no database touched).
 | `--public-url URL` | `panel run` | `https://` address that people use, when it is not `127.0.0.1` |
 | `--access-team TEAM` / `--access-aud AUD` | `panel run` | sign-in with Cloudflare Access |
 | `--port N` | `ui`, `panel run`, `app new` | port on `127.0.0.1` (default `7780` for `ui`, `7781` for `panel run`, the app's own for `app new`) |
-| `--socket PATH` | `rpc`, `ui`, `panel run`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
+| `--read-only` | `mcp` | only offer tools that change nothing |
+| `--socket PATH` | `rpc`, `mcp`, `ui`, `panel run`, `daemon` | Unix socket path (default `/run/vessel/daemon.sock`) |
 | `--json` | all | accepted no-op (output is always JSON) |
 
 Related: [Manifests and Compose](manifest.md) for input schemas, [Daemon and RPC](daemon-rpc.md) for the remote protocol, [Troubleshooting](troubleshooting.md) for error fixes.

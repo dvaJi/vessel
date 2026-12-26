@@ -166,4 +166,6 @@ The design intent (see also [Deployment and releases](deployment.md)):
 - The daemon defaults to the deterministic `memory` edge provider; `--provider cloudflare --cloudflare-config PATH` switches RPC `apply` to the fixed-argv `curl` adapter (Access apps/policies + proxied DNS records; tunnel ingress mappings are pre-provisioned). The adapter is covered by fake-runner unit tests only; no live Cloudflare API flow has been exercised ([Deployment and releases](deployment.md#cloudflare-edge-provider)).
 - One worker runs all jobs of a host in order, with its own database connection. A deploy from the local CLI does not go through that queue, so avoid deploying the same workload from both at once.
 
+Assistants that speak the Model Context Protocol can use [`vessel mcp`](mcp.md), which offers these operations as tools.
+
 Troubleshooting RPC errors: see [Troubleshooting](troubleshooting.md#daemon-and-rpc).
