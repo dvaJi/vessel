@@ -1,0 +1,335 @@
+// Tests for vessel.build and vessel.github. Docker and GitHub are stand-ins here; scripts/e2e-builds.py builds
+// real apps from GitHub.
+namespace vessel.tests.build;
+
+const HEAD: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const OLD: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+const FORK: str = "cccccccccccccccccccccccccccccccccccccccc"
+const TOKEN: str = "github-token-never-visible"
+const PLACE: vessel.build.AppName = vessel.build.AppName { server: "hel-1", project: "shop", workload: "web" }
+
+/// Moves every letter one place, so that a stored value never contains the plain one.
+priv fn shift(s: str, by: i32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte((s.byte(i).to_i32() + by).to_u8()) }
+    out.to_str() ?? ""
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } {
+    let parts: Vec<str> = path.split("/")
+    let _ = try { std.sys.Fs.make_dir_all(vessel.deploy.clip(path, path.len() - parts[parts.len() - 1u64].len() - 1u64))?; true } catch { _ => false }
+    let _ = try { std.sys.write_text(path, text)?; true } catch { _ => false }
+}
+
+/// What GitHub answers: a line with the status after the body.
+priv fn github(url: str) -> str {
+    if url.contains("/commits/heads/main") { return "${HEAD}\n200" }
+    if url.contains("/commits/heads/") { return "{\"message\":\"No commit found\"}\n422" }
+    for id in [HEAD, OLD, FORK] { if url.contains("/commits/${id}") { return "{\"sha\":\"${id}\",\"commit\":{\"message\":\"Fix the door\\n\\nIt was open.\",\"author\":{\"name\":\"Ann\",\"email\":\"x\"}}}\n200" } }
+    if url.contains("/compare/${OLD}...") { return "{\"status\":\"ahead\"}\n200" }
+    if url.contains("/compare/") { return "{\"status\":\"diverged\"}\n200" }
+    if url.contains("/rate_limit") { return "{}\n200" }
+    if url.contains("/access_tokens") { return "{\"token\":\"${TOKEN}\"}\n201" }
+    if url.contains("/repos/ann/other/installation") { return "{\"message\":\"Not Found\"}\n404" }
+    if url.contains("/installation") { return "{\"id\":7,\"account\":{\"login\":\"ann\"}}\n200" }
+    if url.contains("/app-manifests/") { return "{\"id\":42,\"slug\":\"vessel-test\",\"pem\":\"-----BEGIN RSA PRIVATE KEY-----\\nabc\",\"client_secret\":\"x\"}\n201" }
+    "{\"message\":\"Not Found\"}\n404"
+}
+
+/// Records each command as "arguments |environment |standard input". One that contains `broken` fails.
+/// `files` are what the repository has.
+priv fn fake(mut calls: Vec<str>, broken: str, files: Vec<str>, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    let line: str = ""
+    for a in spec.argv { line = "${line}${a} " }
+    let vars: str = ""
+    for e in spec.env { vars = "${vars}${e};" }
+    calls.push("${line}|${vars}|${spec.stdin}")
+    if broken.len() > 0u64 && line.contains(broken.clone()) {
+        if spec.argv.len() > 4u64 && spec.argv[0] == "sh" { put_file(spec.argv[4].clone(), "#1 working\nERROR: failed to solve: it broke\n") }
+        return vessel.exec.RunResult { exit_code: 1i64, stderr: "it broke\n" }
+    }
+    let out: str = ""
+    if line.starts_with("curl ") { out = github((spec.stdin.split("\n").get_cloned(0u64) ?? "").clone()) }
+    if line.starts_with("age-keygen -o") { put_file(spec.argv[2].clone(), "key") }
+    if line.starts_with("age-keygen -y") { out = "age1test\n" }
+    if line.starts_with("age -r") { out = "-----BEGIN AGE TEST\n${shift(spec.stdin.clone(), 1i32)}" }
+    if line.starts_with("age -d") { out = shift(spec.stdin.replace("-----BEGIN AGE TEST\n", ""), -1i32) }
+    if line.contains("openssl ") { for _ in 0u64..342u64 { out = "${out}+" } }
+    if line.starts_with("od ") { for _ in 0u64..32u64 { out = "${out} ab" } }
+    if line.contains("/src https://github.com/") { for f in files { put_file("/state/builds/${newest(calls.clone())}/src/${f}", "FROM scratch\n") } }
+    if line.contains(" --load ") { put_file(spec.argv[4].clone(), "#1 working\n#2 the secret is hush-hush-1\n") }
+    if line.contains("image inspect") { out = "sha256:1234\n" }
+    if line.starts_with("docker inspect") { out = "running 0 1\n" }
+    if line.contains(" ps ") { out = "c1\n" }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+/// Number of the build whose directory was named last.
+priv fn newest(calls: Vec<str>) -> str {
+    let last: str = calls[calls.len() - 1u64].clone()
+    (last.split("dest=/state/builds/").get_cloned(1u64) ?? "").split("/").get_cloned(0u64) ?? ""
+}
+
+priv fn git(repo: str) -> vessel.model.GitSource { vessel.model.GitSource { repo: repo.clone() } }
+
+priv fn apply(source: vessel.model.GitSource) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let m = vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: [vessel.model.WorkloadSpec { name: "web", port: 8080u64, git: source.clone() }] }
+    let inventory = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net" }] }
+    let plan = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory }, "ann", "administrator")?
+    let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: plan.plan_id }, "ann", "administrator", { op => vessel.edge.memory_provider(op) })?
+}
+
+priv fn setup(source: vessel.model.GitSource, mut calls: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    apply(source)?
+    let _ = vessel.github.connect_token(vessel.github.TokenRequest { token: "${TOKEN}\n" }, "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?
+}
+
+priv fn put(name: str, value: str, secret: bool, build: bool, mut calls: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let req = vessel.settings.SetRequest { server: "hel-1", project: "shop", workload: "web", build, secret, values: [vessel.settings.NamedValue { name: name.clone(), value: value.clone() }] }
+    let _ = vessel.settings.set(req, "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?
+}
+
+/// Builds and, when that worked, deploys. Returns the job of the build.
+priv fn build(commit: str, files: Vec<str>, broken: str, mut calls: Vec<str>) -> vessel.store.JobRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let prepared = vessel.build.prepare(vessel.build.BuildRequest { server: "hel-1", workload: "web", commit: commit.clone() }, "ann", "administrator", "/state")?
+    let work = match prepared.work.clone() { Option.Some(w) => w, Option.None => fail vessel.err.VError.NotFound { what: "work" } }
+    match vessel.build.execute(work, { spec => fake(mut calls, broken.clone(), files.clone(), spec) })? {
+        Option.Some(next) => vessel.deploy.execute(next, { spec => fake(mut calls, broken.clone(), files.clone(), spec) })?,
+        Option.None => (),
+    }
+    vessel.deploy.require_job(prepared.job.id)?
+}
+
+priv fn code<T>(outcome: Result<T, vessel.err.VError>) -> str {
+    match outcome { Result.Ok(_) => "ok", Result.Err(e) => { let d = vessel.err.detail(e.clone()); "${d.code}: ${d.message}" } }
+}
+
+/// The recorded call that contains `what`, or "".
+priv fn call_with(calls: Vec<str>, what: str) -> str {
+    for c in calls { if c.contains(what.clone()) { return c.clone() } }
+    ""
+}
+
+test "a manifest says where an app is built from" {
+    for s in ["ann/shop", "a-b/c.d_e"] { assert vessel.model.valid_repo(s.clone()) }
+    for s in ["", "shop", "ann/", "/shop", "ann/shop/x", "ann/..", "-a/b", "ann/sh op", "https://github.com/ann/shop", "ann/shop#main"] { assert !vessel.model.valid_repo(s.clone()) }
+    for s in ["main", "feat/x-1", "release+1"] { assert vessel.model.valid_branch(s.clone()) }
+    for s in ["", "-x", "a..b", "a b", "a?b", "a#b", "/a", "a/", "a//b", "a.lock", "a%b"] { assert !vessel.model.valid_branch(s.clone()) }
+    for s in ["", "apps/web", "a b"] { assert vessel.model.valid_repo_path(s.clone()) }
+    for s in ["/etc", "../x", "a/../b", "a//b", "a/", ".", "-x", "a,b"] { assert !vessel.model.valid_repo_path(s.clone()) }
+    let inventory = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "h" }] }
+    let w = vessel.model.WorkloadSpec { name: "web", git: git("ann/shop") }
+    let m = vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: [w.clone()] }
+    assert vessel.model.validate_manifest(m.clone(), inventory.clone()).len() == 0u64
+    w.image = "x@sha256:0"
+    w.git.builder = "make"
+    m.workloads = [w.clone(), vessel.model.WorkloadSpec { name: "none" }]
+    let issues: Vec<str> = vessel.model.validate_manifest(m, inventory)
+    assert issues.len() == 3u64
+    assert issues[2].contains("needs an image")
+}
+
+test "a build with a Dockerfile gives each step only the secrets it needs" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        setup(git("ann/shop"), mut calls)?
+        put("GREETING", "hello, you", false, true, mut calls)?
+        put("NPM_TOKEN", "hush-hush-1", true, true, mut calls)?
+        put("DB", "runtime-only-1", true, false, mut calls)?
+        let job = build("", ["Dockerfile"], "", mut calls)?
+        assert job.state == "done"
+        let list = vessel.build.list(PLACE.clone(), "observer")?
+        let b = list.builds[0].build.clone()
+        assert b.commit_id == HEAD && b.message == "Fix the door" && b.author == "Ann" && b.builder == "dockerfile" && b.image_id == "sha256:1234"
+        assert b.image.starts_with("vessel.local/build:b${job.id}-aaaaaaaaaaaa-") && b.deploy_job == job.id + 1i64
+        assert vessel.deploy.require_job(b.deploy_job)?.state == "done"
+        assert list.stale.len() == 0u64
+        // The token goes to the first step only, the values to the last one only, those of the running app to none.
+        let first: str = call_with(calls.clone(), "id=GIT_AUTH_TOKEN")
+        assert first.contains("VESSEL_GIT_TOKEN=${TOKEN};") && first.contains("https://github.com/ann/shop.git#${HEAD}") && first.contains("|FROM scratch\nCOPY . /\n") && !first.contains("hush")
+        let last: str = call_with(calls.clone(), " --load ")
+        assert last.contains("--build-arg GREETING=hello, you ") && last.contains("--secret id=NPM_TOKEN,env=VESSEL_SECRET_NPM_TOKEN ") && last.contains("VESSEL_SECRET_NPM_TOKEN=hush-hush-1;")
+        assert last.contains(" -f /state/builds/${job.id}/src/Dockerfile ") && !last.contains(TOKEN) && !last.contains("runtime-only") && !last.contains("DB")
+        for c in calls {
+            let shown: str = c.split("|").get_cloned(0u64) ?? ""
+            assert !shown.contains(TOKEN) && !shown.contains("hush-hush-1") && !shown.contains("runtime-only-1")
+        }
+        // Compose asks nobody for the image, tells the app its port, and knows nothing of the build's values.
+        let compose: str = std.sys.Fs.read_text(call_with(calls.clone(), " up -d").split(" ").get_cloned(3u64) ?? "")?
+        assert compose.contains("pull_policy: never") && compose.contains("PORT: ") && compose.contains("DB") && !compose.contains("NPM_TOKEN") && !compose.contains("GREETING")
+        assert call_with(calls.clone(), "compose.yaml pull") == ""
+        // The log says what the build printed, but not the secret.
+        let shown = vessel.build.log(vessel.build.LogRequest { job: job.id }, "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?.text.clone()
+        assert shown.contains("#2 the secret is ") && !shown.contains("hush-hush-1")
+        assert !job.output.contains("#2") && job.output.contains("commit ${HEAD} of ann/shop@main: Fix the door")
+        assert code(try { Result.Ok(vessel.build.log(vessel.build.LogRequest { job: job.id }, "deployment_agent", "/state", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).starts_with("forbidden")
+    }
+}
+
+test "without a Dockerfile Railpack plans the build" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        let source = git("ann/shop")
+        source.path = "apps/web"
+        setup(source, mut calls)?
+        put("GREETING", "hello, you", false, true, mut calls)?
+        put("NPM_TOKEN", "hush-hush-1", true, true, mut calls)?
+        let job = build("", ["apps/web/package.json"], "", mut calls)?
+        assert job.state == "done"
+        let plan: str = call_with(calls.clone(), "/plan ")
+        assert plan.contains("--no-cache") && plan.contains("/src/apps/web ") && plan.contains("VESSEL_SECRET_GREETING=hello, you;") && !plan.contains(TOKEN)
+        assert plan.contains("RUN --mount=type=secret,id=GREETING,env=GREETING --mount=type=secret,id=NPM_TOKEN,env=NPM_TOKEN [\"/railpack\",\"prepare\",\"/app\",\"--plan-out\",\"/out/railpack-plan.json\",\"--env\",\"GREETING\",\"--env\",\"NPM_TOKEN\"]")
+        let last: str = call_with(calls.clone(), " --load ")
+        assert last.contains("-f /state/builds/${job.id}/plan/railpack-plan.json ") && last.contains("--build-arg BUILDKIT_SYNTAX=${vessel.build.RAILPACK_IMAGE}") && last.contains("--build-arg secrets-hash=") && !(last.split("|").get_cloned(0u64) ?? "").contains("hello, you")
+        assert vessel.build.list(PLACE.clone(), "observer")?.builds[0].build.builder == "railpack"
+    }
+}
+
+test "a build that fails says why and leaves the app alone" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        setup(git("ann/shop"), mut calls)?
+        let broken = build("", ["Dockerfile"], " --load ", mut calls)?
+        assert broken.state == "failed" && broken.stage == "build" && broken.result.contains("failed to solve: it broke")
+        let foreign = build(FORK, ["Dockerfile"], "", mut calls)?
+        assert foreign.state == "failed" && foreign.stage == "commit" && foreign.result.contains("is not part of the branch 'main'")
+        assert build(OLD, ["Dockerfile"], "", mut calls)?.state == "done"
+        let missing = git("ann/shop")
+        missing.path = "nope"
+        apply(missing.clone())?
+        assert build("", ["Dockerfile"], "", mut calls)?.result.contains("the directory 'nope' in the repository")
+        missing.path = ""
+        missing.dockerfile = "docker/App"
+        apply(missing)?
+        assert build("", ["Dockerfile"], "", mut calls)?.result.contains("'docker/App' in the repository")
+        for commit in ["abc", "ABCDEF1234", "main"] { assert code(try { Result.Ok(build(commit, [], "", mut calls)?) } catch { e => Result.Err(e) }).starts_with("bad_request") }
+        vessel.github.disconnect("ann", "administrator")?
+        assert code(try { Result.Ok(build("", [], "", mut calls)?) } catch { e => Result.Err(e) }).contains("not connected to GitHub")
+    }
+}
+
+test "only what was built here for an app is started, and only while it is the same" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        setup(git("ann/shop"), mut calls)?
+        assert build("", ["Dockerfile"], "", mut calls)?.state == "done"
+        let b = vessel.build.list(PLACE.clone(), "observer")?.builds[0].build.clone()
+        let deploy = vessel.deploy.DeployRequest { server: "hel-1", workload: "web", image: "vessel.local/build:b9-x-y" }
+        assert code(try { Result.Ok(vessel.deploy.prepare_deploy(deploy.clone(), "ann", "administrator", "/state")?) } catch { e => Result.Err(e) }).contains("was not built here for 'web'")
+        deploy.image = b.image.clone()
+        vessel.build.store.put(vessel.build.store.BuildRow { image_id: "sha256:other", ..b.clone() })?
+        let calls_before: u64 = calls.len()
+        let job = vessel.deploy.deploy(deploy.clone(), "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?
+        assert job.state == "failed" && job.result.contains("is not the one that was built")
+        for i in calls_before..calls.len() { assert !calls[i].contains(" up -d") }
+        vessel.build.store.forget_image(b.job)?
+        assert code(try { Result.Ok(vessel.deploy.prepare_deploy(deploy, "ann", "administrator", "/state")?) } catch { e => Result.Err(e) }).contains("vessel build web --commit ${HEAD}")
+    }
+}
+
+test "old images go, the ones in use stay" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        setup(git("ann/shop"), mut calls)?
+        let first = build("", ["Dockerfile"], "", mut calls)?
+        // None of these starts, so the first one stays the one that runs.
+        for _ in 0u64..7u64 { assert build("", ["Dockerfile"], " up -d", mut calls)?.state == "done" }
+        let kept: u64 = 0u64
+        for v in vessel.build.list(PLACE.clone(), "observer")?.builds { if v.build.image_id.len() > 0u64 { kept = kept + 1u64 } }
+        assert kept >= 6u64 && kept < 8u64
+        match vessel.build.store.get(first.id)? { Option.Some(b) => assert b.image_id == "sha256:1234", Option.None => assert false }
+        for c in calls { if c.contains("image rm") { assert !c.contains(" -f ") && !c.contains("b${first.id}-") } }
+    }
+}
+
+test "a new commit is built once, after the first build was asked for" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        setup(git("ann/shop"), mut calls)?
+        let _ = vessel.build.set_auto(vessel.build.AutoRequest { server: "hel-1", project: "shop", workload: "web", auto: true }, "ann", "administrator")?
+        let started: Vec<vessel.deploy.JobWork> = []
+        vessel.build.tick("/state", { spec => fake(mut calls, "", [], spec) }, { w => started.push(w.clone()) })?
+        assert started.len() == 0u64
+        assert build(OLD, ["Dockerfile"], "", mut calls)?.state == "done"
+        vessel.build.tick("/state", { spec => fake(mut calls, "", [], spec) }, { w => started.push(w.clone()) })?
+        assert started.len() == 1u64 && started[0].principal == "github" && started[0].kind == "build"
+        vessel.build.tick("/state", { spec => fake(mut calls, "", [], spec) }, { w => started.push(w.clone()) })?
+        assert started.len() == 1u64
+        match vessel.build.store.watch("hel-1", "shop", "production", "web")? { Option.Some(w) => assert w.head == HEAD && w.error == "", Option.None => assert false }
+        // A branch that is gone is said, and nothing is built.
+        let gone = git("ann/shop")
+        gone.branch = "gone"
+        gone.auto = true
+        apply(gone)?
+        vessel.build.tick("/state", { spec => fake(mut calls, "", [], spec) }, { w => started.push(w.clone()) })?
+        assert started.len() == 1u64
+        match vessel.build.store.watch("hel-1", "shop", "production", "web")? { Option.Some(w) => assert w.error.contains("the branch 'gone'"), Option.None => assert false }
+        assert code(try { Result.Ok(vessel.build.set_auto(vessel.build.AutoRequest { server: "hel-1", project: "shop", workload: "web", auto: false }, "bot", "deployment_agent")?) } catch { e => Result.Err(e) }).starts_with("forbidden")
+    }
+}
+
+test "values for a build are apart from those of the app" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        setup(git("ann/shop"), mut calls)?
+        assert build("", ["Dockerfile"], "", mut calls)?.state == "done"
+        put("KEY", "for-the-build", false, true, mut calls)?
+        put("KEY", "for-the-app", false, false, mut calls)?
+        let seen = vessel.settings.list(vessel.settings.ListRequest { server: "hel-1", project: "shop" }, "observer")?
+        assert seen.settings.len() == 2u64
+        for s in seen.settings { assert s.workload == "web" && s.value == if s.build { "for-the-build" } else { "for-the-app" } }
+        assert seen.redeploy_needed.len() == 1u64
+        assert vessel.build.list(PLACE.clone(), "observer")?.stale == ["KEY"]
+        let _ = vessel.settings.unset(vessel.settings.UnsetRequest { server: "hel-1", project: "shop", workload: "web", names: ["KEY"] }, "ann", "administrator")?
+        assert vessel.settings.for_build(vessel.store.list_settings("hel-1", "shop", "production")?, "web").len() == 1u64
+        for name in ["BUILDKIT_SYNTAX", "GIT_AUTH_TOKEN"] { assert code(try { put(name.clone(), "x", false, true, mut calls)?; Result.Ok(true) } catch { e => Result.Err(e) }).starts_with("bad_request") }
+    }
+}
+
+test "the App's key and tokens stay out of sight" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        let s = vessel.github.connect_app(vessel.github.AppRequest { code: "abc123" }, "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?
+        assert s.kind == "app" && s.name == "vessel-test" && s.install_url == "https://github.com/apps/vessel-test/installations/new"
+        assert vessel.github.head("ann/shop", "main", "", { spec => fake(mut calls, "", [], spec) })? == HEAD
+        let asked: u64 = calls.len()
+        // The token is good for most of an hour.
+        assert vessel.github.head("ann/shop", "main", "", { spec => fake(mut calls, "", [], spec) })? == HEAD
+        for i in asked..calls.len() { assert !calls[i].contains("access_tokens") }
+        assert code(try { Result.Ok(vessel.github.head("ann/other", "nope", "", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).starts_with("not_found")
+        for c in calls { let shown: str = c.split("|").get_cloned(0u64) ?? ""; assert !shown.contains(TOKEN) && !shown.contains("PRIVATE KEY") }
+        let kept: str = vessel.store.get_meta("github.connection")?
+        assert !kept.contains("PRIVATE KEY") && !vessel.store.get_meta("github.access.ann")?.contains(TOKEN)
+        assert vessel.store.get_meta("github.access.ann")?.len() > 0u64
+        vessel.github.disconnect("ann", "administrator")?
+        assert vessel.store.get_meta("github.access.ann")? == "" && vessel.github.status(vessel.github.StatusRequest {}, "observer", { spec => fake(mut calls, "", [], spec) })?.kind == ""
+        for api in ["http://github.com", "https://evil.test", "http://127.0.0.1:80/x", "https://a.test/api/v3#"] { assert code(try { Result.Ok(vessel.github.connect_token(vessel.github.TokenRequest { token: "x", api: api.clone() }, "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).contains("API address") }
+        for token in ["", "a b", "a\"b", "a\nurl = x"] { assert code(try { Result.Ok(vessel.github.connect_token(vessel.github.TokenRequest { token: token.clone() }, "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).starts_with("bad_request") }
+        assert code(try { Result.Ok(vessel.github.repos("deployment_agent", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).starts_with("forbidden")
+    }
+}
+
+test "a build's output is readable and without secrets" {
+    let raw: str = "\u{1b}[1mStep\u{1b}[0m\r\n#5 -----BEGIN KEY-----\n#5 line-one-of-it\n"
+    let got: str = vessel.build.clean(raw, ["-----BEGIN KEY-----\nline-one-of-it\n"])
+    assert got.starts_with("Step\n#5 ") && !got.contains("line-one") && !got.contains("BEGIN")
+    let oom: str = "ERROR: failed to solve: ResourceExhausted: process \"x\" did not complete successfully: cannot allocate memory\n"
+    assert vessel.build.explain(oom, 1i64, "2g").starts_with("the build needs more memory than its limit of 2g")
+    assert vessel.build.explain("", 7i64, "2g") == "exit code 7"
+    assert vessel.build.explain("docker: 'buildx' is not a docker command.\n", 1i64, "2g").contains("Buildx plugin is not installed")
+    assert vessel.build.buildkit_config("10g").contains("maxUsedSpace = 10737418240\n")
+}
+
+test "limits for builds are checked" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        assert vessel.build.limits()?.memory == "2g"
+        for (memory, cache, cpus, minutes) in [("100m", "10g", 0i64, 45i64), ("2", "10g", 0i64, 45i64), ("2g", "10m", 0i64, 45i64), ("2g", "10g", -1i64, 45i64), ("2g", "10g", 0i64, 0i64), ("2g,x=1", "10g", 0i64, 45i64)] {
+            assert code(try { Result.Ok(vessel.build.set_limits(vessel.build.Limits { memory: memory.clone(), cache: cache.clone(), cpus, minutes }, "ann", "administrator")?) } catch { e => Result.Err(e) }).starts_with("bad_request")
+        }
+        assert vessel.build.set_limits(vessel.build.Limits { memory: "4g", cpus: 2i64 }, "ann", "administrator")? == vessel.build.limits()?
+        assert code(try { Result.Ok(vessel.build.set_limits(vessel.build.Limits {}, "bot", "deployment_agent")?) } catch { e => Result.Err(e) }).starts_with("forbidden")
+    }
+}

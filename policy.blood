@@ -29,14 +29,14 @@ priv fn can_read(role: str, op: str) -> bool {
 
 pub fn allowed(role: str, op: str) -> bool {
     if role == ROLE_ADMINISTRATOR { return true }
-    if op == "whoami" || op == "placements.list" || op == "jobs.list" || op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" || op == "settings.list" || op == "app.get" || op == "db.list" || op == "backup.list" || op == "backup.targets" {
+    if op == "whoami" || op == "placements.list" || op == "jobs.list" || op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" || op == "settings.list" || op == "app.get" || op == "db.list" || op == "backup.list" || op == "backup.targets" || op == "build.list" || op == "github.status" || op == "builder.get" {
         return can_read(role, op)
     }
     if role == ROLE_DEPLOYMENT_AGENT {
-        return op == "plan.create" || op == "deploy" || op == "rollback" || op == "settings.set" || op == "app.logs" || op == "app.restart" || op == "db.connect" || op == "backup.run" || op == "backup.plan"
+        return op == "plan.create" || op == "deploy" || op == "rollback" || op == "settings.set" || op == "app.logs" || op == "app.restart" || op == "db.connect" || op == "backup.run" || op == "backup.plan" || op == "build" || op == "build.log" || op == "build.auto"
     }
     if role == ROLE_PRODUCTION_CI {
-        return op == "deploy" || op == "rollback"
+        return op == "deploy" || op == "rollback" || op == "build"
     }
     if role == ROLE_EDGE_OPERATOR {
         return op == "plan.create" || op == "apply"
@@ -45,7 +45,7 @@ pub fn allowed(role: str, op: str) -> bool {
 }
 
 pub fn env_allowed(role: str, op: str, environment: str) -> bool {
-    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create" || op == "settings.set" || op == "app.logs" || op == "app.restart" || op == "db.connect" || op == "backup.run" || op == "backup.plan") {
+    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create" || op == "settings.set" || op == "app.logs" || op == "app.restart" || op == "db.connect" || op == "backup.run" || op == "backup.plan" || op == "build" || op == "build.log" || op == "build.auto") {
         return environment != "production"
     }
     true

@@ -91,6 +91,8 @@ pub fn render(p: vessel.compose.ComposeParams) -> str {
     out.push_str("  ${service}:\n")
     let q_image: str = vessel.compose.yaml_quote(p.image.clone())
     out.push_str("    image: ${q_image}\n")
+    // An image that was built here exists nowhere else, and nobody should be asked for it.
+    if vessel.build.is_local(p.image.clone()) { out.push_str("    pull_policy: never\n") }
     if w.replicas <= 1u64 {
         let cname_raw: str = "vessel-${p.project}-${p.environment}-${service}"
         let q_cname: str = vessel.compose.yaml_quote(cname_raw)
@@ -140,6 +142,12 @@ pub fn render(p: vessel.compose.ComposeParams) -> str {
     for v in p.variables { taken.push(v.name.clone()) }
     let defaults: Vec<vessel.model.EnvVar> = []
     for e in w.env.clone() { if !taken.contains(e.name.clone()) { defaults.push(e.clone()) } }
+    // What was built from a repository learns its port the way hosting services tell it.
+    if w.git.repo.len() > 0u64 && w.port > 0u64 && !taken.contains("PORT") {
+        let own: bool = false
+        for e in defaults { if e.name == "PORT" { own = true } }
+        if !own { defaults.push(vessel.model.EnvVar { name: "PORT", value: "${w.port}" }) }
+    }
     if defaults.len() > 0u64 || p.variables.len() > 0u64 || as_env.len() > 0u64 {
         out.push_str("    environment:\n")
         for e in defaults { out.push_str("      ${e.name}: ${vessel.compose.yaml_literal(e.value.clone())}\n") }

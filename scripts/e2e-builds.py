@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Builds from GitHub.
+
+    python3 scripts/e2e-builds.py dist/vessel app
+    REPO=owner/name BRANCH=main COMMIT=sha GITHUB_TOKEN=... python3 scripts/e2e-builds.py dist/vessel dockerfile|railpack
+
+`app` needs age and openssl: it is a GitHub App against a stand-in for GitHub that checks every signature.
+The other two need age and Docker with Compose and Buildx, and build the apps in scripts/fixtures/build from
+the real GitHub.
+"""
+import atexit, base64, hashlib, http.server, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request
+
+BIN, MODE = os.path.realpath(sys.argv[1]), sys.argv[2]
+TMP = tempfile.mkdtemp(prefix="vessel-build.")
+DIR = f"{TMP}/v"
+SECRET, RUNTIME = "npm-secret-1234567890", "runtime-secret-1234567890"
+AT = dict(server="local", project="e2ebuild")
+PORT = 18473
+seen_args, stop = set(), threading.Event()
+daemon = None
+
+
+def sh(*argv, input=None, check=True, timeout=900):
+    r = subprocess.run(argv, input=input, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode:
+        fail(f"{' '.join(argv)[:300]}: exit {r.returncode}\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
+    return r
+
+
+def fail(why):
+    print(f"e2e-builds {MODE}: FAIL: {why}", file=sys.stderr)
+    sys.exit(1)
+
+
+def ok(what):
+    print(f"ok {time.strftime('%X')}: {what}", flush=True)
+
+
+def check(what, good, detail=""):
+    if not good:
+        fail(f"{what}: {detail}")
+
+
+def cleanup():
+    stop.set()
+    if daemon and daemon.poll() is None:
+        daemon.kill()
+    if MODE != "app":
+        for c in sh("docker", "ps", "-aq", "--filter", "label=vessel.project=e2ebuild", check=False).stdout.split():
+            sh("docker", "rm", "-fv", c, check=False)
+        env = {**os.environ, "BUILDX_CONFIG": f"{DIR}/state/buildx"}
+        for b in builders():
+            subprocess.run(["docker", "buildx", "rm", b.removeprefix("buildx_buildkit_").removesuffix("0")], env=env, capture_output=True)
+        for i in sh("docker", "image", "ls", "-q", "vessel.local/build", check=False).stdout.split():
+            sh("docker", "image", "rm", "-f", i, check=False)
+        sh("docker", "network", "rm", "vessel-e2ebuild-production", check=False)
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+def builders():
+    return sh("docker", "ps", "-a", "--filter", "name=buildx_buildkit_vessel-", "--format", "{{.Names}}", check=False).stdout.split()
+
+
+def watch_args():
+    """Everything that any user of the host could read from the process list."""
+    while not stop.is_set():
+        for p in os.listdir("/proc"):
+            if p.isdigit():
+                try:
+                    seen_args.add(open(f"/proc/{p}/cmdline").read().replace("\0", " "))
+                except OSError:
+                    pass
+        time.sleep(0.01)
+
+
+def vessel(*args, input=None, want=0):
+    r = sh(BIN, "--db", f"{DIR}/vessel.db", "--state-dir", f"{DIR}/state", "--inventory", f"{DIR}/inv.json", *args, input=input, check=False)
+    if r.returncode != want:
+        fail(f"{' '.join(args)}: exit {r.returncode}, not {want}\n{r.stdout[-3000:]}\n{r.stderr[-1000:]}")
+    return json.loads(r.stdout)
+
+
+def sql(text, *params):
+    db = sqlite3.connect(f"{DIR}/vessel.db", timeout=30)
+    with db:
+        rows = db.execute(text, params).fetchall()
+    db.close()
+    return rows
+
+
+def start():
+    global daemon
+    os.makedirs(DIR)
+    vessel("server", "add", "local", "--ssh", "localhost")
+    vessel("principal", "add", "admin", "--role", "administrator", "--uid", str(os.getuid()))
+    daemon = subprocess.Popen([BIN, "--db", f"{DIR}/vessel.db", "--state-dir", f"{DIR}/state", "--socket", f"{DIR}/sock", "daemon"], stdout=open(f"{DIR}/daemon.log", "a"), stderr=subprocess.STDOUT)
+    for _ in range(300):
+        if sh(BIN, "rpc", "--socket", f"{DIR}/sock", input='{"v":1,"op":"status"}\n', check=False).returncode == 0:
+            return
+        time.sleep(0.1)
+    fail("the daemon does not answer")
+
+
+def rpc(op, want=True, **payload):
+    r = json.loads(sh(BIN, "rpc", "--socket", f"{DIR}/sock", input=json.dumps({"v": 1, "op": op, "payload": json.dumps(payload)}) + "\n").stdout)
+    if r["ok"] != want:
+        fail(f"{op}: {r}")
+    return json.loads(r["result"]) if r["ok"] else r["error_message"]
+
+
+def wait(job, want="done"):
+    for _ in range(3000):
+        j = rpc("job.get", id=job["id"])
+        if j["state"] in ("done", "failed"):
+            if j["state"] != want:
+                log = rpc("build.log", job=job["id"])["text"] if j["kind"] == "build" else ""
+                fail(f"job should be {want}: {json.dumps(j, indent=1)}\n{log[-4000:]}")
+            return j
+        time.sleep(0.2)
+    fail(f"job {job['id']} does not end")
+
+
+def nothing_leaked(*secrets):
+    stop.set()
+    for s in secrets:
+        for a in seen_args:
+            check("a secret is in the process list", s not in a, a[:200].replace(s, "***"))
+        for root, _, files in os.walk(DIR):
+            for f in files:
+                path = f"{root}/{f}"
+                if os.path.isfile(path):
+                    check("a secret is in a file", s.encode() not in open(path, "rb").read(), path)
+    ok("no secret in the process list or in Vessel's files")
+
+
+# ---- a GitHub App
+
+
+class GitHub(http.server.BaseHTTPRequestHandler):
+    """Answers like GitHub, and refuses what GitHub would refuse."""
+    count = {}
+
+    def log_message(self, *a):
+        pass
+
+    def say(self, status, body):
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def signed(self):
+        token = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+        try:
+            head, claims, sig = token.split(".")
+            pad = lambda x: base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))
+            c = json.loads(pad(claims))
+            open(f"{TMP}/sig", "wb").write(pad(sig))
+            r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", f"{TMP}/pub.pem", "-signature", f"{TMP}/sig"], input=f"{head}.{claims}".encode(), capture_output=True)
+            return r.returncode == 0 and json.loads(pad(head))["alg"] == "RS256" and c["iss"] == "42" and c["iat"] <= time.time() < c["exp"] <= time.time() + 600
+        except ValueError:
+            return False
+
+    def go(self):
+        path, method = self.path.split("?")[0], self.command
+        GitHub.count[path] = GitHub.count.get(path, 0) + 1
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        if not self.headers.get("user-agent"):
+            return self.say(403, {"message": "no user agent"})
+        if path == "/app-manifests/good-code/conversions" and method == "POST":
+            return self.say(201, {"id": 42, "slug": "vessel-e2e", "pem": open(f"{TMP}/key.pem").read(), "webhook_secret": None, "client_secret": "x", "owner": {"login": "ann"}})
+        if path == "/app" or path.startswith("/app/") or path.endswith("/installation"):
+            if not self.signed():
+                return self.say(401, {"message": "A JSON web token could not be decoded"})
+            if path == "/app":
+                return self.say(200, {"id": 42, "slug": "vessel-e2e"})
+            if path == "/app/installations":
+                return self.say(200, [{"id": 7, "account": {"login": "ann", "type": "User"}, "suspended_at": None}])
+            if path == "/app/installations/7/access_tokens" and json.loads(body)["permissions"] == {"contents": "read", "metadata": "read"}:
+                return self.say(201, {"token": "ghs_installation_token_1", "expires_at": "2030-01-01T00:00:00Z"})
+            if path == "/repos/ann/shop/installation":
+                return self.say(200, {"id": 7, "account": {"login": "ann"}})
+            return self.say(404, {"message": "Not Found"})
+        if self.headers.get("authorization") != "Bearer ghs_installation_token_1":
+            return self.say(401, {"message": "Bad credentials"})
+        if path == "/installation/repositories":
+            return self.say(200, {"total_count": 1, "repositories": [{"full_name": "ann/shop", "private": True, "default_branch": "trunk", "description": None}]})
+        if path == "/repos/ann/shop/branches":
+            return self.say(200, [{"name": "trunk", "commit": {"sha": "a" * 40}}, {"name": "feat/x"}])
+        self.say(404, {"message": "Not Found"})
+
+    do_GET = do_POST = go
+
+
+def github_app():
+    sh("openssl", "genrsa", "-traditional", "-out", f"{TMP}/key.pem", "2048")
+    sh("openssl", "rsa", "-in", f"{TMP}/key.pem", "-pubout", "-out", f"{TMP}/pub.pem")
+    line = open(f"{TMP}/key.pem").read().split("\n")[3]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    api = f"http://127.0.0.1:{server.server_port}"
+    check("a server without a connection says so", "not connected" in rpc("github.repos", want=False))
+    check("a used code is refused", "GitHub" in rpc("github.app", want=False, code="bad-code", api=api))
+    s = rpc("github.app", code="good-code", api=api)
+    check("the App is connected", s["kind"] == "app" and s["accounts"] == ["ann"] and not s["error"] and s["install_url"].endswith("/apps/vessel-e2e/installations/new"), s)
+    ok("a code from GitHub becomes the App, whose signature is good")
+    check("repositories", rpc("github.repos")["repos"] == [{"full_name": "ann/shop", "private": True, "default_branch": "trunk"}])
+    before = GitHub.count["/app/installations/7/access_tokens"]
+    for _ in range(3):
+        check("branches", rpc("github.branches", repo="ann/shop")["branches"] == ["trunk", "feat/x"])
+    check("a token is used more than once", GitHub.count["/app/installations/7/access_tokens"] == before + 1, GitHub.count)
+    check("a repository without the App", "installations/new" in rpc("github.branches", want=False, repo="ann/secret"))
+    ok("repositories and branches, with one short-lived token")
+    vessel("github", "disconnect")
+    check("nothing is left", sql("SELECT count(*) FROM meta WHERE key LIKE 'github.%' AND value != ''")[0][0] == 0)
+    s = vessel("github", "connect", "--app-id", "42", "--api", api, input=open(f"{TMP}/key.pem").read())
+    check("the App with its key", s["name"] == "vessel-e2e" and s["accounts"] == ["ann"], s)
+    sh("openssl", "genrsa", "-traditional", "-out", f"{TMP}/other.pem", "2048")
+    vessel("github", "connect", "--app-id", "42", "--api", api, input=open(f"{TMP}/other.pem").read(), want=2)
+    check("a wrong key changes nothing", vessel("github", "status")["name"] == "vessel-e2e")
+    server.shutdown()
+    server.server_close()
+    check("GitHub is away", "cannot be reached" in vessel("github", "status")["error"])
+    ok("the App by its key; a wrong key and an unreachable GitHub are said")
+    nothing_leaked(line, "ghs_installation_token_1")
+
+
+# ---- real builds
+
+
+def page(port=PORT):
+    text = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10).read().decode()
+    return dict(l.split("=", 1) for l in text.splitlines() if "=" in l)
+
+
+def add_app(*workloads):
+    json.dump({"project": "e2ebuild", "destination": "local", "workloads": list(workloads)}, open(f"{TMP}/m.json", "w"))
+    vessel("apply", "--plan", str(vessel("plan", "--file", f"{TMP}/m.json")["plan_id"]))
+
+
+def app(name, directory, port, **more):
+    return {"name": name, "port": 8080, "host_port": port, "readiness": "/", "git": {"repo": os.environ["REPO"], "branch": os.environ["BRANCH"], "path": f"scripts/fixtures/build/{directory}", **more}}
+
+
+def real(kind):
+    token, commit = os.environ["GITHUB_TOKEN"], os.environ["COMMIT"]
+    web = app("web", {"dockerfile": "dockerfile", "railpack": "node"}[kind], PORT)
+    add_app(web, app("hungry", "hungry", PORT + 1))
+    s = vessel("github", "connect", input=token)
+    check("connected", s["kind"] == "token" and not s["error"], s)
+    at = ["--server", "local", "--project", "e2ebuild", "--workload", "web"]
+    vessel("vars", "set", "GREETING=hello, you", "--build", *at)
+    vessel("secrets", "set", "NPM_TOKEN", "--build", *at, input=SECRET)
+    vessel("secrets", "set", "RUNTIME_ONLY", *at, input=RUNTIME)
+    ok("connected, with values for the build and for the app")
+
+    job = rpc("build", workload="web", commit=commit, **AT)
+    # Meanwhile the daemon answers, and shows what the build says.
+    live = ""
+    while rpc("job.get", id=job["id"])["state"] in ("queued", "running"):
+        live = rpc("build.log", job=job["id"])["text"] or live
+        check("the log hides the secrets while the build runs", SECRET not in live and token not in live)
+        time.sleep(0.3)
+    done = wait(job)
+    check("there was a log to follow", "#1" in live, live)
+    first = rpc("build.list", workload="web", **AT)["builds"][0]["build"]
+    check("the build is recorded", first["commit_id"] == commit and first["builder"] == kind and first["image_id"].startswith("sha256:"), first)
+    wait({"id": first["deploy_job"]})
+    p = page()
+    check("values for the build", p["greeting"] == "hello, you" and p["secret"] == hashlib.sha256(SECRET.encode()).hexdigest(), p)
+    check("values for the app", p["runtime"] == RUNTIME, p)
+    check("GitHub's token is out of reach, and build secrets are not in the app", p.get("github", "hidden") == "hidden" and p.get("build-secret-at-runtime", "hidden") == "hidden", p)
+    log = rpc("build.log", job=job["id"])["text"]
+    if kind == "dockerfile":
+        check("the build printed its secret and the log hides it", "the build prints " in log and SECRET not in log, log[-3000:])
+    history = sh("docker", "history", "--no-trunc", first["image"]).stdout + sh("docker", "image", "inspect", first["image"]).stdout
+    check("the image tells no secret", SECRET not in history and token not in history and RUNTIME not in history)
+    check("nothing of the repository is left", os.listdir(f"{DIR}/state/builds") == [f"{job['id']}.log"], os.listdir(f"{DIR}/state/builds"))
+    limits = json.loads(sh("docker", "inspect", *builders()).stdout)[0]["HostConfig"]
+    check("the builder has its limits", limits["Memory"] == limits["MemorySwap"] == 2 << 30 and limits["CpuShares"] == 512, limits)
+    ok(f"built with {kind} and running: {done['output'].strip().splitlines()[-2]}")
+
+    if kind == "dockerfile":
+        more(web, first, commit)
+    nothing_leaked(token, SECRET)
+
+
+def more(web, first, commit):
+    # A commit that GitHub has, but that is not part of the branch: the last one of a pull request.
+    foreign = foreign_commit()
+    if foreign:
+        j = wait(rpc("build", workload="web", commit=foreign, **AT), "failed")
+        check("a commit outside the branch", "is not part of the branch" in j["result"], j)
+        ok("a commit outside the branch is refused")
+    else:
+        print("SKIPPED: no commit outside the branch to test with", flush=True)
+
+    vessel("builds", "limits", "--memory", "512m")
+    j = wait(rpc("build", workload="hungry", commit=commit, **AT), "failed")
+    check("a hungry build ends", "needs more memory than its limit of 512m" in j["result"], j)
+    check("the app did not notice", page()["greeting"] == "hello, you")
+    ok("a build that wants too much memory ends alone")
+
+    # As if the branch had moved since the last look.
+    rpc("build.auto", workload="web", auto=True, **AT)
+    sql("INSERT OR REPLACE INTO git_watch(server, project, environment, workload, source, head, checked_at, error) VALUES('local', 'e2ebuild', 'production', 'web', ?, ?, 0, '')", f"{web['git']['repo']}@{web['git']['branch']}", "0" * 40)
+    for _ in range(400):
+        b = rpc("build.list", workload="web", **AT)["builds"][0]
+        if b["principal"] == "github":
+            break
+        time.sleep(0.25)
+    check("a new commit starts a build", b["principal"] == "github", b)
+    rpc("build.auto", workload="web", auto=False, **AT)
+    wait({"id": b["build"]["job"]})
+    second = rpc("build.list", workload="web", **AT)["builds"][0]["build"]
+    wait({"id": second["deploy_job"]})
+    ok("a new commit is built and deployed without being asked")
+
+    releases = vessel("history", "web", "--server", "local", "--project", "e2ebuild")["releases"]
+    old = next(r["id"] for r in releases if r["image"] == first["image"])
+    new = next(r["id"] for r in releases if r["image"] == second["image"])
+    vessel("rollback", "web", "--server", "local", "--project", "e2ebuild", "--to", str(old))
+    check("the first build runs again", page()["greeting"] == "hello, you" and first["image"] in sh("docker", "ps", "--format", "{{.Image}}").stdout)
+    sh("docker", "image", "rm", second["image"])
+    r = vessel("rollback", "web", "--server", "local", "--project", "e2ebuild", "--to", str(new), want=1)
+    check("an image that is gone", "build that commit again" in json.dumps(r), r)
+    check("the app still runs", page()["greeting"] == "hello, you")
+    ok("rollback, and a rollback to an image that is gone")
+
+    r = vessel("build", "web", "--server", "local", "--project", "e2ebuild", "--commit", commit[:12], "--no-cache")
+    check("the command line builds and deploys", r["build"]["state"] == r["deploy"]["state"] == "done" and page()["greeting"] == "hello, you", r)
+    ok("the same from the command line")
+
+
+def foreign_commit():
+    req = urllib.request.Request(f"https://api.github.com/repos/{os.environ['REPO']}/pulls/11", headers={"authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "user-agent": "vessel-e2e"})
+    try:
+        return json.load(urllib.request.urlopen(req, timeout=20))["head"]["sha"]
+    except OSError:
+        return ""
+
+
+atexit.register(cleanup)
+threading.Thread(target=watch_args, daemon=True).start()
+start()
+github_app() if MODE == "app" else real(MODE)
+print(f"e2e-builds {MODE}: PASS")

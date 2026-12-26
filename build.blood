@@ -1,0 +1,698 @@
+// vessel.build - builds an app from its GitHub repository on the server that runs it.
+//
+// A build is a job of its own; at its end it hands an ordinary deploy to the queue. BuildKit does the work in a
+// container with a memory limit, in up to three steps that know as little as possible: the first has the GitHub
+// token and runs nothing of the repository, the later ones run the repository's code and have only the
+// secrets that were set for builds. The image stays on this server.
+namespace vessel.build;
+
+pub const JOB: str = "build"
+/// Principal of builds that a new commit started. Reserved: `principal add` refuses it.
+pub const WATCHER: str = "github"
+
+pub const BUILDKIT_IMAGE: str = "docker.io/moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+/// Railpack writes the plan with this image, and BuildKit reads the plan with it.
+pub const RAILPACK_IMAGE: str = "ghcr.io/railwayapp/railpack-frontend:v0.46.2@sha256:89ecf01c32063c9b554e775e6dd47e35bc27f8645edb00350d6ed1caf0585a0a"
+/// Images from here never have a registry.
+const IMAGES: str = "vessel.local/build:"
+const LIMITS: str = "build.limits"
+const MADE_WITH: str = "build.made_with"
+
+const SHORT_NS: u64 = 60_000_000_000u64
+const SECOND_NS: u64 = 1_000_000_000u64
+const FETCH_SECONDS: u64 = 900u64
+/// Images kept for rollbacks, besides the ones in use.
+const KEEP_IMAGES: u64 = 5u64
+const KEEP_LOGS: i64 = 30i64
+const MAX_LOG: u64 = 262_144u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BuildRequest {
+    pub server: str,
+    pub project: str = "",
+    pub environment: str = "production",
+    pub workload: str,
+    /// "" is the newest of the branch.
+    pub commit: str = "",
+    /// Runs every step again. A Dockerfile's step does not notice that a secret changed.
+    pub no_cache: bool = false,
+    pub idempotency_key: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppName {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AutoRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    pub auto: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct LogRequest {
+    pub job: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BuildView {
+    pub build: vessel.build.store.BuildRow,
+    pub state: str,
+    pub stage: str,
+    pub principal: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BuildList {
+    pub git: vessel.model.GitSource,
+    pub builds: Vec<vessel.build.BuildView>,
+    pub watch: Option<vessel.build.store.WatchRow>,
+    /// Values for builds that changed since the last one.
+    pub stale: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BuildLog {
+    pub job: i64,
+    pub text: str,
+}
+
+/// What a build may use. All builds of a server share it.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Limits {
+    pub memory: str = "2g",
+    /// Whole processors; 0 is no limit, and apps still go first.
+    pub cpus: i64 = 0i64,
+    pub minutes: i64 = 45i64,
+    /// Disk space for the cache.
+    pub cache: str = "10g",
+}
+
+@derive(std.Json)
+struct Detail {
+    state_dir: str,
+    commit: str = "",
+    no_cache: bool = false,
+}
+
+/// Everything about a build under way.
+struct Site {
+    work: vessel.deploy.JobWork,
+    row: vessel.build.store.BuildRow,
+    git: vessel.model.GitSource,
+    dir: str,
+    builder: str,
+    limits: vessel.build.Limits,
+    /// What the job says when it has ended: Vessel's own steps, never the output of the build.
+    log: str = "",
+    env: Vec<str>,
+}
+
+pub fn is_local(image: str) -> bool { image.starts_with(IMAGES) }
+
+priv fn text_of(e: vessel.err.VError) -> str {
+    let info = vessel.err.detail(e)
+    if info.code == "not_found" { "not found: ${info.message}" } else { info.message.clone() }
+}
+
+// ---- limits
+
+/// A number with k, m or g.
+priv fn bytes_of(s: str) -> i64 {
+    if s.len() < 2u64 || s.len() > 8u64 { return 0i64 }
+    let n: i64 = try { std.num.parse_i64(vessel.settings.slice(s, 0u64, s.len() - 1u64))? } catch { _ => return 0i64 }
+    let unit: u8 = s.byte(s.len() - 1u64)
+    if n < 1i64 { return 0i64 }
+    if unit == 'k' { n * 1024i64 } else if unit == 'm' { n * 1_048_576i64 } else if unit == 'g' { n * 1_073_741_824i64 } else { 0i64 }
+}
+
+pub fn limits() -> vessel.build.Limits needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.get_meta(LIMITS.clone())?
+    if text.len() == 0u64 { return Limits {} }
+    match vessel.model.decode_json<vessel.build.Limits>(text) { Result.Ok(l) => l, Result.Err(e) => fail e }
+}
+
+pub fn read_limits(role: str) -> vessel.build.Limits needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "builder.get") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read the limits of builds" } }
+    vessel.build.limits()?
+}
+
+/// They hold from the next build on.
+pub fn set_limits(l: vessel.build.Limits, principal: str, role: str) -> vessel.build.Limits needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "builder.set") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot change the limits of builds" } }
+    if vessel.build.bytes_of(l.memory.clone()) < 268_435_456i64 { fail vessel.err.VError.BadRequest { message: "the memory for builds must be at least 256m, for example 2g" } }
+    if vessel.build.bytes_of(l.cache.clone()) < 1_073_741_824i64 { fail vessel.err.VError.BadRequest { message: "the cache for builds must be at least 1g" } }
+    if l.cpus < 0i64 || l.cpus > 512i64 { fail vessel.err.VError.BadRequest { message: "the processors for builds must be 0..512" } }
+    if l.minutes < 1i64 || l.minutes > 360i64 { fail vessel.err.VError.BadRequest { message: "the time for a build must be 1..360 minutes" } }
+    vessel.store.set_meta(LIMITS.clone(), std.json.encode(l.clone()))?
+    vessel.store.insert_event(vessel.store.now_ns(), principal, role, "builder.set", "builds", "ok", "memory ${l.memory}, cpus ${l.cpus}, ${l.minutes} minutes, cache ${l.cache}")?
+    l.clone()
+}
+
+// ---- asking for a build
+
+priv fn place(b: vessel.build.AppName) -> str { vessel.deploy.job_target(b.server.clone(), b.project.clone(), b.environment.clone(), b.workload.clone()) }
+
+/// The stored spec of an app that is built from a repository.
+priv fn load(a: vessel.build.AppName) -> vessel.model.WorkloadSpec needs { sql.Db } fails { vessel.err.VError } {
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?
+    if w.git.repo.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "'${a.workload}' is not built from a repository; its manifest needs \"git\"" } }
+    w
+}
+
+priv fn hex(s: str) -> bool {
+    for i in 0..s.len() { let c: u8 = s.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// Records a `queued` build. Starts nothing, and asks GitHub nothing yet.
+pub fn prepare(req: vessel.build.BuildRequest, principal: str, role: str, state_dir: str) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "build") || !vessel.policy.env_allowed(role.clone(), "build", req.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot build apps of '${req.environment}'" }
+    }
+    let project: str = vessel.deploy.resolve_project(req.server.clone(), req.environment.clone(), req.workload.clone(), req.project.clone())?
+    let app = AppName { server: req.server.clone(), project: project.clone(), environment: req.environment.clone(), workload: req.workload.clone() }
+    let w: vessel.model.WorkloadSpec = vessel.build.load(app.clone())?
+    if req.commit.len() > 0u64 && (req.commit.len() < 7u64 || req.commit.len() > 40u64 || !vessel.build.hex(req.commit.clone())) { fail vessel.err.VError.BadRequest { message: "a commit is 7 to 40 hexadecimal digits" } }
+    let target: str = vessel.build.place(app)
+    let hash: str = "build|${target}|${req.commit}|${req.no_cache}"
+    if req.idempotency_key.len() > 0u64 {
+        match vessel.store.find_job_by_idempotency(req.idempotency_key.clone())? {
+            Option.Some(job) => {
+                if job.payload_hash != hash { fail vessel.err.VError.Conflict { message: "idempotency key '${req.idempotency_key}' was already used with different inputs" } }
+                return vessel.deploy.Prepared { job, work: Option.None }
+            }
+            Option.None => (),
+        }
+    }
+    if vessel.github.load()?.kind.len() == 0u64 { fail vessel.err.VError.Conflict { message: "this server is not connected to GitHub; use the Servers page of the panel or: vessel github connect" } }
+    let now: i64 = vessel.store.now_ns()
+    if vessel.store.open_jobs(target.clone(), now)?.contains(JOB.clone()) { fail vessel.err.VError.Conflict { message: "'${req.workload}' is being built right now" } }
+    let id: i64 = vessel.store.insert_job(principal.clone(), role.clone(), JOB.clone(), target, "", req.idempotency_key.clone(), hash, now)?
+    vessel.store.set_job_progress(id, "queued", "queued", std.json.encode(vessel.deploy.JobResult {}), "", now)?
+    vessel.build.store.put(vessel.build.store.BuildRow {
+        job: id, server: req.server.clone(), project: project.clone(), environment: req.environment.clone(), workload: req.workload.clone(),
+        repo: w.git.repo.clone(), branch: w.git.branch.clone(), commit_id: req.commit.clone(), message: "", author: "", builder: "", image: "", image_id: "", deploy_job: 0i64, created_at: now,
+    })?
+    let work = vessel.deploy.JobWork {
+        job_id: id, kind: JOB.clone(), server: req.server.clone(), project, environment: req.environment.clone(), workload: req.workload.clone(), release: 0i64, image: "",
+        principal: principal.clone(), role: role.clone(), detail: std.json.encode(Detail { state_dir: state_dir.clone(), commit: req.commit.clone(), no_cache: req.no_cache }),
+    }
+    vessel.deploy.Prepared { job: vessel.deploy.require_job(id)?, work: Option.Some(work) }
+}
+
+// ---- the build
+
+priv fn note(mut s: Site, line: str) { s.log = "${s.log}${line}\n" }
+
+priv fn stage(s: Site, name: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.store.set_job_progress(s.work.job_id, "running", name, std.json.encode(vessel.deploy.JobResult { image: s.row.image.clone() }), s.log.clone(), vessel.store.now_ns())?
+}
+
+priv fn log_path(dir: str) -> str { "${dir}/log" }
+
+/// Runs a command with a time limit and adds what it writes to the build's log. `timeout` ends the whole
+/// group: Docker runs its build plugin as a process of its own.
+priv fn logged(s: Site, argv: Vec<str>, seconds: u64, env: Vec<str>, stdin: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
+    let all: Vec<str> = ["sh", "-c", r#"log=$1; shift; exec timeout -k 10 "$@" >> "$log" 2>&1"#, "sh", vessel.build.log_path(s.dir.clone()), "${seconds}"]
+    for a in argv { all.push(a.clone()) }
+    let given: Vec<str> = s.env.clone()
+    for e in env { given.push(e.clone()) }
+    let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: all, env: given, stdin: stdin.clone(), timeout_ns: (seconds + 30u64) * SECOND_NS })
+    // 124 is what `timeout` says when it had to end the command.
+    if res.exit_code == 124i64 { res.timed_out = true }
+    res
+}
+
+priv fn docker(s: Site, argv: Vec<str>, seconds: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
+    let all: Vec<str> = ["docker"]
+    for a in argv { all.push(a.clone()) }
+    run(vessel.exec.RunSpec { argv: all, env: s.env.clone(), timeout_ns: seconds * SECOND_NS })
+}
+
+/// The configuration of BuildKit: only how much disk space the cache may take.
+pub fn buildkit_config(cache: str) -> str {
+    "[worker.oci]\n  gc = true\n  [[worker.oci.gcpolicy]]\n    all = true\n    maxUsedSpace = ${vessel.build.bytes_of(cache)}\n"
+}
+
+/// Makes the container that builds, or makes it again when its limits changed. The cache is a volume and stays.
+priv fn ready_builder(s: Site, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let l: vessel.build.Limits = s.limits.clone()
+    let wanted: str = "${BUILDKIT_IMAGE} ${l.memory} ${l.cpus} ${l.cache}"
+    if vessel.store.get_meta(MADE_WITH.clone())? == wanted && vessel.build.docker(s.clone(), ["buildx", "inspect", s.builder.clone()], 30u64, run).ok { return }
+    vessel.store.set_meta(MADE_WITH.clone(), "")?
+    let _ = vessel.build.docker(s.clone(), ["buildx", "rm", "--keep-state", s.builder.clone()], 60u64, run)
+    // Also when Buildx lost its notes: it would take the old container as it is.
+    let _ = vessel.build.docker(s.clone(), ["rm", "-f", "buildx_buildkit_${s.builder}0"], 60u64, run)
+    let config: str = "${s.dir}/buildkitd.toml"
+    let wrote: bool = try { std.sys.write_text(config.clone(), vessel.build.buildkit_config(l.cache.clone()))?; true } catch { _ => false }
+    if !wrote { fail vessel.err.VError.Storage { message: "cannot write '${config}'" } }
+    let argv: Vec<str> = ["docker", "buildx", "create", "--name", s.builder.clone(), "--driver", "docker-container", "--buildkitd-config", config, "--bootstrap"]
+    // The same for both, so that a build cannot push the apps into swap. Half the usual share of the processors: apps go first.
+    let options: Vec<str> = ["image=${BUILDKIT_IMAGE}", "memory=${l.memory}", "memory-swap=${l.memory}", "cpu-shares=512"]
+    if l.cpus > 0i64 { options.push("cpu-period=100000"); options.push("cpu-quota=${l.cpus * 100000i64}") }
+    for o in options { argv.push("--driver-opt"); argv.push(o.clone()) }
+    let made: vessel.exec.RunResult = vessel.build.logged(s.clone(), argv, 600u64, [], "", run)
+    if !made.ok { fail vessel.err.VError.Execution { message: "cannot start the container for builds: ${vessel.build.reason(s, made, [])}" } }
+    vessel.store.set_meta(MADE_WITH.clone(), wanted)?
+}
+
+/// Which commit, and that it belongs to the branch.
+priv fn choose_commit(mut s: Site, wanted: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let head: str = vessel.github.head(s.git.repo.clone(), s.git.branch.clone(), "", run)?
+    let c: vessel.github.Commit = vessel.github.commit(s.git.repo.clone(), if wanted.len() > 0u64 { wanted } else { head.clone() }, run)?
+    if !vessel.github.contains(s.git.repo.clone(), head, c.id.clone(), run)? {
+        fail vessel.err.VError.Conflict { message: "the commit ${vessel.deploy.clip(c.id, 12u64)} is not part of the branch '${s.git.branch}'" }
+    }
+    s.row.commit_id = c.id.clone()
+    s.row.message = c.message.clone()
+    s.row.author = c.author.clone()
+    vessel.build.store.put(s.row.clone())?
+    vessel.build.note(mut s, "commit ${c.id} of ${s.git.repo}@${s.git.branch}: ${c.message}")
+}
+
+/// Gets the files. Only this step has the GitHub token, and it runs nothing of what it gets.
+priv fn fetch(mut s: Site, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let api: str = vessel.github.load()?.api.clone()
+    let token: str = vessel.github.token_for(s.git.repo.clone(), false, run)?
+    let from: str = "${vessel.github.web(api)}/${s.git.repo}.git#${s.row.commit_id}"
+    let argv: Vec<str> = ["docker", "buildx", "build", "--builder", s.builder.clone(), "--progress", "plain", "--provenance=false", "-f", "-", "--secret", "id=GIT_AUTH_TOKEN,env=VESSEL_GIT_TOKEN", "--output", "type=local,dest=${s.dir}/src", from]
+    let res: vessel.exec.RunResult = vessel.build.logged(s.clone(), argv, FETCH_SECONDS, ["VESSEL_GIT_TOKEN=${token}"], "FROM scratch\nCOPY . /\n", run)
+    if !res.ok { fail vessel.err.VError.Execution { message: "cannot get the files: ${vessel.build.reason(s, res, [token])}" } }
+}
+
+/// `path` below `root` with every link followed, or None when it does not exist or leads outside.
+priv fn inside(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let base: str = std.sys.Fs.resolve(root.clone())?
+        let found: str = if path.len() == 0u64 { base.clone() } else { std.sys.Fs.resolve("${root}/${path}")? }
+        // Not every file system refuses to resolve what is not there.
+        if (found == base || found.starts_with("${base}/")) && std.sys.Fs.exists(found.clone())? { Option.Some(found) } else { Option.None }
+    } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// The directory to build and its Dockerfile, or "" for Railpack. The files are somebody else's: a link in them
+/// must not lead the build to files of this server.
+priv fn choose_builder(mut s: Site) -> (str, str) needs { std.sys.Fs } fails { vessel.err.VError } {
+    let context: str = vessel.build.inside("${s.dir}/src", s.git.path.clone()) ?? ""
+    if context.len() == 0u64 { fail vessel.err.VError.NotFound { what: "the directory '${s.git.path}' in the repository" } }
+    if s.git.builder == vessel.model.BUILDER_RAILPACK { s.row.builder = vessel.model.BUILDER_RAILPACK.clone(); return (context, "") }
+    let name: str = if s.git.dockerfile.len() > 0u64 { s.git.dockerfile.clone() } else { "Dockerfile" }
+    let file: str = vessel.build.inside(context.clone(), name.clone()) ?? ""
+    if file.len() == 0u64 && (s.git.dockerfile.len() > 0u64 || s.git.builder == vessel.model.BUILDER_DOCKERFILE) {
+        fail vessel.err.VError.NotFound { what: "'${name}' in ${if s.git.path.len() > 0u64 { "'${s.git.path}'" } else { "the repository" }}" }
+    }
+    s.row.builder = if file.len() > 0u64 { vessel.model.BUILDER_DOCKERFILE.clone() } else { vessel.model.BUILDER_RAILPACK.clone() }
+    (context, file)
+}
+
+/// The recipe that has Railpack look at an app. Its names come from the settings, which allow only letters,
+/// digits and `_`.
+pub fn plan_recipe(names: Vec<str>) -> str {
+    let mounts: str = ""
+    let flags: str = ""
+    for n in names {
+        mounts = "${mounts}--mount=type=secret,id=${n},env=${n} "
+        flags = "${flags},\"--env\",\"${n}\""
+    }
+    "FROM ${RAILPACK_IMAGE} AS plan\nCOPY . /app\nRUN ${mounts}[\"/railpack\",\"prepare\",\"/app\",\"--plan-out\",\"/out/railpack-plan.json\"${flags}]\nFROM scratch\nCOPY --from=plan /out /\n"
+}
+
+/// Changes with the values, and tells nobody anything about them.
+priv fn values_hash(values: Vec<vessel.settings.NamedValue>, salt: str) -> str {
+    let all: str = salt.clone()
+    for v in values { all = "${all}\n${v.name}=${v.value.len()}:${v.value}" }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(all)))
+}
+
+/// Builds the image and gives it to Docker.
+priv fn make(mut s: Site, context: str, dockerfile: str, shown: Vec<vessel.settings.NamedValue>, hidden: Vec<vessel.settings.NamedValue>, no_cache: bool, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let seconds: u64 = s.limits.minutes.to_u64() * 60u64
+    let railpack: bool = dockerfile.len() == 0u64
+    let head: Vec<str> = ["docker", "buildx", "build", "--builder", s.builder.clone(), "--progress", "plain", "--provenance=false"]
+    // Railpack takes plain values the same way as secrets.
+    let mounted: Vec<vessel.settings.NamedValue> = []
+    let secrets: Vec<str> = []
+    let names: Vec<str> = []
+    if railpack { for v in shown { if v.value.len() > 0u64 { mounted.push(v.clone()) } } }
+    for v in hidden { mounted.push(v.clone()) }
+    for v in mounted { names.push(v.name.clone()); secrets.push("--secret"); secrets.push("id=${v.name},env=${vessel.settings.PREFIX}${v.name}") }
+    let env: Vec<str> = vessel.settings.entries(mounted.clone())
+    let used: str = dockerfile.clone()
+    if railpack {
+        vessel.build.stage(s.clone(), "plan")?
+        // Always anew: BuildKit does not notice when a value changes.
+        let argv: Vec<str> = head.clone()
+        for a in ["--no-cache", "-f", "-", "--output", "type=local,dest=${s.dir}/plan"] { argv.push(a.clone()) }
+        for a in secrets { argv.push(a.clone()) }
+        argv.push(context.clone())
+        let res: vessel.exec.RunResult = vessel.build.logged(s.clone(), argv, FETCH_SECONDS, env.clone(), vessel.build.plan_recipe(names), run)
+        if !res.ok { fail vessel.err.VError.Execution { message: "Railpack does not know how to build this; add a Dockerfile, or see the log: ${vessel.build.reason(s, res, vessel.build.words(hidden))}" } }
+        used = "${s.dir}/plan/railpack-plan.json"
+    }
+    vessel.build.stage(s.clone(), "build")?
+    let argv: Vec<str> = head.clone()
+    for a in ["-f", used, "-t", s.row.image.clone(), "--load"] { argv.push(a.clone()) }
+    if no_cache { argv.push("--no-cache") }
+    for a in secrets { argv.push(a.clone()) }
+    // Directories that a build keeps are each app's own.
+    let mine: str = "${s.work.project}/${s.work.environment}/${s.work.workload}"
+    let args: Vec<str> = []
+    if railpack {
+        args.push("BUILDKIT_SYNTAX=${RAILPACK_IMAGE}")
+        args.push("cache-key=${mine}")
+        args.push("secrets-hash=${vessel.build.values_hash(mounted, s.builder.clone())}")
+    } else {
+        for v in shown { args.push("${v.name}=${v.value}") }
+        args.push("BUILDKIT_CACHE_MOUNT_NS=${mine}")
+    }
+    for a in args { argv.push("--build-arg"); argv.push(a.clone()) }
+    argv.push(context.clone())
+    let began: i64 = vessel.store.now_ns()
+    let res: vessel.exec.RunResult = vessel.build.logged(s.clone(), argv, seconds, env, "", run)
+    if !res.ok { fail vessel.err.VError.Execution { message: vessel.build.reason(s, res, vessel.build.words(hidden)) } }
+    let id: vessel.exec.RunResult = vessel.build.docker(s.clone(), ["image", "inspect", "--format", "{{.Id}}", s.row.image.clone()], 60u64, run)
+    if !id.ok || !id.stdout.starts_with("sha256:") { fail vessel.err.VError.Execution { message: "Docker does not have the image that was built" } }
+    s.row.image_id = id.stdout.trim().clone()
+    vessel.build.store.put(s.row.clone())?
+    vessel.build.note(mut s, "built with ${if railpack { "Railpack" } else { "the Dockerfile" }} in ${(vessel.store.now_ns() - began) / SECOND_NS.to_i64()} seconds: ${s.row.image}")
+}
+
+priv fn words(values: Vec<vessel.settings.NamedValue>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values { out.push(v.value.clone()) }
+    out
+}
+
+/// Text of a build for people: without secrets, colours and carriage returns. BuildKit puts something before
+/// every line, so the lines of a longer secret are looked for one by one.
+pub fn clean(text: str, secrets: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == 27u8 {
+            i = i + 1u64
+            if i < text.len() && text.byte(i) == '[' {
+                i = i + 1u64
+                while i < text.len() && (text.byte(i) < 64u8 || text.byte(i) > 126u8) { i = i + 1u64 }
+                i = i + 1u64
+            }
+            continue
+        }
+        if c >= 32u8 || c == '\n' || c == '\t' { out.push_byte(c) }
+        i = i + 1u64
+    }
+    let shown: str = out.to_str() ?? ""
+    for secret in secrets {
+        shown = vessel.deploy.redact_text(shown.clone(), secret.clone())
+        if secret.contains("\n") {
+            for line in secret.split("\n") { if line.trim().len() >= 8u64 { shown = vessel.deploy.redact_text(shown.clone(), line.trim().clone()) } }
+        }
+    }
+    shown
+}
+
+/// The end of a file, whatever bytes are in it. None when there is no such file.
+priv fn read_end(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { _ => false } }
+        let size: u64 = std.sys.Fs.size(fd)?
+        let from: u64 = if size > MAX_LOG { size - MAX_LOG } else { 0u64 }
+        let into: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size - from)
+        while into.len() < size - from {
+            let got: u64 = std.sys.Fs.read_at(fd, from + into.len(), size - from - into.len(), mut into)?
+            if got == 0u64 { break }
+        }
+        let text: str = std.text.from_utf8_lossy(into.view_of())
+        // The first line may begin in the middle of a secret.
+        Option.Some(if from > 0u64 { vessel.runtime.tail(text, text.len() - 1u64) } else { text })
+    } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// Why a command of the build failed, in one line.
+priv fn reason(s: Site, res: vessel.exec.RunResult, secrets: Vec<str>) -> str needs { std.sys.Fs } {
+    if res.timed_out { return "it took longer than allowed" }
+    if res.error.len() > 0u64 { return "cannot run docker" }
+    vessel.build.explain(vessel.build.clean(vessel.build.read_end(vessel.build.log_path(s.dir.clone())) ?? "", secrets), res.exit_code, s.limits.memory.clone())
+}
+
+pub fn explain(log: str, code: i64, memory: str) -> str {
+    let last: str = ""
+    for line in log.split("\n") { if line.starts_with("ERROR: ") { last = vessel.settings.slice(line, 7u64, line.len()) } }
+    if log.contains("unknown command: docker buildx") || log.contains("'buildx' is not a docker command") { return "Docker's Buildx plugin is not installed on this server" }
+    if last.contains("cannot allocate memory") || last.contains("exit code: 137") { return "the build needs more memory than its limit of ${memory}: ${vessel.deploy.clip(last, 400u64)}" }
+    if last.len() == 0u64 { return "exit code ${code}" }
+    vessel.deploy.clip(last, 600u64)
+}
+
+/// Removes the working files of a build. Directories of the repository may forbid that at first.
+priv fn drop_dir(dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) {
+    let _ = run(vessel.exec.RunSpec { argv: ["sh", "-c", r#"[ ! -d "$1" ] || { chmod -R u+rwX "$1"; rm -rf "$1"; }"#, "sh", dir.clone()], timeout_ns: SHORT_NS * 5u64 })
+}
+
+/// Id of this installation, so that two on one machine do not get in each other's way.
+priv fn instance(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    vessel.deploy.clip(vessel.backup.label(WATCHER.clone(), run)?, 12u64)
+}
+
+/// The build itself. `s.row` and `s.log` say how far it got.
+priv fn build(mut s: Site, detail: Detail, sealed: Vec<vessel.settings.NamedValue>, shown: Vec<vessel.settings.NamedValue>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.build.stage(s.clone(), "commit")?
+    vessel.build.choose_commit(mut s, detail.commit.clone(), run)?
+    vessel.build.stage(s.clone(), "builder")?
+    vessel.build.ready_builder(s.clone(), run)?
+    vessel.build.stage(s.clone(), "fetch")?
+    vessel.build.fetch(mut s, run)?
+    let (context, dockerfile) = vessel.build.choose_builder(mut s)?
+    s.row.image = "${IMAGES}b${s.work.job_id}-${vessel.deploy.clip(s.row.commit_id.clone(), 12u64)}-${s.builder.replace("vessel-", "")}"
+    vessel.build.store.put(s.row.clone())?
+    vessel.build.make(mut s, context, dockerfile, shown, vessel.settings.unlock(sealed, run)?, detail.no_cache, run)?
+}
+
+priv fn log_file(state_dir: str, job: i64) -> str { "${state_dir}/builds/${job}.log" }
+
+/// Runs a prepared build to its end, whatever happens. Returns the deploy to run next.
+pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<vessel.deploy.JobWork> needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let next: Option<vessel.deploy.JobWork> = Option.None
+    let log: str = ""
+    let failed_at: str = ""
+    let image: str = ""
+    let outcome: Result<(), vessel.err.VError> = try {
+        let detail: Detail = match vessel.model.decode_json<Detail>(work.detail.clone()) { Result.Ok(d) => d, Result.Err(e) => fail e }
+        let app = AppName { server: work.server.clone(), project: work.project.clone(), environment: work.environment.clone(), workload: work.workload.clone() }
+        let row: vessel.build.store.BuildRow = match vessel.build.store.get(work.job_id)? { Option.Some(b) => b, Option.None => fail vessel.err.VError.NotFound { what: "build ${work.job_id}" } }
+        let dir: str = "${detail.state_dir}/builds/${work.job_id}"
+        let made: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+        if !made { fail vessel.err.VError.Storage { message: "cannot create '${dir}'" } }
+        // Without links and dots, so that Docker sees the same place.
+        dir = try { std.sys.Fs.resolve(dir.clone())? } catch { _ => dir.clone() }
+        let sealed: Vec<vessel.settings.NamedValue> = []
+        let shown: Vec<vessel.settings.NamedValue> = []
+        for r in vessel.settings.for_build(vessel.store.list_settings(work.server.clone(), work.project.clone(), work.environment.clone())?, work.workload.clone()) {
+            let v = vessel.settings.NamedValue { name: r.name.clone(), value: r.value.clone() }
+            if r.secret == 1i64 { sealed.push(v) } else { shown.push(v) }
+        }
+        let s = Site {
+            work: work.clone(), row, git: vessel.build.load(app.clone())?.git.clone(), dir: dir.clone(), builder: "vessel-${vessel.build.instance(run)?}", limits: vessel.build.limits()?,
+            env: ["BUILDX_CONFIG=${dir.replace("/builds/${work.job_id}", "/buildx")}", "BUILDX_NO_DEFAULT_ATTESTATIONS=1"],
+        }
+        // The source may have changed since the row was written.
+        s.row.repo = s.git.repo.clone()
+        s.row.branch = s.git.branch.clone()
+        let built: Result<(), vessel.err.VError> = try { vessel.build.build(mut s, detail.clone(), sealed.clone(), shown, run)?; Result.Ok(()) } catch { e => Result.Err(e) }
+        let hidden: Option<Vec<str>> = try { Option.Some(vessel.build.words(vessel.settings.unlock(sealed, run)?)) } catch { _ => Option.None }
+        // Without the secrets nobody can tell whether the log shows one.
+        let text: str = match hidden { Option.Some(h) => vessel.build.clean(vessel.build.read_end(vessel.build.log_path(dir.clone())) ?? "", h.clone()), Option.None => "The log is not shown, because the secrets for builds cannot be read to take them out of it.\n" }
+        let _ = try { std.sys.write_text(vessel.build.log_file(detail.state_dir.clone(), work.job_id), text)?; true } catch { _ => false }
+        vessel.build.drop_dir(dir, run)
+        log = s.log.clone()
+        image = s.row.image.clone()
+        match built { Result.Ok(_) => (), Result.Err(e) => fail e }
+        failed_at = "deploy"
+        let deploy = vessel.deploy.DeployRequest { server: work.server.clone(), project: work.project.clone(), environment: work.environment.clone(), workload: work.workload.clone(), image: image.clone() }
+        let prepared = vessel.deploy.prepare_deploy(deploy, work.principal.clone(), work.role.clone(), detail.state_dir.clone())?
+        s.row.deploy_job = prepared.job.id
+        vessel.build.store.put(s.row.clone())?
+        log = "${log}deploy: job ${prepared.job.id}\n"
+        next = prepared.work.clone()
+        vessel.build.tidy(app, detail.state_dir.clone(), run)?
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    let why: str = match outcome { Result.Ok(_) => "", Result.Err(e) => vessel.build.text_of(e.clone()) }
+    let ok: bool = why.len() == 0u64
+    let at: i64 = vessel.store.now_ns()
+    let job: vessel.store.JobRow = vessel.deploy.require_job(work.job_id)?
+    let ended: str = if ok { "done" } else if failed_at.len() > 0u64 { failed_at } else { job.stage.clone() }
+    vessel.store.set_job_progress(work.job_id, if ok { "done" } else { "failed" }, ended.clone(), std.json.encode(vessel.deploy.JobResult { image, error: why }), vessel.deploy.clip(log, vessel.deploy.MAX_OUTPUT_BYTES), at)?
+    vessel.store.insert_event(at, work.principal.clone(), work.role.clone(), JOB.clone(), job.target.clone(), if ok { "ok" } else { "failed" }, if ok { "" } else { ended })?
+    next
+}
+
+/// Removes images and logs that nobody goes back to. An image in use stays: Docker refuses to remove it.
+priv fn tidy(a: vessel.build.AppName, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let needed: Vec<str> = []
+    let active: i64 = match vessel.store.get_placement(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? { Option.Some(p) => p.active_release, Option.None => 0i64 }
+    let before: i64 = match vessel.store.get_release(active)? { Option.Some(r) => r.prev_release, Option.None => 0i64 }
+    for r in vessel.store.list_releases(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? { if r.id == active || r.id == before || r.state == "pending" { needed.push(r.image.clone()) } }
+    let have: u64 = 0u64
+    let seen: i64 = 0i64
+    for b in vessel.build.store.list(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone(), 500i64)? {
+        seen = seen + 1i64
+        if seen > KEEP_LOGS { let _ = try { std.sys.Fs.remove(vessel.build.log_file(state_dir.clone(), b.job))?; true } catch { _ => false } }
+        if b.image_id.len() == 0u64 { continue }
+        have = have + 1u64
+        if have <= KEEP_IMAGES || needed.contains(b.image.clone()) { continue }
+        if run(vessel.exec.RunSpec { argv: ["docker", "image", "rm", b.image.clone()], timeout_ns: SHORT_NS }).ok { vessel.build.store.forget_image(b.job)? }
+    }
+}
+
+// ---- starting what was built
+
+/// Fails unless `image` was built here for this app and has not been removed by Vessel.
+pub fn require_known(server: str, project: str, environment: str, workload: str, image: str) -> vessel.build.store.BuildRow needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.build.store.of_image(server, project, environment, workload.clone(), image.clone())? {
+        Option.Some(b) => {
+            if b.image_id.len() == 0u64 { fail vessel.err.VError.Conflict { message: "the image of commit ${vessel.deploy.clip(b.commit_id, 12u64)} was removed; build that commit again: vessel build ${workload} --commit ${b.commit_id}" } }
+            b
+        }
+        Option.None => fail vessel.err.VError.BadRequest { message: "'${image}' was not built here for '${workload}'" },
+    }
+}
+
+/// Looks whether Docker still has the image that was built, and no other under its name. Returns what is
+/// wrong, or "".
+pub fn problem_with(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.build.is_local(rel.image.clone()) { return "" }
+    let b = vessel.build.require_known(rel.server.clone(), rel.project.clone(), rel.environment.clone(), rel.workload.clone(), rel.image.clone())?
+    let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["docker", "image", "inspect", "--format", "{{.Id}}", rel.image.clone()], timeout_ns: SHORT_NS })
+    if res.ok && res.stdout.trim() == b.image_id { return "" }
+    if res.ok { return "the image '${rel.image}' is not the one that was built" }
+    "Docker does not have the image of commit ${vessel.deploy.clip(b.commit_id, 12u64)} any more; build that commit again"
+}
+
+// ---- lists and logs
+
+pub fn list(a: vessel.build.AppName, role: str) -> vessel.build.BuildList needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "build.list") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot list builds" } }
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?
+    let builds: Vec<vessel.build.BuildView> = []
+    for b in vessel.build.store.list(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone(), 20i64)? {
+        match vessel.store.get_job(b.job)? {
+            Option.Some(j) => builds.push(BuildView { build: b.clone(), state: j.state.clone(), stage: j.stage.clone(), principal: j.principal.clone() }),
+            Option.None => (),
+        }
+    }
+    let stale: Vec<str> = []
+    if builds.len() > 0u64 {
+        for r in vessel.store.list_settings(a.server.clone(), a.project.clone(), a.environment.clone())? {
+            if r.workload == vessel.settings.build_key(a.workload.clone()) && r.updated_at > builds[0].build.created_at { stale.push(r.name.clone()) }
+        }
+    }
+    BuildList { git: w.git.clone(), builds, watch: vessel.build.store.watch(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?, stale }
+}
+
+/// The output of a build, also while it runs. The repository's code wrote it, so it takes the same right as the
+/// output of an app.
+pub fn log(q: vessel.build.LogRequest, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.build.BuildLog needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let b: vessel.build.store.BuildRow = match vessel.build.store.get(q.job)? { Option.Some(b) => b, Option.None => fail vessel.err.VError.NotFound { what: "build ${q.job}" } }
+    if !vessel.policy.allowed(role.clone(), "build.log") || !vessel.policy.env_allowed(role.clone(), "build.log", b.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read the output of builds in '${b.environment}'" }
+    }
+    let job: vessel.store.JobRow = vessel.deploy.require_job(q.job)?
+    if job.state != "running" { return BuildLog { job: q.job, text: vessel.build.read_end(vessel.build.log_file(state_dir, q.job)) ?? "" } }
+    let sealed: Vec<vessel.settings.NamedValue> = []
+    for r in vessel.settings.for_build(vessel.store.list_settings(b.server.clone(), b.project.clone(), b.environment.clone())?, b.workload.clone()) {
+        if r.secret == 1i64 { sealed.push(vessel.settings.NamedValue { name: r.name.clone(), value: r.value.clone() }) }
+    }
+    let secrets: Vec<str> = vessel.build.words(vessel.settings.unlock(sealed, run)?)
+    BuildLog { job: q.job, text: vessel.build.clean(vessel.build.read_end(vessel.build.log_path("${state_dir}/builds/${q.job}")) ?? "", secrets) }
+}
+
+// ---- following a branch
+
+/// Turns automatic builds on or off. The next plan that is applied sets it to what its manifest says.
+pub fn set_auto(q: vessel.build.AutoRequest, principal: str, role: str) -> vessel.build.BuildList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "build.auto") || !vessel.policy.env_allowed(role.clone(), "build.auto", q.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot change builds of '${q.environment}'" }
+    }
+    let a = AppName { server: q.server.clone(), project: q.project.clone(), environment: q.environment.clone(), workload: q.workload.clone() }
+    let w: vessel.model.WorkloadSpec = vessel.build.load(a.clone())?
+    if w.git.auto != q.auto {
+        w.git.auto = q.auto
+        let row = match vessel.store.get_workload(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "'${q.workload}'" } }
+        vessel.store.upsert_workload(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone(), std.json.encode(w), row.generation)?
+        vessel.store.insert_event(vessel.store.now_ns(), principal, role.clone(), "build.auto", vessel.build.place(a.clone()), "ok", if q.auto { "on" } else { "off" })?
+    }
+    vessel.build.list(a, role)?
+}
+
+/// Looks at every branch that is followed, and hands a build to `submit` for each new commit. A branch is asked
+/// about once, however many apps come from it.
+pub fn tick(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult, submit: (vessel.deploy.JobWork) -> ()) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if vessel.github.load()?.kind.len() == 0u64 { return }
+    let asked: Vec<(str, str, str)> = []
+    for p in vessel.store.list_placements("")? {
+        let a = AppName { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone() }
+        let git: vessel.model.GitSource = vessel.deploy.load_spec(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())?.git.clone()
+        if git.repo.len() == 0u64 || !git.auto { continue }
+        // Somebody has to have wanted it once: before that its variables may be missing.
+        let last: vessel.build.store.BuildRow = match vessel.build.store.list(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone(), 1i64)?.get_cloned(0u64) { Option.Some(b) => b, Option.None => continue }
+        let source: str = "${git.repo}@${git.branch}"
+        let seen: vessel.build.store.WatchRow = match vessel.build.store.watch(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())? {
+            Option.Some(w) => if w.source == source { w } else { vessel.build.store.WatchRow { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), source: source.clone(), head: "", checked_at: 0i64, error: "" } },
+            // What was built by hand is where following begins.
+            Option.None => vessel.build.store.WatchRow { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), source: source.clone(), head: if last.repo == git.repo && last.branch == git.branch && last.commit_id.len() == 40u64 { last.commit_id.clone() } else { "" }, checked_at: 0i64, error: "" },
+        }
+        let head: str = ""
+        let error: str = ""
+        let known: bool = false
+        for x in asked { if x.0 == source { head = x.1.clone(); error = x.2.clone(); known = true } }
+        if !known {
+            let got: Result<str, vessel.err.VError> = try { Result.Ok(vessel.github.head(git.repo.clone(), git.branch.clone(), seen.head.clone(), run)?) } catch { e => Result.Err(e) }
+            match got { Result.Ok(h) => head = h.clone(), Result.Err(e) => error = vessel.build.text_of(e.clone()) }
+            asked.push((source.clone(), head.clone(), error.clone()))
+        }
+        seen.checked_at = vessel.store.now_ns()
+        seen.error = error.clone()
+        if error.len() == 0u64 && head != seen.head {
+            // One at a time. What comes in meanwhile is built together afterwards.
+            if vessel.store.open_jobs(vessel.build.place(a.clone()), seen.checked_at)?.contains(JOB.clone()) { continue }
+            let req = BuildRequest { server: a.server.clone(), project: a.project.clone(), environment: a.environment.clone(), workload: a.workload.clone() }
+            let prepared = vessel.build.prepare(req, WATCHER.clone(), vessel.policy.ROLE_PRODUCTION_CI.clone(), state_dir.clone())?
+            seen.head = head.clone()
+            vessel.build.store.put_watch(seen)?
+            match prepared.work.clone() { Option.Some(work) => submit(work), Option.None => () }
+        } else {
+            vessel.build.store.put_watch(seen)?
+        }
+    }
+}
+
+// ---- after the daemon stopped
+
+/// Ends a build that an earlier run of the daemon left behind.
+pub fn recover(row: vessel.store.JobRow) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let at: i64 = vessel.store.now_ns()
+    vessel.store.set_job_progress(row.id, "failed", row.stage.clone(), std.json.encode(vessel.deploy.JobResult { error: vessel.deploy.INTERRUPTED.clone() }), row.output.clone(), at)?
+    vessel.store.insert_event(at, row.principal.clone(), row.role.clone(), JOB.clone(), row.target.clone(), "failed", "interrupted")?
+}
+
+/// Removes working files of builds that no longer run.
+pub fn sweep(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("${state_dir}/builds")? } catch { _ => return }
+    for e in entries {
+        if !(e.kind is std.sys.FileKind.Dir) { continue }
+        let id: i64 = try { std.num.parse_i64(e.name.clone())? } catch { _ => continue }
+        let busy: bool = match vessel.store.get_job(id)? { Option.Some(j) => j.state == "queued" || j.state == "running", Option.None => false }
+        if !busy { vessel.build.drop_dir("${state_dir}/builds/${id}", run) }
+    }
+}
