@@ -161,6 +161,8 @@ pub struct PlanPayload {
     pub actions: Vec<PlanAction>,
     /// For each app with previews, what an address of theirs needs. `host` has `{pr}` in it.
     pub previews: Vec<PlanRoute> = [],
+    /// Addresses that the apps have now and no longer name. They go after everything else worked.
+    pub gone: Vec<str> = [],
 }
 
 pub fn valid_exposure(s: str) -> bool {

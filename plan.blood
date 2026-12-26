@@ -29,6 +29,8 @@ pub struct ApplyResult {
     pub server: str,
     pub generation: i64,
     pub routes: Vec<vessel.store.RouteRow>,
+    /// Addresses that could not be taken away, each with the reason. The next plan for the app tries again.
+    pub left: Vec<str> = [],
 }
 
 pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
@@ -60,6 +62,8 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
     let actions: Vec<vessel.model.PlanAction> = []
     let plan_routes: Vec<vessel.model.PlanRoute> = []
     let previews: Vec<vessel.model.PlanRoute> = []
+    let gone: Vec<str> = []
+    let known: Vec<vessel.store.RouteRow> = vessel.store.list_routes()?
 
     for w in workloads {
         let wname: str = w.name.clone()
@@ -88,7 +92,7 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
                         fail vessel.err.VError.Conflict { message: "route '${host}' is already owned by another placement" }
                     }
                     if row.path != r.path || row.exposure != r.exposure {
-                        fail vessel.err.VError.Conflict { message: "route '${host}' exists with different settings; create an explicit change instead" }
+                        fail vessel.err.VError.Conflict { message: "route '${host}' exists with different settings; who may open an address cannot change; use another host, or remove the address first" }
                     }
                     row.state == "active"
                 }
@@ -119,6 +123,14 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
                 })
             }
         }
+        for row in known {
+            if row.server != target || row.project != m.project || row.environment != m.environment || row.workload != wname { continue }
+            let named: bool = false
+            for r in w.routes { if r.host == row.host { named = true } }
+            if named { continue }
+            actions.push(vessel.model.PlanAction { kind: "unroute", target: row.host.clone(), detail: "take this address away from ${wname}, with its DNS record" })
+            gone.push(row.host.clone())
+        }
     }
 
     let manifest_text: str = std.json.encode(m.clone())
@@ -134,6 +146,7 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
         routes: plan_routes.clone(),
         actions: actions.clone(),
         previews,
+        gone,
     }
     let payload_json: str = std.json.encode(payload)
     let created_at: i64 = vessel.store.now_ns()
@@ -317,6 +330,16 @@ pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.Ed
     vessel.store.set_plan_state(plan.id, "applied")?
     vessel.store.insert_event(now, principal.clone(), role.clone(), "apply", plan.server.clone(), "ok", "generation ${new_gen}")?
 
+    // The new addresses work by now. One that stays behind is reported, but does not undo the change.
+    let left: Vec<str> = []
+    for host in payload.gone {
+        let row: vessel.store.RouteRow = match vessel.store.get_route(host.clone())? { Option.Some(r) => r, Option.None => continue }
+        if row.server != plan.server || row.project != payload.project || row.environment != payload.environment { continue }
+        let why: str = try { vessel.lifecycle.unroute(row, edge)?; "" } catch { e => vessel.err.detail(e.clone()).message }
+        if why.len() > 0u64 { left.push("${host}: ${why}") }
+        vessel.store.insert_event(now, principal.clone(), role.clone(), "route.remove", host.clone(), if why.len() > 0u64 { "failed" } else { "ok" }, why)?
+    }
+
     let final_routes: Vec<vessel.store.RouteRow> = []
     let planned: Vec<vessel.model.PlanRoute> = payload.routes.clone()
     for r in planned {
@@ -325,5 +348,5 @@ pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.Ed
             Option.None => (),
         }
     }
-    vessel.plan.ApplyResult { plan_id: plan.id, server: plan.server.clone(), generation: new_gen, routes: final_routes }
+    vessel.plan.ApplyResult { plan_id: plan.id, server: plan.server.clone(), generation: new_gen, routes: final_routes, left }
 }

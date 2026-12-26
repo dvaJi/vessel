@@ -165,7 +165,7 @@ The app needs a `port` and a name of at most 48 characters.
   - workload with routes: `exposure` must be `""`; a routed workload needs `port` 1–65535 and a valid effective host port; host ports unique across routed workloads; `readiness` starts with `/`.
   - each route: lowercase valid hostname, exposure `public` or `access`, path starting with `/`, host unique in the manifest, and the host must match a zone in the inventory (longest suffix wins; `host == zone` or `host` ends with `.<zone>`).
   - a workload cannot mix `public` and `access` routes (`mixes public and access routes; a protected service cannot have a public alias`).
-- existing DB routes (`plan.create`): if a host already exists for another server/project/environment/workload → `conflict: route '<host>' is already owned by another placement`; same owner but different path/exposure → `conflict: route '<host>' exists with different settings; create an explicit change instead`; same owner and settings with state `active` → route skipped (idempotent re-plan). A previously `access_only`/`rolled_back` row is retried.
+- existing DB routes (`plan.create`): if a host already exists for another server/project/environment/workload → `conflict: route '<host>' is already owned by another placement`; same owner but different path/exposure → `conflict: route '<host>' exists with different settings; who may open an address cannot change; use another host, or remove the address first`; same owner and settings with state `active` → route skipped (idempotent re-plan). A previously `access_only`/`rolled_back` row is retried.
 
 `--server` on `vessel plan` must equal the manifest's `destination` (when omitted, `destination` is used).
 

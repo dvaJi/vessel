@@ -142,7 +142,7 @@ Reads and decodes the manifest, validates it against the inventory and existing 
 ```
 
 - `--server` must match the manifest's `destination`; when omitted, `destination` is used.
-- `actions` kinds: `placement` (one per workload), `access` (one per non-skipped `access` route), `route` (one per non-skipped route).
+- `actions` kinds: `placement` (one per workload), `access` (one per non-skipped `access` route), `route` (one per non-skipped route), `previews`, `unroute` (one per address that the app has now and the manifest no longer names).
 - `hash` is FNV-1a of `manifest JSON | server | generation`; `expires_at` is wall-clock nanoseconds (default TTL 3600 s). `generation` is the server generation the plan expects (0 for a new server).
 - Re-plan with identical active routes skips those route actions; conflicting ownership/settings fail with `conflict`. Validation failures are `bad_request` with all issues joined by `; `. See [Manifests and Compose](manifest.md).
 
@@ -162,6 +162,7 @@ Applies a pending, non-expired, non-stale plan as principal `operator`/`administ
 ```
 
 - Route provider fields come from the selected edge provider. With the default `memory` provider ids look like `ensure_access:<host>`, `ensure_route:<host>`, `ensure_dns:<host>`.
+- **Addresses that a workload no longer names go**, with their DNS record, after all new ones work. One that cannot be removed is in `left` as `HOST: reason`; `apply` still succeeds and the next plan for that workload tries again. A workload that the manifest leaves out keeps everything.
 - `--provider cloudflare` runs the fixed-argv `curl` adapter for Access apps/policies and proxied CNAME DNS records (`access_app_id` / `dns_record_id` then hold Cloudflare ids). It requires plan metadata sourced from the inventory (`zone.account`, `zone.zone_id`, `server.tunnel_id`); the API token lives in the 0600 `--cloudflare-config` curl config file (`header = "Authorization: Bearer <token>"`). Local route steps are no-ops because ports are bound to loopback and cloudflared ingress mappings are pre-provisioned. Conflicting unmanaged DNS records fail rather than being overwritten. See [Deployment and releases](deployment.md#cloudflare-edge-provider).
 - Failure returns `execution` (with `access_only` / `rolled_back` route rows recorded for compensation; see [Architecture](architecture.md)).
 - The daemon/RPC path uses the provider selected when the daemon starts (`vessel daemon --provider ...`).

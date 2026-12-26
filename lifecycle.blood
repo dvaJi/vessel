@@ -216,7 +216,7 @@ pub fn stop_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> ves
     vessel.lifecycle.mark(work, STOPPED.clone())?
 }
 
-priv fn execute_start(work: vessel.deploy.JobWork, mut log: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+priv fn execute_start(work: vessel.deploy.JobWork, mut log: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let p = vessel.lifecycle.find(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
     let rel: vessel.store.ReleaseRow = match vessel.store.get_release(p.active_release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.Conflict { message: "'${p.workload}' has no active release; deploy it" } }
     let up: vessel.exec.RunResult = vessel.deploy.up_again(rel.clone(), run)

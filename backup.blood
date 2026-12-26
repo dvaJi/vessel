@@ -892,7 +892,7 @@ priv fn docker(what: str, ids: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.ex
 }
 
 /// Starts an app that a restore had stopped. Returns what is wrong, or "".
-priv fn start_app(rel: vessel.store.ReleaseRow, w: vessel.model.WorkloadSpec, ids: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Clock } {
+priv fn start_app(rel: vessel.store.ReleaseRow, w: vessel.model.WorkloadSpec, ids: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Clock, std.sys.Fs } {
     let res: vessel.exec.RunResult = vessel.backup.docker("start", ids, run)
     if !res.ok { return "the app does not start: ${vessel.backup.reason(res)}" }
     let (problem, _) = vessel.deploy.check_started(rel, w, run)
@@ -901,7 +901,7 @@ priv fn start_app(rel: vessel.store.ReleaseRow, w: vessel.model.WorkloadSpec, id
 
 /// Puts a downloaded SQLite file in the place of the app's own. The app must not have it open, so it is
 /// stopped for that moment, and it starts again whatever happens.
-priv fn swap(mut job: vessel.backup.Job, w: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+priv fn swap(mut job: vessel.backup.Job, w: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let rel: vessel.store.ReleaseRow = match vessel.store.get_release(job.work.release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "release ${job.work.release}" } }
     let ids: Vec<str> = vessel.backup.containers(rel.clone(), run)?
     if ids.len() == 0u64 { return ("load", "nothing was changed: the app has no container; deploy it first") }
@@ -943,7 +943,7 @@ priv fn swap(mut job: vessel.backup.Job, w: vessel.model.WorkloadSpec, run: (ves
     ("", "")
 }
 
-priv fn execute_restore(mut job: vessel.backup.Job, detail: vessel.backup.Detail, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+priv fn execute_restore(mut job: vessel.backup.Job, detail: vessel.backup.Detail, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let k: vessel.deploy.JobWork = job.work.clone()
     let w: vessel.model.WorkloadSpec = vessel.backup.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?
     let engine: str = vessel.db.engine(w.clone())
@@ -990,7 +990,7 @@ priv fn execute_restore(mut job: vessel.backup.Job, detail: vessel.backup.Detail
 }
 
 /// Runs a prepared job to its end, whatever happens.
-pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let log: str = ""
     let snapshot: str = ""
     let outcome: Result<(str, str), vessel.err.VError> = try {
@@ -1028,7 +1028,7 @@ priv fn finish(work: vessel.deploy.JobWork, stage: str, why: str, snapshot: str,
 
 /// Starts an app whose SQLite file was being replaced when the daemon died. `sweep` has removed the container
 /// that did it, and the file is whole: it changes in one step. Returns what is wrong, or "".
-priv fn start_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+priv fn start_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let detail: vessel.backup.Detail = match vessel.model.decode_json<vessel.backup.Detail>(work.detail.clone()) { Result.Ok(d) => d, Result.Err(e) => fail e }
     let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
     let rel: vessel.store.ReleaseRow = match vessel.store.get_release(work.release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "release ${work.release}" } }
@@ -1042,7 +1042,7 @@ priv fn start_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> v
 }
 
 /// Ends a job that an earlier run of the daemon left behind, and frees a database that it was restoring.
-pub fn recover(row: vessel.store.JobRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+pub fn recover(row: vessel.store.JobRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let known: vessel.deploy.JobResult = match vessel.model.decode_json<vessel.deploy.JobResult>(row.result.clone()) { Result.Ok(v) => v, Result.Err(_) => vessel.deploy.JobResult {} }
     let place: Vec<str> = row.target.split("/")
     // `record` keeps the detail where other jobs keep the hash of their request.

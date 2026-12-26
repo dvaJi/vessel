@@ -309,6 +309,7 @@ const pages = {
     return [
       top(workload, [kind ? KINDS[kind] + ' · ' : '', project, ' · ', server, ' ', tag(environment)],
         info.spec.database && changes && active ? button('Connect an app', () => connect(a)) : null,
+        admin() && !preview ? button('Change', () => change(a, info.spec, active, stopped), 'quiet') : null,
         admin() && !preview ? button('Remove', () => remove(a, info.spec, info.spec.database), 'quiet') : null,
         changes && active ? (stopped ? button('Start', () => power(a, 'start')) : [button('Stop', () => power(a, 'stop', info.spec.database)), button('Restart', () => restart(a))]) : null,
         !changes ? null : git ? button(active ? 'Build and deploy' : 'First build', () => build(a, git, pull), 'main') : button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main')),
@@ -652,6 +653,70 @@ function power(a, what, kind) {
   });
 }
 
+// The parts of an app that a manifest sets. Everything the form does not show stays as it is.
+function change(a, spec, active, stopped) {
+  const kind = spec.database, git = spec.git && spec.git.repo ? spec.git : null, routes = spec.routes || [];
+  const one = !kind && routes.length < 2, now = routes[0];
+  const source = git ? sourceFields(git, a.on) : null;
+  const f = form([
+    git ? source.box : null,
+    kind ? null : el('div', { className: 'pair' },
+      one ? field('exposure', 'Who may open it', { tag: 'select', value: now ? now.exposure : 'internal', options: [['public', 'everyone'], ['access', 'only people that Cloudflare Access lets in'], ['internal', 'only other apps of the project']] }, now ? 'Another choice needs another address.' : null) : null,
+      one ? field('host', 'Address', { className: 'code', required: true, value: now ? now.host : '' }, me.zones.length ? 'Under ' + me.zones.join(' or ') + '.' : null) : null,
+      field('port', 'Port inside the container', { type: 'number', min: 1, max: 65535, required: routes.length > 0, value: spec.port ? String(spec.port) : '' }),
+      field('host_port', 'Port on the server', { type: 'number', min: 1, max: 65535, value: spec.host_port ? String(spec.host_port) : '', placeholder: 'the same' }, 'Must be free there.')),
+    el('div', { className: 'pair' },
+      kind ? null : field('readiness', 'Health check', { className: 'code', value: spec.readiness, placeholder: '/health' }, 'A path that answers 2xx when the app is ready. Optional.'),
+      field('memory', 'Memory limit', { className: 'code', value: spec.memory, placeholder: '512m' }, 'Optional.'),
+      kind ? null : field('volume', 'Volume', { className: 'code', value: spec.volume, placeholder: 'app-data' }, 'Keeps data between releases. Optional.'),
+      kind ? null : field('mount_path', 'Volume appears at', { className: 'code', value: spec.mount_path, placeholder: '/data' })),
+    kind ? p('muted', 'Its volume and port cannot change.') : one ? null : p('muted', 'It has several addresses. Change those with a manifest.'),
+  ], 'Show the plan', async (v) => {
+    const next = { ...spec, memory: v.memory.trim() };
+    if (!kind) Object.assign(next, { port: Number(v.port), host_port: Number(v.host_port), readiness: v.readiness.trim(), volume: v.volume.trim(), mount_path: v.mount_path.trim() });
+    if (one) {
+      const inside = v.exposure === 'internal';
+      next.routes = inside ? [] : [{ ...(now || { path: '/' }), host: v.host.trim(), exposure: v.exposure }];
+      next.exposure = inside ? spec.exposure : '';
+    }
+    if (git) next.git = { ...git, ...source.read(v) };
+    if (JSON.stringify(next) === JSON.stringify(spec)) throw new Error('Nothing is different.');
+    reviewChange(a, spec, next, active, stopped, await api('plan', { server: a.on, manifest: { version: 1, project: a.project, environment: a.environment, destination: a.alias, workloads: [next] } }));
+  }, close);
+  if (source) source.start(f);
+  if (one) {
+    const { exposure, host } = f.elements;
+    exposure.onchange = () => { const off = exposure.value === 'internal'; host.disabled = off; host.closest('label').hidden = off; };
+    exposure.onchange();
+  }
+  open('Change ' + a.workload, f);
+}
+
+function reviewChange(a, spec, next, active, stopped, plan) {
+  const key = newKey(), door = (w) => w.host_port || w.port, hosts = next.routes.map((r) => r.host);
+  const code_ = (g) => g && [g.repo, g.branch, g.path, g.builder, g.dockerfile].join('\n');
+  const rebuild = active && !stopped && code_(next.git) !== code_(spec.git), again = active && !stopped && !rebuild;
+  const lines = [['port', 'port inside the container'], ['host_port', 'port on the server'], ['readiness', 'health check'], ['memory', 'memory limit'], ['volume', 'volume'], ['mount_path', 'volume appears at']]
+    .filter(([k]) => next[k] !== spec[k]).map(([k, t]) => el('li', null, t + ': ', code(spec[k] || 'none'), ' → ', code(next[k] || 'none')));
+  const rule = hosts.length && (door(next) !== door(spec) || hosts.join() !== (spec.routes || []).map((r) => r.host).join());
+  let applied = null;
+  ask('Change ' + a.workload + '?', [
+    el('ul', null, plan.actions.filter((x) => x.kind !== 'placement' && x.kind !== 'previews').map((x) => el('li', null, el('strong', null, x.target), ': ' + x.detail)), lines,
+      el('li', null, rebuild ? ['build ', code(next.git.repo + '@' + next.git.branch), ' and start it'] : again ? 'start the present release again with this' : stopped ? 'it stays stopped; a deploy uses this' : 'the first deploy uses this')),
+    rule ? p('note warn', 'cloudflared on the server has to send ', code(hosts.join(', ')), ' to ', code('http://127.0.0.1:' + door(next)), '. Vessel does not change its rules.') : null,
+    next.volume !== spec.volume && spec.volume ? p('note warn', 'The app no longer sees the data in ' + spec.volume + '.' + (next.volume ? ' The volume ' + next.volume + ' starts empty, unless it exists.' : '') + ' The old volume stays on the server.') : null,
+    confirmField(a.environment, a.workload),
+  ], 'Change', async (v) => {
+    if (!applied) applied = await call(a.on, 'apply', { plan_id: plan.plan_id });
+    const left = applied.left || [];
+    const job = rebuild ? await call(a.on, 'build', { ...place(a), idempotency_key: key }, v.confirm) : again ? await call(a.on, 'deploy', { ...place(a), image: active.image, idempotency_key: key }, v.confirm) : null;
+    const tell = () => told('An old address is still there', ...left.map((x) => p('bad', x)), p('', 'The change itself worked. The next change of this app tries again.'));
+    // Opening the job's page closes dialogs, so this one waits for it.
+    if (job) { if (left.length) addEventListener('hashchange', tell, { once: true }); follow(a.on, job.id); return; }
+    close(); show(false); if (left.length) tell();
+  });
+}
+
 function remove(a, spec, kind) {
   const hosts = (spec.routes || []).map((r) => r.host);
   ask('Remove ' + a.workload + '?', [
@@ -936,45 +1001,45 @@ async function buildLog(server, id) {
 }
 
 // The part of a new app that says where its source is. The lists come from the chosen server.
-function sourceFields() {
+function sourceFields(now, on) {
   const repos = el('datalist', { id: 'repos' }), branches = el('datalist', { id: 'branches' }), hint = p('muted');
   const box = el('div', null, repos, branches, hint, el('div', { className: 'pair' },
-    field('repo', 'Repository', { className: 'code', required: true, placeholder: 'you/app', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', list: 'repos' }),
-    field('branch', 'Branch', { className: 'code', required: true, value: 'main', list: 'branches' }),
-    field('path', 'Directory', { className: 'code', placeholder: 'apps/web' }, 'When the app is not at the top of the repository.'),
-    field('builder', 'Build with', { tag: 'select', options: [['', 'what it has'], ['dockerfile', 'its Dockerfile'], ['railpack', 'Railpack']] }, 'Without a Dockerfile, Railpack finds out how.'),
-    field('dockerfile', 'Dockerfile', { className: 'code', placeholder: 'Dockerfile' }, 'When it has another name.')),
-    field('auto', 'Build and deploy every new commit', { type: 'checkbox' }, 'After this first time.'));
+    field('repo', 'Repository', { className: 'code', required: true, value: now ? now.repo : '', placeholder: 'you/app', pattern: '[A-Za-z0-9_.\\-]+/[A-Za-z0-9_.\\-]+', list: 'repos' }),
+    field('branch', 'Branch', { className: 'code', required: true, value: now ? now.branch : 'main', list: 'branches' }),
+    field('path', 'Directory', { className: 'code', value: now ? now.path : '', placeholder: 'apps/web' }, 'When the app is not at the top of the repository.'),
+    field('builder', 'Build with', { tag: 'select', value: now ? now.builder : '', options: [['', 'what it has'], ['dockerfile', 'its Dockerfile'], ['railpack', 'Railpack']] }, 'Without a Dockerfile, Railpack finds out how.'),
+    field('dockerfile', 'Dockerfile', { className: 'code', value: now ? now.dockerfile : '', placeholder: 'Dockerfile' }, 'When it has another name.')),
+    now ? null : field('auto', 'Build and deploy every new commit', { type: 'checkbox' }, 'After this first time.'));
   let known = [];
   const start = (f) => {
     const { server, repo, branch } = f.elements;
     const load = async () => {
-      const from = server.value;
+      const from = on || server.value;
       known = [];
       repos.replaceChildren();
       hint.textContent = 'Asking GitHub for repositories…';
       try {
         const s = await call(from, 'github.status');
         const got = s.kind ? (await call(from, 'github.repos')).repos : [];
-        if (server.value !== from) return;
+        if ((on || server.value) !== from) return;
         known = got;
         repos.replaceChildren(...known.map((r) => el('option', { value: r.full_name })));
         hint.replaceChildren(...(!s.kind ? [from + ' is not connected to GitHub yet. ', link('Connect it on the Servers page', 'servers'), '.']
           : [known.length + ' repositories to choose from. ', s.install_url ? el('a', { href: s.install_url, target: '_blank', rel: 'noreferrer' }, 'Give the App more of them') : 'With a token, public ones that are not listed work too.']));
       } catch (e) { hint.textContent = e.message; }
     };
-    server.addEventListener('change', load);
+    if (!on) server.addEventListener('change', load);
     repo.addEventListener('change', async () => {
       const r = known.find((x) => x.full_name === repo.value.trim());
       if (r) branch.value = r.default_branch;
-      if (!f.elements.name.value) f.elements.name.value = (repo.value.split('/')[1] || '').toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^-+/, '');
-      if (!f.elements.project.value) f.elements.project.value = f.elements.name.value;
+      if (!on && !f.elements.name.value) f.elements.name.value = (repo.value.split('/')[1] || '').toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^-+/, '');
+      if (!on && !f.elements.project.value) f.elements.project.value = f.elements.name.value;
       branches.replaceChildren();
-      try { branches.replaceChildren(...(await call(server.value, 'github.branches', { repo: repo.value.trim() })).branches.map((b) => el('option', { value: b }))); } catch { /* the plan or the build says what is wrong */ }
+      try { branches.replaceChildren(...(await call(on || server.value, 'github.branches', { repo: repo.value.trim() })).branches.map((b) => el('option', { value: b }))); } catch { /* the plan or the build says what is wrong */ }
     });
     load();
   };
-  const read = (v) => ({ repo: v.repo.trim(), branch: v.branch.trim(), path: v.path.trim(), builder: v.builder, dockerfile: v.builder === 'railpack' ? '' : v.dockerfile.trim(), auto: v.auto });
+  const read = (v) => ({ repo: v.repo.trim(), branch: v.branch.trim(), path: v.path.trim(), builder: v.builder, dockerfile: v.builder === 'railpack' ? '' : v.dockerfile.trim(), ...(now ? {} : { auto: v.auto }) });
   return { box, start, read };
 }
 

@@ -9,7 +9,7 @@
 | Page | What you do there |
 |---|---|
 | Apps | see every app of every server, start a new one from an image, a [GitHub repository](builds.md) or a [template](apps.md) |
-| An app | build, deploy, roll back, stop, start, restart, change variables and secrets, read its output, [remove it](#stop-and-remove) |
+| An app | build, deploy, roll back, stop, start, restart, change variables and secrets, read its output, [change its address, ports, volume or repository](#change-an-app), [remove it](#stop-and-remove) |
 | An app's previews | set up [previews](previews.md) of pull requests, allow a commit of a fork, remove one, change their variables and secrets |
 | Databases | create a database, connect an app to it, set up a bucket, back up, schedule and [restore](databases.md), also apps that use SQLite. A database has the page of an app, so it is stopped and removed there |
 | Activity | follow everything that ran: builds, deploys, restarts, removals, backups and restores |
@@ -19,7 +19,7 @@
 
 Containers under **Running now** are asked from Docker each time. This differs from [`vessel ui`](ui.md), which shows what Vessel recorded.
 
-**Not in the panel yet:** changing the port, volume, address or repository of an app that exists. Use a [manifest](manifest.md) for that.
+**Not in the panel:** what a [manifest](manifest.md) can say beyond the fields above, such as the command, replicas, or several addresses for one app.
 
 ## Start it
 
@@ -71,7 +71,7 @@ To use it without a tunnel, put [Cloudflare Access](#cloudflare-access) in front
 |---|---|---|
 | `observer` | Viewer | look at apps, activity and variables; not at the output of apps |
 | `deployment_agent` | Developer | also build, deploy, roll back, stop, start, restart, read output, change variables and secrets, connect databases, and back them up on a schedule or now, **except in production** |
-| `administrator` | Administrator | everything, also production, new apps and databases, removing them, buckets, restores, GitHub, servers and people |
+| `administrator` | Administrator | everything, also production, new apps and databases, changing and removing them, buckets, restores, GitHub, servers and people |
 
 Each server's daemon applies the role, not only the page. In production, a build, deploy, rollback, stop, start, restart or new database also needs its name typed in. A restore and a removal always do. The panel checks that; it protects against slips, not against an administrator.
 
@@ -147,6 +147,17 @@ We tested the signature check with tokens we signed ourselves, not against a rea
 So run the panel where you would keep an SSH key for all servers. A daemon notes everything done through it as `panel/NAME`, but that name is what the panel said.
 
 Back up the whole `data` directory. Without it, add the people and servers again; the servers and apps keep running.
+
+## Change an app
+
+**Change** is for administrators. It sets the address, ports, health check, memory limit, volume and, for an app from GitHub, the repository. You see the plan first. Then Vessel starts the present release again with it, or builds when the repository changed. A stopped app stays stopped and uses it with its next deploy.
+
+- **Address:** the new one is made first, then the old DNS record goes. If that fails, the change still counts, the panel says so, and the next change tries again. The old Access application stays.
+- **Who may open it** cannot change for an address that exists. Give the app another address.
+- **`cloudflared` is yours:** a new address or port on the server needs a rule there. Vessel shows which one.
+- **Volume:** another name is another volume, which starts empty. The old one stays on the server; Vessel does not move data.
+- **Databases:** only the memory limit. An app with several addresses keeps them; change those with a [manifest](manifest.md).
+- A rollback brings the old port on the server back too, so `cloudflared` has to follow. It does not bring an old address back.
 
 ## Stop and remove
 
