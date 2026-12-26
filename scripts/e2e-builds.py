@@ -2,11 +2,11 @@
 """Builds from GitHub.
 
     python3 scripts/e2e-builds.py dist/vessel app
-    REPO=owner/name BRANCH=main COMMIT=sha GITHUB_TOKEN=... python3 scripts/e2e-builds.py dist/vessel dockerfile|railpack
+    REPO=owner/name BRANCH=main COMMIT=sha GITHUB_TOKEN=... python3 scripts/e2e-builds.py dist/vessel dockerfile|interrupted|railpack
 
 `app` needs age and openssl: it is a GitHub App against a stand-in for GitHub that checks every signature.
-The other two need age and Docker with Compose and Buildx, and build the apps in scripts/fixtures/build from
-the real GitHub.
+The others need age and Docker with Compose and Buildx, and build the apps in scripts/fixtures/build from
+the real GitHub. `interrupted` builds with the Dockerfile too, and then ends builds before they are done.
 """
 import atexit, base64, hashlib, http.server, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request
 
@@ -291,8 +291,10 @@ def real(kind):
     check("the builder has its limits", limits["Memory"] == limits["MemorySwap"] == 2 << 30 and limits["CpuShares"] == 512, limits)
     ok(f"built with {kind} and running: {done['output'].strip().splitlines()[-2]}")
 
-    if kind == "dockerfile":
+    if MODE == "dockerfile":
         more(web, first, commit)
+    if MODE == "interrupted":
+        ending(commit)
     nothing_leaked(token, SECRET)
 
 
@@ -347,7 +349,6 @@ def more(web, first, commit):
     r = vessel("build", "web", "--server", "local", "--project", "e2ebuild", "--commit", commit[:12], "--no-cache")
     check("the command line builds and deploys", r["build"]["state"] == r["deploy"]["state"] == "done" and page()["greeting"] == "hello, you", r)
     ok("the same from the command line")
-    ending(commit)
 
 
 def sleeping():
@@ -401,5 +402,5 @@ def foreign_commit():
 atexit.register(cleanup)
 threading.Thread(target=watch_args, daemon=True).start()
 start()
-github_app() if MODE == "app" else real(MODE)
+github_app() if MODE == "app" else real("railpack" if MODE == "railpack" else "dockerfile")
 print(f"e2e-builds {MODE}: PASS")

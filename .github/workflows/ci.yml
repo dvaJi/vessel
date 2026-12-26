@@ -1,10 +1,13 @@
 name: CI
 
-# A branch runs once, as a pull request. Without one, start it by hand: gh workflow run ci.yml --ref BRANCH
+# A branch runs once, as a pull request. Every night, and when started by hand, the full set runs: also the
+# ready-made apps and every kind of database. For a branch: gh workflow run ci.yml --ref BRANCH
 on:
   push:
     branches: [master]
   pull_request:
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -128,6 +131,7 @@ jobs:
 
   apps:
     name: Deploy the ready-made apps
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     needs: [build]
     strategy:
@@ -156,8 +160,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The slow ones are split in two. Together the parts check all that a run without a part checks.
-        test: [postgres, mysql restores, mysql crashes, mongodb restores, mongodb crashes, valkey restores, valkey crashes]
+        # `restores` and `crashes` together check all that a run without a part checks. Postgres and MySQL stand
+        # for the two ways a restore can end when it dies: the old data stays, or the safety backup is needed.
+        test: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+          && '["postgres restores", "postgres crashes", "mysql restores", "mysql crashes", "mongodb restores", "mongodb crashes", "valkey restores", "valkey crashes"]'
+          || '["postgres restores", "postgres crashes", "mysql restores", "mysql crashes"]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -185,7 +192,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [dockerfile, railpack]
+        kind: [dockerfile, interrupted, railpack]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
