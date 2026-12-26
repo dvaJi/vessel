@@ -123,6 +123,9 @@ Commands:
   builds list WORKLOAD --server ALIAS [--env ENV] [--project NAME]
   builds log JOB_ID
   builds auto WORKLOAD on|off --server ALIAS [--env ENV] [--project NAME]   (build every new commit)
+  previews list WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+  previews approve WORKLOAD PR COMMIT --server ALIAS ...   (builds this commit of a fork)
+  previews remove WORKLOAD PR --server ALIAS ...           (until its next commit)
   builds limits [--memory 2g] [--cpus N] [--minutes 45] [--cache 10g]
   github connect [--app-id ID] [--api URL]   (standard input: a token, or the private key of the App)
   github status | github disconnect | github repos | github branches OWNER/NAME
@@ -847,6 +850,30 @@ priv fn handle_builds(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock
 }
 
 /// The token or key comes from standard input, like every secret.
+/// The daemon does the work, within a minute.
+priv fn handle_previews(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let workload: str = args.words.get_cloned(2u64) ?? ""
+    if args.server.len() == 0u64 || workload.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "usage: vessel previews list|approve|remove WORKLOAD ... --server S" } }
+    let environment: str = vessel.cli.env_or_production(args.clone())
+    let project: str = vessel.deploy.resolve_project(args.server.clone(), environment.clone(), workload.clone(), args.project.clone())?
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    if sub == "list" {
+        let _ = vessel.cli.output(vessel.preview.list(vessel.build.AppName { server: args.server.clone(), project, environment, workload }, "administrator")?)
+        return 0u8
+    }
+    let pr: i64 = try { std.num.parse_i64(args.words.get_cloned(3u64) ?? "")? } catch { _ => 0i64 }
+    if pr < 1i64 { fail vessel.err.VError.BadRequest { message: "name the number of the pull request" } }
+    if sub == "approve" {
+        let _ = vessel.cli.output(vessel.preview.approve(vessel.preview.ApproveRequest { server: args.server.clone(), project, environment, workload, pr, commit: args.words.get_cloned(4u64) ?? "" }, who, "administrator")?)
+    } else if sub == "remove" {
+        let _ = vessel.cli.output(vessel.preview.remove(vessel.preview.RemoveRequest { server: args.server.clone(), project, environment, workload, pr }, who, "administrator")?)
+    } else {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel previews list|approve|remove WORKLOAD ... --server S" }
+    }
+    0u8
+}
+
 priv fn handle_github(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(1u64) ?? ""
     let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
@@ -915,6 +942,8 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_build(args)?
     } else if cmd == "builds" {
         return vessel.cli.handle_builds(args)?
+    } else if cmd == "previews" {
+        return vessel.cli.handle_previews(args)?
     } else if cmd == "github" {
         return vessel.cli.handle_github(args)?
     } else if cmd == "rollback" {

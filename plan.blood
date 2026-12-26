@@ -59,12 +59,24 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
     let workloads: Vec<vessel.model.WorkloadSpec> = m.workloads.clone()
     let actions: Vec<vessel.model.PlanAction> = []
     let plan_routes: Vec<vessel.model.PlanRoute> = []
+    let previews: Vec<vessel.model.PlanRoute> = []
 
     for w in workloads {
         let wname: str = w.name.clone()
         let wport: u64 = w.port
         let whost_port: u64 = w.host_port
         actions.push(vessel.model.PlanAction { kind: "placement", target: wname.clone(), detail: "place on ${target}" })
+        if vessel.preview.store.named(target.clone(), m.project.clone(), m.environment.clone(), wname.clone())? is Option.Some(_) { fail vessel.err.VError.Conflict { message: "'${wname}' is the name of a preview" } }
+        if w.git.repo.len() > 0u64 && w.git.previews.host.len() > 0u64 {
+            let v: vessel.model.PreviewSpec = w.git.previews.clone()
+            for x in vessel.store.list_placements(target.clone())? {
+                if x.project != m.project || x.workload != wname || x.environment == m.environment || x.environment == vessel.preview.store.ENVIRONMENT { continue }
+                if vessel.deploy.load_spec(x.server.clone(), x.project.clone(), x.environment.clone(), x.workload.clone())?.git.previews.host.len() > 0u64 { fail vessel.err.VError.Conflict { message: "'${wname}' has previews in the environment '${x.environment}' already" } }
+            }
+            let zone: vessel.model.ZoneSpec = match vessel.model.zone_for_host(inv.clone(), vessel.model.preview_host(v.clone(), 1i64)) { Option.Some(z) => z.clone(), Option.None => vessel.model.ZoneSpec { name: "" } }
+            actions.push(vessel.model.PlanAction { kind: "previews", target: wname.clone(), detail: "${v.exposure} address ${v.host} for each open pull request, at most ${v.limit}" })
+            previews.push(vessel.model.PlanRoute { host: v.host.clone(), exposure: v.exposure.clone(), workload: wname.clone(), zone: zone.name.clone(), port: wport, host_port: v.port, account_id: zone.account.clone(), zone_id: zone.zone_id.clone(), tunnel_id: tunnel_id.clone() })
+        }
         let routes: Vec<vessel.model.RouteSpec> = w.routes.clone()
         for r in routes {
             let host: str = r.host.clone()
@@ -120,6 +132,7 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
         workloads: m.workloads.clone(),
         routes: plan_routes.clone(),
         actions: actions.clone(),
+        previews,
     }
     let payload_json: str = std.json.encode(payload)
     let created_at: i64 = vessel.store.now_ns()
@@ -287,6 +300,7 @@ pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.Ed
         vessel.store.upsert_workload(plan.server.clone(), payload.project.clone(), payload.environment.clone(), w.name.clone(), spec_json, new_gen)?
         vessel.store.upsert_placement(plan.server.clone(), payload.project.clone(), payload.environment.clone(), w.name.clone(), new_gen, now)?
     }
+    vessel.preview.remember(plan.server.clone(), payload.project.clone(), payload.environment.clone(), payload.previews.clone())?
     vessel.store.set_server_generation(plan.server.clone(), new_gen)?
     vessel.store.set_plan_state(plan.id, "applied")?
     vessel.store.insert_event(now, principal.clone(), role.clone(), "apply", plan.server.clone(), "ok", "generation ${new_gen}")?

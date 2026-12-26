@@ -248,7 +248,7 @@ priv fn build_loop(db_path: str, builds: std.sync.Channel<vessel.deploy.JobWork>
 
 /// Looks for new commits until the daemon stops. A thread of its own: GitHub may be slow or away, and backups
 /// have to begin all the same.
-priv fn watch_loop(db_path: str, state_dir: str, builds: std.sync.Channel<vessel.deploy.JobWork>, stopping: std.sync.Channel<bool>, base: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn watch_loop(db_path: str, state_dir: str, provider: str, cloudflare_config: str, builds: std.sync.Channel<vessel.deploy.JobWork>, deploys: std.sync.Channel<vessel.deploy.JobWork>, stopping: std.sync.Channel<bool>, base: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let seconds: u64 = 0u64
     while !stopping.is_closed() {
         if seconds % vessel.daemon.WATCH_SECONDS == 0u64 {
@@ -256,6 +256,20 @@ priv fn watch_loop(db_path: str, state_dir: str, builds: std.sync.Channel<vessel
                 provide { sql.sqlite.Open(db_path.clone(), .{}) } {
                     vessel.store.make_durable()?
                     vessel.build.tick(state_dir.clone(), { spec => vessel.exec.live_run_in(base, spec) }, { work => let _ = builds.try_send(work.clone()) })?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+            let _ = try {
+                provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                    vessel.store.make_durable()?
+                    vessel.preview.tick(
+                        state_dir.clone(),
+                        { spec => vessel.exec.live_run_in(base, spec) },
+                        { op => if provider == "cloudflare" { vessel.edge.cloudflare_op(op, cloudflare_config.clone(), { spec => vessel.exec.live_run_in(base, spec) }) } else { vessel.edge.memory_provider(op) } },
+                        { work => let _ = if work.kind == vessel.build.JOB { builds.try_send(work.clone()) } else { deploys.try_send(work.clone()) } },
+                    )?
                 }
                 true
             } catch {
@@ -349,7 +363,7 @@ pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, clou
         let worker = fork { vessel.daemon.work_loop(db_path.clone(), queue, base.clone()) }
         let keeper = fork { vessel.daemon.work_loop(db_path.clone(), backups, base.clone()) }
         let maker = fork { vessel.daemon.build_loop(db_path.clone(), builds, queue, base.clone()) }
-        let watcher = fork { vessel.daemon.watch_loop(db_path.clone(), state_dir.clone(), builds, stopping, base.clone()) }
+        let watcher = fork { vessel.daemon.watch_loop(db_path.clone(), state_dir.clone(), provider.clone(), cloudflare_config.clone(), builds, queue, stopping, base.clone()) }
         let clock = fork { vessel.daemon.schedule_loop(db_path.clone(), backups, stopping) }
         vessel.daemon.accept_loop(listener, state_dir, provider, cloudflare_config, queue, backups, builds)
         stopping.close()

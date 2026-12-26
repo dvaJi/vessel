@@ -107,6 +107,33 @@ test "cloudflare ensure_access creates app and policy, or reuses existing ones" 
     assert existing.id == "app-existing"
 }
 
+/// Cloudflare with one application for all previews, with or without a rule.
+fn cf_fake_cover(mut asked: Vec<str>, rules: str, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let url: str = vessel.tests.edge.arg_after(spec.clone(), "--url")
+    asked.push("${vessel.tests.edge.arg_after(spec.clone(), "--request")} ${url.replace("https://api.cloudflare.com/client/v4/accounts/acct-1/access/", "")}")
+    if url.ends_with("?domain=pr-%2A-api.example.com") { return vessel.tests.edge.json_out(r#"{"success":true,"result":[{"id":"app-near","domain":"xpr-*-api.example.com"},{"id":"app-all","domain":"pr-*-api.example.com"}]}"#) }
+    if url.ends_with("/app-all/policies") { return vessel.tests.edge.json_out(rules) }
+    cf_fake_new(spec)
+}
+
+test "an Access application for all previews is used as it is, and without it nothing starts" {
+    let op: vessel.edge.EdgeOp = access_op()
+    op.host = "pr-7-api.example.com"
+    op.cover = "pr-*-api.example.com"
+    let asked: Vec<str> = []
+    let used = vessel.edge.cloudflare_op(op.clone(), "/etc/vessel/cf.conf", { spec => cf_fake_cover(mut asked, r#"{"success":true,"result":[{"id":"team"}]}"#, spec) })
+    assert used.ok && used.id == "app-all"
+    assert asked == ["GET apps?domain=pr-%2A-api.example.com", "GET apps/app-all/policies"]
+    let empty = vessel.edge.cloudflare_op(op.clone(), "/etc/vessel/cf.conf", { spec => cf_fake_cover(mut asked, r#"{"success":true,"result":[]}"#, spec) })
+    assert !empty.ok && empty.error.contains("has no policy")
+    let broken = vessel.edge.cloudflare_op(op.clone(), "/etc/vessel/cf.conf", { spec => cf_fake_fail(spec) })
+    assert !broken.ok
+    op.cover = "pr-*-other.example.com"
+    asked.clear()
+    let none = vessel.edge.cloudflare_op(op, "/etc/vessel/cf.conf", { spec => cf_fake_cover(mut asked, "", spec) })
+    assert !none.ok && none.error.contains("make an Access application for pr-*-other.example.com") && asked.len() == 1u64
+}
+
 test "cloudflare ensure_dns creates, reuses, or refuses conflicting records" {
     let created = vessel.edge.cloudflare_op(dns_op(vessel.edge.OP_ENSURE_DNS), "/etc/vessel/cf.conf", { spec => cf_fake_new(spec) })
     assert created.ok

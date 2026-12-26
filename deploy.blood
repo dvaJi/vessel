@@ -363,12 +363,15 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
 
     let side_by_side: bool = vessel.compose.can_run_beside(spec.clone()) && vessel.proxy.enabled()?
     let listen_port: u64 = if side_by_side { vessel.compose.host_port(spec.clone()) } else { 0u64 }
-    vessel.proxy.require_free_port(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), listen_port.to_i64())?
+    let preview: Option<vessel.preview.store.PreviewRow> = vessel.preview.store.named(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
+    let host: str = match preview.clone() { Option.Some(p) => p.host.clone(), Option.None => "" }
+    if host.len() > 0u64 && !side_by_side { fail vessel.err.VError.Conflict { message: "previews need Vessel's proxy on this server: vessel proxy enable" } }
+    vessel.proxy.require_free_port(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone(), listen_port.to_i64(), host.clone())?
 
     let created_at: i64 = vessel.store.now_ns()
     let variables: Vec<vessel.settings.NamedValue> = []
     let secret_names: Vec<str> = []
-    for s in vessel.settings.effective(vessel.store.list_settings(req.server.clone(), project.clone(), req.environment.clone())?, req.workload.clone()) {
+    for s in vessel.settings.effective(vessel.store.list_settings(req.server.clone(), project.clone(), req.environment.clone())?, match preview { Option.Some(p) => p.workload.clone(), Option.None => req.workload.clone() }) {
         if s.secret == 1i64 { secret_names.push(s.name.clone()) } else { variables.push(vessel.settings.NamedValue { name: s.name.clone(), value: s.value.clone() }) }
     }
     let prev_release: i64 = placement.active_release
@@ -378,6 +381,7 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
     let probe_only: bool = !vessel.compose.is_exposed(spec.clone()) && spec.readiness.len() > 0u64 && spec.port > 0u64 && spec.replicas <= 1u64
     let upstream_port: u64 = if side_by_side || probe_only { vessel.proxy.pick_port(release_id)? } else { 0u64 }
     vessel.store.set_release_ports(release_id, listen_port.to_i64(), upstream_port.to_i64())?
+    if host.len() > 0u64 { vessel.store.set_release_host(release_id, host)? }
     let params: vessel.compose.ComposeParams = vessel.compose.ComposeParams {
         upstream_port,
         side_by_side,
@@ -554,7 +558,7 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
             log.push_str("release ${next.id} is already active\n")
             return vessel.deploy.Rollout { log: log.to_str() ?? "" }
         }
-        vessel.proxy.require_free_port(next.server.clone(), next.project.clone(), next.environment.clone(), next.workload.clone(), next.listen_port)?
+        vessel.proxy.require_free_port(next.server.clone(), next.project.clone(), next.environment.clone(), next.workload.clone(), next.listen_port, next.host.clone())?
         // That command may also have removed this container, if it was the one it replaced.
         let again: vessel.exec.RunSpec = if spec.readiness.len() > 0u64 { vessel.exec.probe(next.upstream_port.to_u64(), spec.readiness.clone()) } else { vessel.exec.probe_any(next.upstream_port.to_u64()) }
         if vessel.deploy.wait_ready(again, 3u64, run) is Option.None {
@@ -582,7 +586,7 @@ priv fn roll_out(work: vessel.deploy.JobWork, next: vessel.store.ReleaseRow, spe
             message = "the proxy did not take the new release: ${vessel.deploy.step_error(res.clone())}"
         } else {
             let through: vessel.exec.RunSpec = if spec.readiness.len() > 0u64 { vessel.exec.probe(next.listen_port.to_u64(), spec.readiness.clone()) } else { vessel.exec.probe_any(next.listen_port.to_u64()) }
-            if vessel.deploy.wait_ready(through, vessel.deploy.READINESS_ATTEMPTS, run) is Option.None {
+            if vessel.deploy.wait_ready(vessel.exec.for_host(through, next.host.clone()), vessel.deploy.READINESS_ATTEMPTS, run) is Option.None {
                 stage = "switch"
                 message = "the app does not answer through the proxy on port ${next.listen_port}"
             }
@@ -811,6 +815,10 @@ priv fn execute_restart(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) 
 pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     if vessel.backup.owns(work.kind.clone()) {
         vessel.backup.execute(work, run)?
+        return
+    }
+    if work.kind == vessel.preview.REMOVE {
+        vessel.preview.execute(work, run)?
         return
     }
     let outcome: Result<(), vessel.err.VError> = try {
