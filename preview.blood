@@ -232,7 +232,7 @@ priv fn refresh(a: vessel.build.AppName, w: vessel.model.WorkloadSpec, run: (ves
 priv fn edge_op(kind: str, p: vessel.preview.store.PreviewRow, target: str) -> vessel.edge.EdgeOp needs { sql.Db } fails { vessel.err.VError } {
     let text: str = vessel.store.get_meta("${EDGE}${vessel.preview.key(vessel.preview.app_of(p.clone()))}")?
     let r: vessel.model.PlanRoute = match vessel.model.decode_json<vessel.model.PlanRoute>(text) { Result.Ok(r) => r, Result.Err(_) => fail vessel.err.VError.Conflict { message: "apply a plan with the previews first" } }
-    vessel.edge.EdgeOp { kind: kind.clone(), host: p.host.clone(), zone: r.zone.clone(), target: target.clone(), project: p.project.clone(), environment: vessel.preview.store.ENVIRONMENT.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: "http://127.0.0.1:${r.host_port}" }
+    vessel.edge.EdgeOp { kind: kind.clone(), host: p.host.clone(), zone: r.zone.clone(), target: target.clone(), project: p.project.clone(), environment: vessel.preview.store.ENVIRONMENT.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: "http://127.0.0.1:${r.host_port}", cover: r.host.replace("{pr}", "*") }
 }
 
 /// Makes the address: first the protection, then the name.

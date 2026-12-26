@@ -24,6 +24,9 @@ pub struct EdgeOp {
     pub zone_id: str = "",
     pub tunnel_id: str = "",
     pub service: str = "",
+    /// For `ensure_access`: an application with a wildcard, such as `pr-*-shop.example.com`, that protects
+    /// the host as well when somebody made it.
+    pub cover: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -161,6 +164,32 @@ priv fn cf_call(method: str, url: str, body: str, config_path: str, run: (vessel
     vessel.edge.CfReply { ok: false, body: res.stdout.clone(), error: "${reason}: ${detail}" }
 }
 
+/// The application with a wildcard for `op.cover`, or no id when there is none. Its rules are somebody's own,
+/// so Vessel adds none; without any it could be a mere bookmark, which protects nothing.
+priv fn find_cover(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.EdgeOutcome {
+    let apps_url: str = "${vessel.edge.CF_API_BASE}/accounts/${op.account_id}/access/apps"
+    let listed: vessel.edge.CfReply = vessel.edge.cf_call("GET", "${apps_url}?domain=${op.cover.replace("*", "%2A")}", "", config_path.clone(), run)
+    if !listed.ok { return vessel.edge.failure("cloudflare ensure_access: ${listed.error}") }
+    let apps: vessel.edge.CfAccessApps = match vessel.model.decode_json<vessel.edge.CfAccessApps>(listed.body.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return vessel.edge.failure("cloudflare ensure_access: invalid response"),
+    }
+    if !apps.success { return vessel.edge.failure(vessel.edge.cf_error_text(apps.errors.clone(), "cloudflare ensure_access failed")) }
+    for app in apps.result {
+        if app.domain != op.cover { continue }
+        let rules: vessel.edge.CfReply = vessel.edge.cf_call("GET", "${apps_url}/${app.id}/policies", "", config_path.clone(), run)
+        if !rules.ok { return vessel.edge.failure("cloudflare ensure_access policies: ${rules.error}") }
+        let policies: vessel.edge.CfPolicies = match vessel.model.decode_json<vessel.edge.CfPolicies>(rules.body.clone()) {
+            Result.Ok(v) => v,
+            Result.Err(_) => return vessel.edge.failure("cloudflare ensure_access policies: invalid response"),
+        }
+        if !policies.success { return vessel.edge.failure(vessel.edge.cf_error_text(policies.errors.clone(), "cloudflare ensure_access policies failed")) }
+        if policies.result.len() == 0u64 { return vessel.edge.failure("the Access application for ${op.cover} has no policy; add one in Cloudflare") }
+        return vessel.edge.EdgeOutcome { ok: true, id: app.id.clone(), error: "" }
+    }
+    vessel.edge.EdgeOutcome { ok: true, error: "" }
+}
+
 /// Cloudflare edge provider.
 ///
 /// * `ensure_access` looks up (or creates) the Access application for the host, then ensures at
@@ -184,6 +213,10 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
     if op.kind == vessel.edge.OP_ENSURE_ACCESS {
         if !vessel.edge.valid_cf_id(op.account_id.clone()) {
             return vessel.edge.failure("cloudflare ensure_access needs a valid account id (inventory zone.account)")
+        }
+        if op.cover.len() > 0u64 {
+            let found: vessel.edge.EdgeOutcome = vessel.edge.find_cover(op.clone(), config_path.clone(), run)
+            if !found.ok || found.id.len() > 0u64 { return found }
         }
         let apps_url: str = "${vessel.edge.CF_API_BASE}/accounts/${op.account_id}/access/apps"
         let list_url: str = "${apps_url}?domain=${op.host}"
