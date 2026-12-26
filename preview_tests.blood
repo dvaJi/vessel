@@ -303,3 +303,30 @@ test "what a manifest may say about previews" {
     assert said(vessel.model.PreviewSpec { host: "pr-{pr}.example.com", exposure: "all" }, "production").contains("exposure")
     assert said(vessel.model.PreviewSpec { host: "pr-{pr}.example.com" }, "preview").contains("belongs to previews")
 }
+
+test "an app that is removed takes its previews with it" {
+    for data in [false, true] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+            let h = Hub { pulls: [(12, C1, "ann/shop")] }
+            let seen: Vec<str> = []
+            setup(mut h)?
+            for _ in 0u64..4u64 { let _ = minute(mut h, mut seen)? }
+            assert statuses()? == "12:running"
+            seen.clear()
+            h.calls.clear()
+            let q = vessel.lifecycle.RemoveRequest { server: "hel-1", project: "shop", workload: "web", delete_data: data }
+            let p = vessel.lifecycle.prepare_remove(q, "ann", "administrator", "/state", { op => vessel.edge.memory_provider(op) })?
+            match p.work.clone() { Option.Some(w) => run(w, mut h)?, Option.None => () }
+            assert vessel.deploy.require_job(p.job.id)?.state == "done"
+            h.calls.clear()
+            for _ in 0u64..4u64 { let _ = minute(mut h, mut seen)? }
+            let gone: bool = false
+            for c in h.calls { if c.contains("docker rm -f") && c.contains(" preview ") { gone = true } }
+            assert gone
+            let dns: bool = false
+            for s in seen { if s.starts_with("remove_dns pr-12-shop.example.com") && !s.contains(" in ") { dns = true } }
+            assert dns
+            assert vessel.preview.store.all()?.len() == 0u64 && vessel.store.list_placements("")?.len() == 0u64
+        }
+    }
+}

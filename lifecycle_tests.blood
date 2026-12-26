@@ -126,6 +126,9 @@ test "removing takes the address down where it was made, and keeps the data" {
         assert seen == ["remove_dns shop.example.com z1 t-z1"]
         assert status()? == "gone" && vessel.store.get_route("shop.example.com")? is Option.None && vessel.store.list_releases("hel-1", "shop", "production", "web")?.len() == 0u64
         assert count(h.calls.clone(), "docker rm -f") == 1u64 && count(h.calls.clone(), "docker volume rm") == 0u64
+        // A database writes down what it has before its container goes.
+        let order: str = std.text.join(h.calls.clone(), "\n")
+        assert (order.split("docker rm -f").get_cloned(0u64) ?? "").contains("docker stop -t 30")
         assert vessel.store.list_settings("hel-1", "shop", "production")?.len() == 3u64
         assert said(try { Result.Ok(vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: old }, "ann", "administrator", { op => cloud(mut seen, false, op) })?) } catch { e => Result.Err(e) }).contains("stale plan")
         // The same name again, as if it were new.
@@ -168,7 +171,10 @@ test "a removal that ends half way is finished by asking again" {
         let h = Hub { broken: "docker rm -f" }
         let seen: Vec<str> = []
         setup(mut h, mut seen)?
+        let old: i64 = planned([web()], "z1")?
         assert remove(false, false, mut h, mut seen) == "failed" && status()? == "removing"
+        assert said(try { Result.Ok(vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: old }, "ann", "administrator", { op => cloud(mut seen, false, op) })?) } catch { e => Result.Err(e) }).contains("stale plan")
+        assert vessel.store.get_route("shop.example.com")? is Option.None
         // Until then nothing brings it back.
         assert said(try { Result.Ok(deploy("web", IMG, mut h)?) } catch { e => Result.Err(e) }).contains("is being removed")
         assert said(try { Result.Ok(planned([web()], "z1")?) } catch { e => Result.Err(e) }).contains("is being removed")

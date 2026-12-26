@@ -445,6 +445,7 @@ if RESTORES:
         fail("a stopped database must not be backed up")
     v.wait(v.rpc("app.start", **v.place("other")))
     reads(v, "other", "to keep", "after a stop and a start")
+    write(v, "other", "the last word")  # Right before the removal, which has to let the database write it down.
     v.wait(v.rpc("app.remove", **v.place("other")))
     if "vessel-e2edb-production-other-data" not in volumes() or v.sql("SELECT 1 FROM placements WHERE workload = 'other'"):
         fail("a removal keeps the volume and nothing else")
@@ -454,7 +455,7 @@ if RESTORES:
     else:
         v("apply", "--plan", str(v("plan", "--file", f"{TMP}/m.json")["plan_id"]))
         v.wait(v.rpc("deploy", image=other["image"], **v.place("other")))
-    reads(v, "other", "to keep", "made again after a removal")
+    reads(v, "other", "the last word", "made again after a removal")
     v.wait(v.rpc("app.remove", delete_data=True, **v.place("other")))
     if "vessel-e2edb-production-other-data" in volumes() or v.sql("SELECT 1 FROM settings WHERE workload = 'other'"):
         fail("a removal with its data leaves none")

@@ -160,6 +160,7 @@ Back up the whole `data` directory. Without it, add the people and servers again
 | the DNS record of each address | an Access application and the rule in `cloudflared`: remove them at Cloudflare and on the server |
 | the backup schedule of a database, and the [previews](previews.md) of an app | backups in your bucket, and jobs and events in the log |
 
+- When the data stays, the app gets 30 seconds to shut down first, so that a database writes down what it has.
 - What stays goes to the next app with the same server, project, environment and name. A database needs that: its files only open with its old password.
 - A volume that another app of the project uses is never deleted.
 - An app that used a removed database still has its address as a secret. Remove or replace it there.

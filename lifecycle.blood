@@ -118,6 +118,8 @@ pub fn prepare_remove(q: vessel.lifecycle.RemoveRequest, principal: str, role: s
         Option.None => (),
     }
     vessel.lifecycle.require_idle(p.clone())?
+    // A plan from before would bring the addresses back.
+    vessel.store.set_server_generation(p.server.clone(), vessel.store.server_generation(p.server.clone())? + 1i64)?
     for r in vessel.store.list_routes()? {
         if r.server == p.server && r.project == p.project && r.environment == p.environment && r.workload == p.workload { vessel.lifecycle.unroute(r, edge)? }
     }
@@ -164,6 +166,11 @@ priv fn execute_remove(work: vessel.deploy.JobWork, mut log: str, run: (vessel.e
         let res: vessel.exec.RunResult = vessel.proxy.load(Option.None, run)?
         // The routes are written also when no proxy runs to read them.
         log = "${log}proxy: ${vessel.deploy.step_line(res)}\n"
+    }
+    if !d.delete_data {
+        // The data stays, so whatever writes it has to end in peace first.
+        let ended: vessel.exec.RunResult = vessel.lifecycle.stop_containers(work.clone(), run)
+        if !ended.ok { fail vessel.err.VError.Execution { message: "it does not stop: ${vessel.deploy.step_line(ended)}" } }
     }
     let res: vessel.exec.RunResult = vessel.preview.drop_containers(work.clone(), run)
     if !res.ok { fail vessel.err.VError.Execution { message: "cannot remove the containers: ${vessel.deploy.step_line(res)}" } }
