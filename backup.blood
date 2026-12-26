@@ -300,7 +300,7 @@ pub fn next_after(now: i64, every: str, hour: i64, weekday: i64) -> i64 {
     at * vessel.backup.HOUR_NS
 }
 
-pub fn set_plan(req: vessel.backup.PlanRequest, principal: str, role: str) -> vessel.backup.BackupList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+pub fn set_plan(req: vessel.backup.PlanRequest, principal: str, role: str) -> vessel.backup.BackupList needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     vessel.backup.require(role.clone(), "backup.plan", req.environment.clone())?
     let w: vessel.model.WorkloadSpec = vessel.backup.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
     let place: str = vessel.deploy.job_target(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())
@@ -330,7 +330,7 @@ pub fn list(req: vessel.backup.ListRequest, role: str) -> vessel.backup.BackupLi
 
 /// Starts what is due. A backup that was missed while the daemon was down is made up for once, not once per
 /// missed day. One that cannot start waits for its next turn and leaves a failed event.
-pub fn tick(submit: (vessel.deploy.JobWork) -> ()) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+pub fn tick(submit: (vessel.deploy.JobWork) -> ()) needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let now: i64 = vessel.store.now_ns()
     for p in vessel.backup.store.due(now)? {
         let place: str = vessel.deploy.job_target(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())
@@ -379,8 +379,8 @@ priv fn require_ident(w: vessel.model.WorkloadSpec) fails { vessel.err.VError } 
 }
 
 /// The stored spec of a workload that has something to back up.
-priv fn load(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db } fails { vessel.err.VError } {
-    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(server, project, environment, workload.clone())?
+priv fn load(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let w: vessel.model.WorkloadSpec = vessel.deploy.running_spec(server, project, environment, workload.clone())?
     if vessel.db.engine(w.clone()).len() == 0u64 { fail vessel.err.VError.BadRequest { message: "'${workload}' has nothing to back up; its manifest needs the field \"database\", or \"sqlite\" with the file of the app" } }
     w
 }
@@ -401,7 +401,7 @@ priv fn running(server: str, project: str, environment: str, workload: str) -> v
 }
 
 /// `kind` is `manual` or `scheduled`.
-pub fn prepare(req: vessel.backup.RunRequest, kind: str, principal: str, role: str) -> (vessel.deploy.JobWork, vessel.store.JobRow) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+pub fn prepare(req: vessel.backup.RunRequest, kind: str, principal: str, role: str) -> (vessel.deploy.JobWork, vessel.store.JobRow) needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     vessel.backup.require(role.clone(), "backup.run", req.environment.clone())?
     let w: vessel.model.WorkloadSpec = vessel.backup.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
     vessel.backup.require_access(w, req.server.clone(), req.project.clone(), req.environment.clone())?
@@ -418,7 +418,7 @@ pub fn prepare(req: vessel.backup.RunRequest, kind: str, principal: str, role: s
     vessel.backup.record(work, place)?
 }
 
-pub fn prepare_restore(req: vessel.backup.RestoreRequest, principal: str, role: str) -> (vessel.deploy.JobWork, vessel.store.JobRow) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+pub fn prepare_restore(req: vessel.backup.RestoreRequest, principal: str, role: str) -> (vessel.deploy.JobWork, vessel.store.JobRow) needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     vessel.backup.require(role.clone(), "restore", req.environment.clone())?
     let w: vessel.model.WorkloadSpec = vessel.backup.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
     vessel.backup.require_access(w.clone(), req.server.clone(), req.project.clone(), req.environment.clone())?
@@ -531,7 +531,7 @@ priv fn restic(job: vessel.backup.Job, step: str, args: Vec<str>, with_volume: b
 
 /// Runs one of the scripts below in the database's own image, next to it. Those for SQLite run in an image
 /// that has its library, with the app's volume and without a network.
-priv fn script(job: vessel.backup.Job, step: str, text: str, source_db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db } fails { vessel.err.VError } {
+priv fn script(job: vessel.backup.Job, step: str, text: str, source_db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { std.sys.Fs, sql.Db } fails { vessel.err.VError } {
     let k: vessel.deploy.JobWork = job.work.clone()
     let w: vessel.model.WorkloadSpec = vessel.backup.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?
     if w.database.len() == 0u64 {
@@ -793,7 +793,7 @@ priv fn refresh(job: vessel.backup.Job, run: (vessel.exec.RunSpec) -> vessel.exe
 }
 
 /// Dumps and uploads. Sets the job's `snapshot`. Returns (stage that failed or "", why).
-priv fn take(mut job: vessel.backup.Job, kind: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+priv fn take(mut job: vessel.backup.Job, kind: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let k: vessel.deploy.JobWork = job.work.clone()
     let w: vessel.model.WorkloadSpec = vessel.backup.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?
     vessel.backup.progress(job.clone(), "dump")?
@@ -865,7 +865,7 @@ priv fn execute_setup(mut job: vessel.backup.Job, run: (vessel.exec.RunSpec) -> 
     ("", "")
 }
 
-priv fn execute_backup(mut job: vessel.backup.Job, kind: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+priv fn execute_backup(mut job: vessel.backup.Job, kind: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Fs, sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let (stage, why) = vessel.backup.take(mut job, kind, run)?
     vessel.backup.drop_volume(job.clone(), run)
     if stage.len() > 0u64 { return (stage, why) }
@@ -1030,7 +1030,7 @@ priv fn finish(work: vessel.deploy.JobWork, stage: str, why: str, snapshot: str,
 /// that did it, and the file is whole: it changes in one step. Returns what is wrong, or "".
 priv fn start_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let detail: vessel.backup.Detail = match vessel.model.decode_json<vessel.backup.Detail>(work.detail.clone()) { Result.Ok(d) => d, Result.Err(e) => fail e }
-    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let w: vessel.model.WorkloadSpec = vessel.deploy.running_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
     let rel: vessel.store.ReleaseRow = match vessel.store.get_release(work.release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "release ${work.release}" } }
     // Only removes half a copy, which harms nobody, so the app starts even when this fails.
     let _ = try {

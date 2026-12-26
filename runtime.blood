@@ -34,6 +34,8 @@ pub struct AppInfo {
     pub containers: Vec<vessel.runtime.Container>,
     /// Why `containers` is unknown, or "".
     pub live_error: str = "",
+    /// The volume that its data is in. After a rollback it can be another one than `spec` says.
+    pub volume: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -102,7 +104,7 @@ priv fn require_placement(q: vessel.runtime.AppQuery) -> vessel.store.PlacementR
     }
 }
 
-pub fn info(q: vessel.runtime.AppQuery, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.runtime.AppInfo needs { sql.Db } fails { vessel.err.VError } {
+pub fn info(q: vessel.runtime.AppQuery, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.runtime.AppInfo needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
     if !vessel.policy.allowed(role.clone(), "app.get") {
         fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read apps" }
     }
@@ -110,7 +112,7 @@ pub fn info(q: vessel.runtime.AppQuery, role: str, run: (vessel.exec.RunSpec) ->
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?
     let res: vessel.exec.RunResult = run(vessel.runtime.ps(q.project.clone(), q.environment.clone(), q.workload.clone()))
     let live_error: str = if res.ok { "" } else if res.timed_out { "Docker did not answer in time" } else { "Docker cannot be asked on this server" }
-    vessel.runtime.AppInfo { placement, spec, containers: vessel.runtime.parse_ps(res.stdout.clone()), live_error }
+    vessel.runtime.AppInfo { placement, spec, containers: vessel.runtime.parse_ps(res.stdout.clone()), live_error, volume: vessel.deploy.running_spec(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?.volume.clone() }
 }
 
 /// The last lines that the active release wrote. Values of secrets are replaced; when they cannot be

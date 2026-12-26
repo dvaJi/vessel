@@ -271,6 +271,27 @@ test "a release is asked at the port it has, not at the one the app has now" {
     }
 }
 
+test "the data is where the active release has it, also after a rollback" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { volumes: ["vessel-shop-production-web-data", "vessel-shop-production-web-new"] }
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        let w: vessel.model.WorkloadSpec = web()
+        w.volume = "web-new"
+        let id: i64 = planned([w], "z1")?
+        let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, false, op) })?
+        // Given, but not deployed yet.
+        assert vessel.deploy.running_spec("hel-1", "shop", "production", "web")?.volume == "web-data"
+        assert deploy("web", IMG, mut h)? == "done" && vessel.deploy.running_spec("hel-1", "shop", "production", "web")?.volume == "web-new"
+        let back = vessel.deploy.RollbackRequest { server: "hel-1", project: "shop", workload: "web", to_release: 1i64 }
+        assert vessel.deploy.rollback(back, "ann", "administrator", { s => docker(mut h, s) })?.state == "done"
+        assert vessel.deploy.running_spec("hel-1", "shop", "production", "web")?.volume == "web-data"
+        h.calls.clear()
+        assert remove(true, false, mut h, mut seen) == "done"
+        assert count(h.calls.clone(), "docker volume rm vessel-shop-production-web-data") == 1u64
+    }
+}
+
 test "who may stop, start and remove" {
     for op in ["app.stop", "app.start"] {
         assert vessel.policy.allowed("deployment_agent", op.clone()) && vessel.policy.env_allowed("deployment_agent", op.clone(), "staging") && !vessel.policy.env_allowed("deployment_agent", op.clone(), "production")

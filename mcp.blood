@@ -173,7 +173,7 @@ pub fn tools() -> Vec<vessel.mcp.Tool> {
         vessel.mcp.Tool {
             name: "apply_plan",
             title: "Apply plan",
-            about: "Applies a plan: sets up its placements and routes. Hostnames in it can become reachable from the internet.",
+            about: "Applies a plan: sets up its placements and routes. Hostnames in it can become reachable from the internet. An `unroute` action in it takes an existing hostname away with its DNS record, because the manifest no longer names it; ask before you apply one.",
             op: "apply",
             right: "apply",
             fields: [vessel.mcp.Field { name: "plan_id", kind: "integer", about: "Id from create_plan", required: true }],

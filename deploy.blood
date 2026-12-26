@@ -210,6 +210,28 @@ priv fn settle(compose_path: str, service: str, run: (vessel.exec.RunSpec) -> ve
     ""
 }
 
+/// The volume that a release has, or "". The app may have been given another one since, and a rollback goes
+/// back to the one of that release.
+pub fn volume_of(rel: vessel.store.ReleaseRow, now: str) -> str needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(rel.compose_path.clone())? } catch { _ => return now.clone() }
+    let head: str = "name: \"vessel-${rel.project}-${rel.environment}-"
+    for line in text.split("\n") {
+        let t: str = line.trim().clone()
+        if t.starts_with(head.clone()) { return t.replace(head.clone(), "").replace("\"", "") }
+    }
+    ""
+}
+
+/// The spec of an app, with the volume that its data is in now.
+pub fn running_spec(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(server.clone(), project.clone(), environment.clone(), workload.clone())?
+    // The release stays marked while the app is being removed.
+    for r in vessel.store.list_releases(server, project, environment, workload)? {
+        if r.state == "active" { w.volume = vessel.deploy.volume_of(r.clone(), w.volume.clone()) }
+    }
+    w
+}
+
 /// The port on the server that a release publishes, or 0. The app may have been given another one since.
 priv fn published(compose_path: str, now: u64) -> u64 needs { std.sys.Fs } {
     let text: str = try { std.sys.Fs.read_text(compose_path)? } catch { _ => return now }

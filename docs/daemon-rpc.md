@@ -110,7 +110,7 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `settings.list` | `ListRequest {server, project, environment="production"}` | `ListResult {settings, redeploy_needed}` | observer+; the `value` of a secret is always empty |
 | `settings.set` | `SetRequest {server, project, environment="production", workload="", build=false, secret=false, values=[{name, value}], dotenv=""}` | `ChangeResult {changed, redeploy_needed, new_key}` | deployment_agent (non-production), administrator; `dotenv` takes the text of a `.env` file; the whole request has to fit in 64 KiB |
 | `settings.unset` | `UnsetRequest {server, project, environment="production", workload="", build=false, names}` | `ChangeResult` | same as `settings.set` |
-| `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
+| `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error, volume}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
 | `app.logs` | `AppQuery` with `lines=200` | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
 | `app.restart` | `RestartRequest {server, project, environment="production", workload, idempotency_key=""}` | `JobRow` | same as `app.logs`; a job like `deploy` |
 | `app.stop`, `app.start` | `AppRequest {server, project, environment="production", workload}` | `JobRow` | same as `app.logs`; a job like `deploy`. `conflict` while the app has another job |

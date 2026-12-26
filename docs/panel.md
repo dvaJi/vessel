@@ -152,12 +152,13 @@ Back up the whole `data` directory. Without it, add the people and servers again
 
 **Change** is for administrators. It sets the address, ports, health check, memory limit, volume and, for an app from GitHub, the repository. You see the plan first. Then Vessel starts the present release again with it, or builds when the repository changed. A stopped app stays stopped and uses it with its next deploy.
 
-- **Address:** the new one is made first, then the old DNS record goes. If that fails, the change still counts, the panel says so, and the next change tries again. The old Access application stays.
+- **Address:** the new DNS record is made first, then the old one goes, **before** the app starts again. Add the rule in `cloudflared` first, or nobody reaches the app meanwhile. If the old record cannot be removed, the change still counts and the panel says so; open **Change** again and apply it as it is to try once more. The old Access application stays.
 - **Who may open it** cannot change for an address that exists. Give the app another address.
-- **`cloudflared` is yours:** a new address or port on the server needs a rule there. Vessel shows which one.
+- **`cloudflared` is yours:** a new address or port on the server needs a rule there, best before you press **Change**. Vessel shows which one.
 - **Volume:** another name is another volume, which starts empty. The old one stays on the server; Vessel does not move data.
 - **Databases:** only the memory limit. An app with several addresses keeps them; change those with a [manifest](manifest.md).
-- A rollback brings the old port on the server back too, so `cloudflared` has to follow. It does not bring an old address back.
+- A rollback brings the old port on the server back too, so `cloudflared` has to follow. It does not bring an old address back. It uses the present health check, also for an old release.
+- A rollback also goes back to the volume of that release. Backups, restores and **Remove** always use the volume that the running release has.
 
 ## Stop and remove
 

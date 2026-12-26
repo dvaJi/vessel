@@ -304,13 +304,13 @@ const pages = {
     const b = kind ? await backups(a, kind) : null;
     const releases = [...h.releases].sort((x, y) => y.id - x.id);
     const stopped = info.placement.status === 'stopped', leaving = info.placement.status === 'removing', preview = environment === PREVIEW && pull;
-    if (leaving) return [top(workload, [project, ' · ', server, ' ', tag(environment)], admin() ? button('Remove again', () => remove(a, info.spec, info.spec.database), 'main') : null),
+    if (leaving) return [top(workload, [project, ' · ', server, ' ', tag(environment)], admin() ? button('Remove again', () => remove(a, info, info.spec.database), 'main') : null),
       p('note warn', 'This app is being removed. If that takes long, look at ', link('Activity', 'jobs'), ': a removal that failed is finished by removing it again.')];
     return [
       top(workload, [kind ? KINDS[kind] + ' · ' : '', project, ' · ', server, ' ', tag(environment)],
         info.spec.database && changes && active ? button('Connect an app', () => connect(a)) : null,
-        admin() && !preview ? button('Change', () => change(a, info.spec, active, stopped), 'quiet') : null,
-        admin() && !preview ? button('Remove', () => remove(a, info.spec, info.spec.database), 'quiet') : null,
+        admin() && !preview ? button('Change', () => change(a, info, active, stopped, mine), 'quiet') : null,
+        admin() && !preview ? button('Remove', () => remove(a, info, info.spec.database), 'quiet') : null,
         changes && active ? (stopped ? button('Start', () => power(a, 'start')) : [button('Stop', () => power(a, 'stop', info.spec.database)), button('Restart', () => restart(a))]) : null,
         !changes ? null : git ? button(active ? 'Build and deploy' : 'First build', () => build(a, git, pull), 'main') : button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main')),
       stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.'), changes && git && active ? [' ', button('Deploy the same build', () => deploy(a, active.image))] : null) : null,
@@ -654,7 +654,8 @@ function power(a, what, kind) {
 }
 
 // The parts of an app that a manifest sets. Everything the form does not show stays as it is.
-function change(a, spec, active, stopped) {
+function change(a, info, active, stopped, mine) {
+  const spec = info.spec, stuck = mine.some((r) => !(spec.routes || []).some((x) => x.host === r.host));
   const kind = spec.database, git = spec.git && spec.git.repo ? spec.git : null, routes = spec.routes || [];
   const one = !kind && routes.length < 2, now = routes[0];
   const source = git ? sourceFields(git, a.on) : null;
@@ -680,8 +681,9 @@ function change(a, spec, active, stopped) {
       next.exposure = inside ? spec.exposure : '';
     }
     if (git) next.git = { ...git, ...source.read(v) };
-    if (JSON.stringify(next) === JSON.stringify(spec)) throw new Error('Nothing is different.');
-    reviewChange(a, spec, next, active, stopped, await api('plan', { server: a.on, manifest: { version: 1, project: a.project, environment: a.environment, destination: a.alias, workloads: [next] } }));
+    // An old address that could not be removed is a reason to try again.
+    if (!stuck && JSON.stringify(next) === JSON.stringify(spec)) throw new Error('Nothing is different.');
+    reviewChange(a, info, next, active, stopped, await api('plan', { server: a.on, manifest: { version: 1, project: a.project, environment: a.environment, destination: a.alias, workloads: [next] } }));
   }, close);
   if (source) source.start(f);
   if (one) {
@@ -692,39 +694,44 @@ function change(a, spec, active, stopped) {
   open('Change ' + a.workload, f);
 }
 
-function reviewChange(a, spec, next, active, stopped, plan) {
+function reviewChange(a, info, next, active, stopped, plan) {
+  const spec = info.spec, had = info.volume;
   const key = newKey(), door = (w) => w.host_port || w.port, hosts = next.routes.map((r) => r.host);
   const code_ = (g) => g && [g.repo, g.branch, g.path, g.builder, g.dockerfile].join('\n');
   const rebuild = active && !stopped && code_(next.git) !== code_(spec.git), again = active && !stopped && !rebuild;
   const lines = [['port', 'port inside the container'], ['host_port', 'port on the server'], ['readiness', 'health check'], ['memory', 'memory limit'], ['volume', 'volume'], ['mount_path', 'volume appears at']]
     .filter(([k]) => next[k] !== spec[k]).map(([k, t]) => el('li', null, t + ': ', code(spec[k] || 'none'), ' → ', code(next[k] || 'none')));
+  if (next.git) lines.push(...[['repo', 'repository'], ['branch', 'branch'], ['path', 'directory'], ['builder', 'build with'], ['dockerfile', 'Dockerfile']]
+    .filter(([k]) => next.git[k] !== spec.git[k]).map(([k, t]) => el('li', null, t + ': ', code(spec.git[k] || 'default'), ' → ', code(next.git[k] || 'default'))));
   const rule = hosts.length && (door(next) !== door(spec) || hosts.join() !== (spec.routes || []).map((r) => r.host).join());
   let applied = null;
   ask('Change ' + a.workload + '?', [
     el('ul', null, plan.actions.filter((x) => x.kind !== 'placement' && x.kind !== 'previews').map((x) => el('li', null, el('strong', null, x.target), ': ' + x.detail)), lines,
-      el('li', null, rebuild ? ['build ', code(next.git.repo + '@' + next.git.branch), ' and start it'] : again ? 'start the present release again with this' : stopped ? 'it stays stopped; a deploy uses this' : 'the first deploy uses this')),
-    rule ? p('note warn', 'cloudflared on the server has to send ', code(hosts.join(', ')), ' to ', code('http://127.0.0.1:' + door(next)), '. Vessel does not change its rules.') : null,
-    next.volume !== spec.volume && spec.volume ? p('note warn', 'The app no longer sees the data in ' + spec.volume + '.' + (next.volume ? ' The volume ' + next.volume + ' starts empty, unless it exists.' : '') + ' The old volume stays on the server.') : null,
+      el('li', null, rebuild ? ['build ', code(next.git.repo + '@' + next.git.branch), ' and start it'] : again ? 'start the present release again with this' : stopped ? 'it stays stopped; a deploy uses this' : 'the first ' + (next.git && next.git.repo ? 'build' : 'deploy') + ' uses this')),
+    rule ? p('note warn', 'First let cloudflared on the server send ', code(hosts.join(', ')), ' to ', code('http://127.0.0.1:' + door(next)), '. Vessel does not change its rules, and without this one nobody reaches the app.') : null,
+    plan.actions.some((x) => x.kind === 'unroute') ? p('note warn', 'The old address stops working right away, before the app starts again.') : null,
+    next.volume !== had && had ? p('note warn', 'The app no longer sees the data in ' + had + '.' + (next.volume ? ' The volume ' + next.volume + ' starts empty, unless it exists.' : '') + ' The old volume stays on the server.') : null,
     confirmField(a.environment, a.workload),
   ], 'Change', async (v) => {
     if (!applied) applied = await call(a.on, 'apply', { plan_id: plan.plan_id });
     const left = applied.left || [];
     const job = rebuild ? await call(a.on, 'build', { ...place(a), idempotency_key: key }, v.confirm) : again ? await call(a.on, 'deploy', { ...place(a), image: active.image, idempotency_key: key }, v.confirm) : null;
-    const tell = () => told('An old address is still there', ...left.map((x) => p('bad', x)), p('', 'The change itself worked. The next change of this app tries again.'));
+    const tell = () => told('An old address is still there', ...left.map((x) => p('bad', x)), p('', 'The change itself worked. Open Change again and apply it as it is to try once more.'));
     // Opening the job's page closes dialogs, so this one waits for it.
     if (job) { if (left.length) addEventListener('hashchange', tell, { once: true }); follow(a.on, job.id); return; }
     close(); show(false); if (left.length) tell();
   });
 }
 
-function remove(a, spec, kind) {
+function remove(a, info, kind) {
+  const spec = info.spec, volumes = [...new Set([info.volume, spec.volume])].filter(Boolean);
   const hosts = (spec.routes || []).map((r) => r.host);
   ask('Remove ' + a.workload + '?', [
     p('', 'Its containers, releases' + (spec.git && spec.git.repo ? ', built images' : '') + (hosts.length ? ' and the DNS record of ' + hosts.join(', ') : '') + ' go. This cannot be undone.'),
     kind ? p('note warn', 'Apps that use this database stop working. Backups in your bucket stay, but the schedule goes.') : spec.sqlite ? p('', 'Backups in your bucket stay, but the schedule goes.') : null,
     spec.git && spec.git.previews && spec.git.previews.host ? p('', 'Its previews go too.') : null,
     hosts.length ? p('muted', 'An Access application and the rule in cloudflared stay. Remove them yourself.') : null,
-    field('data', spec.volume ? 'Also delete its data' : 'Also delete its variables and secrets', { type: 'checkbox' }, spec.volume ? 'The volume ' + spec.volume + ' with everything in it, and its own variables and secrets. Otherwise they stay on the server, and an app with the same name gets them back.' : 'Otherwise an app with the same name gets them back.'),
+    field('data', volumes.length ? 'Also delete its data' : 'Also delete its variables and secrets', { type: 'checkbox' }, volumes.length ? 'The volume ' + volumes.join(' and ') + ' with everything in it, and its own variables and secrets. Otherwise they stay on the server, and an app with the same name gets them back.' : 'Otherwise an app with the same name gets them back.'),
     field('confirm', 'Type ' + a.workload + ' to confirm', { className: 'code', required: true, pattern: a.workload.replace(/[.\-]/g, '\\$&') }),
   ], 'Remove', async (v) => {
     const j = await call(a.on, 'app.remove', { ...place(a), delete_data: v.data }, v.confirm);
