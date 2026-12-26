@@ -268,6 +268,114 @@ test "scheduled backups run when due, once for all that were missed" {
     }
 }
 
+/// An app that keeps its data in a SQLite file, deployed, with a bucket to back it up to.
+priv fn sqlite_app(mut calls: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let w = vessel.model.WorkloadSpec { name: "notes", image: OTHER_APP, volume: "notes-data", sqlite: "db/notes.sqlite" }
+    let m = vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: [w] }
+    let plan = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory: inventory() }, "ann", "administrator")?
+    let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: plan.plan_id }, "ann", "administrator", { op => vessel.edge.memory_provider(op) })?
+    let req = vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "notes", image: OTHER_APP }
+    assert vessel.deploy.deploy(req, "ann", "administrator", "/state", { spec => sqlite_fake(mut calls, "", spec) })?.state == "done"
+    let _ = add_target(mut calls, "")?
+    let known: Vec<vessel.backup.store.BackupRow> = vessel.backup.store.backups("hel-1")?
+    for b in mut known { b.engine = "sqlite" }
+    vessel.backup.store.replace_backups("hel-1", "r2", known)?
+}
+
+/// Like `fake`, with a container for the app and a list of backups that has one of SQLite.
+priv fn sqlite_fake(mut calls: Vec<str>, broken: str, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    let res: vessel.exec.RunResult = fake(mut calls, broken.replace(" swapped", ""), spec.clone())
+    if broken.ends_with(" swapped") && (spec.argv.get_cloned(4u64) ?? "").ends_with("-heal") { res.stdout = "swapped\n" }
+    if !res.ok { return res }
+    if spec.argv.contains("ps") && spec.argv.contains("-q") { res.stdout = "c0ffee\n" }
+    if spec.argv.contains("inspect") { res.stdout = "running 0 now\n" }
+    if spec.argv.contains("snapshots") { res.stdout = res.stdout.replace("engine=postgres", "engine=sqlite") }
+    res
+}
+
+priv fn sqlite_restore() -> vessel.backup.RestoreRequest {
+    vessel.backup.RestoreRequest { server: "hel-1", project: "shop", workload: "notes", snapshot: "aaaaaaaa" }
+}
+
+test "a manifest says what is wrong with a SQLite file" {
+    let w = vessel.model.WorkloadSpec { name: "notes", image: OTHER_APP, volume: "d", sqlite: "data/app-1.db" }
+    assert vessel.db.sqlite_issues(w.clone()).len() == 0u64
+    for bad in ["/data/app.db", "../app.db", "a/../b", "a//b", "a/", "./a", "a b", "a:b", "a'b", "a\nb"] {
+        w.sqlite = bad.clone()
+        assert vessel.db.sqlite_issues(w.clone()).len() == 1u64
+    }
+    w.sqlite = "app.db"
+    w.volume = ""
+    w.replicas = 2u64
+    w.database = "postgres"
+    assert vessel.db.sqlite_issues(w).len() == 3u64
+}
+
+test "a SQLite file is backed up without a password, a network or stopping its app" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        sqlite_app(mut calls)?
+        assert vessel.db.list(vessel.db.ListRequest {}, "observer")?.databases[0].kind == "sqlite"
+        assert vessel.backup.set_plan(vessel.backup.PlanRequest { server: "hel-1", project: "shop", workload: "notes" }, "ann", "administrator")?.plans.len() == 1u64
+        let seen: Vec<str> = []
+        let (work, _) = vessel.backup.prepare(vessel.backup.RunRequest { server: "hel-1", project: "shop", workload: "notes" }, "manual", "ann", "administrator")?
+        vessel.deploy.execute(work.clone(), { spec => sqlite_fake(mut seen, "", spec) })?
+        assert vessel.deploy.require_job(work.job_id)?.state == "done"
+        let dump: str = seen[index_of(seen.clone(), "-dump ")].clone()
+        assert dump.contains("--network none -v vessel-shop-production-notes-data:/vol ") && dump.contains("-e F=db/notes.sqlite ") && dump.contains(vessel.backup.SQLITE_IMAGE)
+        assert seen[index_of(seen.clone(), " backup /work/dump")].contains("--tag engine=sqlite --tag db=db/notes.sqlite")
+        assert index_of(seen.clone(), "docker stop") == 1_000_000u64
+        // Any image may follow: only a database server ties its data to one.
+        assert deploy("notes", "ghcr.io/other/app@sha256:0") == "ok"
+        assert code(try { let _ = create("sqlite", "x", mut calls, "")?; Result.Ok(true) } catch { e => Result.Err(e) }).contains("SQLite is a file in the volume of an app")
+        let connect = vessel.db.ConnectRequest { server: "hel-1", project: "shop", database: "notes", workload: "notes" }
+        assert code(try { let _ = vessel.db.connect(connect, "ann", "administrator", "/state", { spec => fake(mut calls, "", spec) })?; Result.Ok(true) } catch { e => Result.Err(e) }).starts_with("bad_request")
+    }
+}
+
+test "restoring a SQLite file stops its app for the swap and always starts it again" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        sqlite_app(mut calls)?
+        // What fails, what the job then says, and whether the file is replaced.
+        for (broken, says) in [("", ""), ("-check ", "nothing was changed"), ("docker stop", "keeps the data from before"), ("-load ", "keeps the data from before"), ("-load swapped", "the backup is in place, but it may not have reached the disk"), ("docker start", "the backup is in place, but the app does not start")] {
+            let (work, _) = vessel.backup.prepare_restore(sqlite_restore(), "ann", "administrator")?
+            assert deploy("notes", OTHER_APP).starts_with("conflict: a backup is being restored")
+            let seen: Vec<str> = []
+            vessel.deploy.execute(work.clone(), { spec => sqlite_fake(mut seen, broken.clone(), spec) })?
+            let job = vessel.deploy.require_job(work.job_id)?
+            assert job.state == (if broken.len() == 0u64 { "done" } else { "failed" })
+            assert job.result.contains(says)
+            let stop: u64 = index_of(seen.clone(), "docker stop -t 30 c0ffee")
+            let load: u64 = index_of(seen.clone(), "-load ")
+            let start: u64 = index_of(seen.clone(), "docker start c0ffee")
+            assert index_of(seen.clone(), "kind=safety") < index_of(seen.clone(), "-check ")
+            if broken == "-check " { assert stop == 1_000_000u64 && load == 1_000_000u64 && start == 1_000_000u64 } else { assert stop < start && start < 1_000_000u64 }
+            if broken == "docker stop" { assert load == 1_000_000u64 } else if broken != "-check " { assert stop < load && load < start }
+        }
+    }
+}
+
+test "a restart of the daemon starts an app whose SQLite file was being restored" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        sqlite_app(mut calls)?
+        for starts in [true, false] {
+            let (work, _) = vessel.backup.prepare_restore(sqlite_restore(), "ann", "administrator")?
+            vessel.store.set_job_progress(work.job_id, "running", "load", std.json.encode(vessel.deploy.JobResult { release: work.release, image: work.image.clone(), snapshot: SNAP }), "", vessel.store.now_ns())?
+            let seen: Vec<str> = []
+            let _ = vessel.deploy.recover_interrupted({ spec => sqlite_fake(mut seen, if starts { "" } else { "docker start" }, spec) })?
+            assert index_of(seen.clone(), "label=vessel.job=") < index_of(seen.clone(), "docker start c0ffee")
+            let job = vessel.deploy.require_job(work.job_id)?
+            assert job.state == "failed" && job.result.contains("all of the backup") && job.result.contains("the app does not start") == !starts
+            assert vessel.store.get_placement("hel-1", "shop", "production", "notes")?.get()?.status == (if starts { "deployed" } else { "interrupted" })
+        }
+    }
+}
+
 test "a restart of the daemon ends backups and frees a database that was being restored" {
     provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
         vessel.store.init_schema()?

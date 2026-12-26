@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Databases and backups with real servers, real Restic and an S3 server.
 
-    python3 scripts/e2e-databases.py dist/vessel postgres|mysql|mongodb|valkey [restores|crashes]
+    python3 scripts/e2e-databases.py dist/vessel sqlite|postgres|mysql|mongodb|valkey [restores|crashes]
 
 Needs Docker with Compose and age. Creates a database, connects an app, backs up, restores, breaks restores
 half way, thins out old backups, and in the end reads the backups from a second installation that has nothing
-but the bucket and the password.
+but the bucket and the password. For `sqlite` the database is a file of an app that keeps it open all the time.
 
 `restores` does only the restores and the schedule, `crashes` only the rest. Without a part it does both.
 """
@@ -48,7 +48,7 @@ def cleanup():
     stop.set()
     if daemon and daemon.poll() is None:
         daemon.kill()
-    for f in ("label=vessel.project=e2edb", "label=vessel.project=e2edb2", "label=vessel.job", f"name={S3}"):
+    for f in ("label=vessel.project=e2edb", "label=vessel.project=e2edb2", "label=vessel.job", f"name={S3}", "name=vessel-e2edb-holder"):
         for c in sh("docker", "ps", "-aq", "--filter", f, check=False).stdout.split():
             sh("docker", "rm", "-fv", c, check=False)
     vols = sh("docker", "volume", "ls", "-q", check=False).stdout.split()
@@ -166,11 +166,64 @@ mongosh --quiet --nodb /tmp/q.js""",
         read="GET t",
         bulk="EVAL \"for i = 1, 1500000 do redis.call('SET', 'bulk:' .. i, string.rep('x', 60) .. i) end\" 0",
         client='valkey-cli --no-auth-warning -u "$URL" GET t'),
+    "sqlite": dict(
+        run="""python3 -c '
+import os, sqlite3, sys
+c = sqlite3.connect(os.environ["DB"], isolation_level=None, timeout=30)
+for s in sys.stdin.read().split(";"):
+    for row in c.execute(s): print(*row)'""",
+        write="CREATE TABLE IF NOT EXISTS t(id integer primary key, v text); REPLACE INTO t VALUES (1, '{0}')",
+        read="SELECT v FROM t WHERE id = 1",
+        bulk="CREATE TABLE IF NOT EXISTS bulk(id integer primary key, m text); INSERT INTO bulk(m) WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 500000) SELECT hex(randomblob(32)) FROM s",
+        client=None),
 }[KIND]
+SQLITE = KIND == "sqlite"
+PYTHON = "docker.io/library/python:3.14.11-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193"
+# An app that is not root and holds its file open from start to end. The page `/write` also writes.
+NOTES = """
+import http.server, os, signal, sqlite3
+db = os.environ["DB"]
+os.makedirs(os.path.dirname(db), exist_ok=True)
+for d in ("/data", os.path.dirname(db)): os.chown(d, 1000, 1000)
+os.setgroups([]); os.setgid(1000); os.setuid(1000)
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+c = sqlite3.connect(db, isolation_level=None, timeout=30)
+c.execute("PRAGMA journal_mode = " + os.environ["MODE"])
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/write": c.execute("INSERT INTO t(v) VALUES ('hit')")
+        row = c.execute("SELECT v FROM t WHERE id = 1").fetchone() if self.path == "/write" else c.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        self.send_response(200); self.end_headers(); self.wfile.write(str(row and row[0]).encode())
+http.server.HTTPServer(("", 8000), Page).serve_forever()
+"""
+PORTS = {"main": 18492, "other": 18493, "fresh": 18494}
+
+
+def notes(v, name, mode="WAL"):
+    """Deploys the app above. `other` differs in all it can: the place of its file and how SQLite keeps its log."""
+    file = {"other": "deep/er/other.sqlite3"}.get(name, "notes.db")
+    w = {"name": name, "image": PYTHON, "port": 8000, "host_port": PORTS[name], "readiness": "/", "volume": f"{name}-data", "sqlite": file,
+         "command": ["python3", "-c", NOTES], "env": [{"name": "DB", "value": f"/data/{file}"}, {"name": "MODE", "value": mode}],
+         "routes": [{"host": f"{name}.example.com", "exposure": "public"}]}
+    path = f"{v.dir}/{name}.json"
+    open(path, "w").write(json.dumps({"project": v.project, "destination": v.alias, "workloads": [w]}))
+    v("apply", "--plan", str(v("plan", "--file", path)["plan_id"]))
+    return {"job": v("deploy", name, *v.at, "--image", PYTHON)}
+
+
+def page(name, value, why):
+    """What the app itself sees, which must also be able to write."""
+    got = sh("curl", "-fsS", "--retry", "10", "--retry-all-errors", f"http://127.0.0.1:{PORTS[name]}/write").stdout
+    if got != value:
+        fail(f"{why}: the app '{name}' has '{got}' and not '{value}'")
+
+
+def create(v, name):
+    return notes(v, name) if SQLITE else v("db", "create", KIND, name, *v.at, "--memory", "1g")
 
 
 def q(v, workload, text, check=True):
-    return sh("docker", "exec", "-i", f"vessel-{v.project}-production-{workload}", "sh", "-c", Q["run"], input=text + "\n", check=check).stdout.strip()
+    return sh("docker", "exec", "-i", *(["-u", "1000:1000"] if SQLITE else []), f"vessel-{v.project}-production-{workload}", "sh", "-c", Q["run"], input=text + "\n", check=check).stdout.strip()
 
 
 def write(v, w, value): q(v, w, Q["write"].format(value))
@@ -181,9 +234,30 @@ def reads(v, w, value, why):
     for _ in range(40):
         got = q(v, w, Q["read"], check=False)
         if got == value:
+            if SQLITE:
+                page(w, value, why)
             return
         time.sleep(0.5)
     fail(f"{why}: '{w}' has '{got}' and not '{value}'")
+
+
+HOLDER = "vessel-e2edb-holder"
+
+
+def hold():
+    """Another program that writes to the file of `main`. A restore waits for it for ten seconds and then gives
+    up, so there is time to break it."""
+    sh("docker", "run", "-d", "--name", HOLDER, "-u", "1000:1000", "-v", "vessel-e2edb-production-main-data:/data", PYTHON, "python3", "-c",
+       "import sqlite3, time; c = sqlite3.connect('/data/notes.db', isolation_level=None, timeout=30); c.execute('BEGIN IMMEDIATE'); print('held', flush=True); time.sleep(900)")
+    for _ in range(100):
+        if "held" in sh("docker", "logs", HOLDER).stdout:
+            return
+        time.sleep(0.1)
+    fail("the other program does not get the file")
+
+
+def let_go():
+    sh("docker", "rm", "-f", HOLDER)
 
 
 def when_loading(what):
@@ -206,13 +280,13 @@ seen_args.clear()  # The S3 server above gets its key from this test, not from V
 ADDR = sh("docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", S3).stdout.strip()
 
 v = Vessel("one", "here", "e2edb")
-made = v("db", "create", KIND, "main", *v.at, "--memory", "1g")
-if made["job"]["state"] != "done" or not made["new_key"].endswith("age.key"):
+made = create(v, "main")
+if made["job"]["state"] != "done" or not SQLITE and not made["new_key"].endswith("age.key"):
     fail(made)
 if v("db", "list")["databases"][0]["kind"] != KIND:
     fail("db list")
-passwords = [inside(v, "main", f"cat /run/secrets/{n}") for n in inside(v, "main", "ls /run/secrets").split()]
-if not passwords or any(not re.fullmatch("[0-9a-f]{64}", p) for p in passwords) or len(set(passwords)) != len(passwords):
+passwords = [] if SQLITE else [inside(v, "main", f"cat /run/secrets/{n}") for n in inside(v, "main", "ls /run/secrets").split()]
+if not SQLITE and not passwords or any(not re.fullmatch("[0-9a-f]{64}", p) for p in passwords) or len(set(passwords)) != len(passwords):
     fail("the passwords are not random")
 write(v, "main", "first")
 ok("a database is created, answers and stores data")
@@ -234,14 +308,20 @@ ok("a wrong key is reported soon, the right one connects" if CRASHES else "the r
 
 # An app, and a second database that comes from a manifest with a password and names of its own.
 spec = json.loads(v.sql("SELECT spec FROM workloads WHERE name = 'main'")[0][0])
-other = json.loads(json.dumps(spec).replace("main-data", "other-data"))
-other["name"] = "other"
-for e in other["env"]:
-    if e["name"] in ("POSTGRES_DB", "MYSQL_DATABASE", "MONGO_INITDB_DATABASE"):
-        e["value"] = "second_db"
-open(f"{TMP}/m.json", "w").write(json.dumps({"project": "e2edb", "destination": "here", "workloads": [other, {"name": "web", "image": APP, "port": 80, "host_port": 18491, "routes": [{"host": "web.example.com", "exposure": "public"}]}]}))
-v("apply", "--plan", str(v("plan", "--file", f"{TMP}/m.json")["plan_id"]))
-if RESTORES:
+if SQLITE:
+    if RESTORES:
+        if notes(v, "other", "DELETE")["job"]["state"] != "done":
+            fail("the second app")
+        write(v, "other", "of the other")
+else:
+    other = json.loads(json.dumps(spec).replace("main-data", "other-data"))
+    other["name"] = "other"
+    for e in other["env"]:
+        if e["name"] in ("POSTGRES_DB", "MYSQL_DATABASE", "MONGO_INITDB_DATABASE"):
+            e["value"] = "second_db"
+    open(f"{TMP}/m.json", "w").write(json.dumps({"project": "e2edb", "destination": "here", "workloads": [other, {"name": "web", "image": APP, "port": 80, "host_port": 18491, "routes": [{"host": "web.example.com", "exposure": "public"}]}]}))
+    v("apply", "--plan", str(v("plan", "--file", f"{TMP}/m.json")["plan_id"]))
+if RESTORES and not SQLITE:
     for i, name in enumerate(other["secrets"]):
         v("secrets", "set", name, *v.at, "--workload", "other", input=f"otherpassword{i}x")
         secrets.append(f"otherpassword{i}x")
@@ -250,7 +330,7 @@ if RESTORES:
     write(v, "other", "of the other")
 
 v.start()
-if CRASHES:
+if CRASHES and not SQLITE:
     v.rpc("db.connect", server="here", project="e2edb", database="main", workload="web")
     v.rpc("db.connect", want=False, server="here", project="e2edb", database="main", workload="web")
     image = sh("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", APP, check=False).stdout.strip()
@@ -307,7 +387,9 @@ if CRASHES:
     write(v, "main", "big")
     big = v.backup("main")
     write(v, "main", "later")
-    keeps = KIND in ("postgres", "valkey")
+    keeps = KIND in ("sqlite", "postgres", "valkey")
+    if SQLITE:
+        hold()
     job = v.rpc("restore", snapshot=big, **v.place("main"))
     v.rpc("deploy", want=False, image=spec["image"], **v.place("main"))
     when_loading(lambda n: sh("docker", "kill", n))
@@ -316,6 +398,8 @@ if CRASHES:
     if keeps:
         if "keeps the data from before" not in result["error"] or status != "deployed":
             fail(f"{result} {status}")
+        if SQLITE:
+            let_go()
         reads(v, "main", "later", "after a restore that was killed")
         write(v, "main", "later")  # It must take writes again.
     else:
@@ -327,11 +411,20 @@ if CRASHES:
         fail("the database must count as deployed again")
     ok("a restore that dies half way loses nothing")
 
+    if SQLITE:
+        hold()
+        _, result = v.restore("main", big, "failed")
+        if "another program uses the database" not in result["error"]:
+            fail(f"a restore under another program: {result}")
     job = v.rpc("restore", snapshot=big, **v.place("main"))
     when_loading(lambda n: daemon.kill())
     daemon.wait()
     v.start()
     j, result = v.wait(job, "failed")
+    if SQLITE:
+        let_go()
+        if "all of its data from before" not in result["error"] or v.sql("SELECT status FROM placements WHERE workload = 'main'")[0][0] != "deployed":
+            fail(result)
     if keeps:
         reads(v, "main", "later", "after the daemon was killed in a restore")
         write(v, "main", "later")
@@ -344,8 +437,14 @@ if CRASHES:
         fail(f"left behind: {left}")
     ok("a daemon that was killed in a restore cleans up and says so")
 
-v.rpc("settings.set", want=False, secret=True, values=[{"name": spec["secrets"][0], "value": "x"}], **v.place("main"))
-v.rpc("deploy", want=False, image=re.sub(r":\d+\.", ":99.", spec["image"]), **v.place("main"))
+if SQLITE:
+    files = inside(v, "main", "cd /data && stat -c '%n %u:%g %a' *").split("\n")
+    if any(" 1000:1000 " not in f or "vessel" in f for f in files):
+        fail(f"files in the volume: {files}")
+    v.rpc("db.connect", want=False, server="here", project="e2edb", database="main", workload="web")
+else:
+    v.rpc("settings.set", want=False, secret=True, values=[{"name": spec["secrets"][0], "value": "x"}], **v.place("main"))
+    v.rpc("deploy", want=False, image=re.sub(r":\d+\.", ":99.", spec["image"]), **v.place("main"))
 stop.set()
 for a in seen_args:
     for s in secrets:
@@ -372,7 +471,7 @@ if CRASHES:
     r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\n{repo_password}\n")
     if big not in [b["snapshot"] for b in two("backup", "list")["backups"]]:
         fail("the second installation does not see the backups")
-    two("db", "create", KIND, "fresh", *two.at)
+    create(two, "fresh")
     two("restore", big, "--into", "fresh", *two.at)
     reads(two, "fresh", "big", "on a second installation")
     ok("a new server restores with nothing but the bucket and the password")

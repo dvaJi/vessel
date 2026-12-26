@@ -112,6 +112,11 @@ for app in "${APPS[@]}"; do
     esac
   done 3<"$TMP/steps"
   works "$app" "http://127.0.0.1:$port"
+  # The file that Vessel would back up has to be the one that the app uses.
+  for file in $(json '" ".join("/".join([w["mount_path"], w["sqlite"]]) for w in d["manifest"]["workloads"] if w.get("sqlite"))' <"$TMP/new.json"); do
+    [ "$(docker exec "vessel-$PROJECT-production-$app" head -c 15 "$file")" = "SQLite format 3" ] || fail "$app has no SQLite file at $file"
+    echo "  ok: keeps its data in $file"
+  done
 
   # Data and settings must survive a second deploy, which recreates the containers.
   grep '^vessel deploy' "$TMP/steps" | while IFS= read -r step; do bash -c "$step" >"$TMP/again.json" || fail "second deploy: $(cat "$TMP/again.json")"; done

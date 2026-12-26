@@ -211,7 +211,7 @@ priv fn settle(compose_path: str, service: str, run: (vessel.exec.RunSpec) -> ve
 }
 
 /// Checks a release that was just started. Returns (what is wrong or "", line for the job output).
-priv fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Clock } {
+pub fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Clock } {
     let beside: bool = rel.listen_port > 0i64
     if spec.database.len() > 0u64 {
         return match vessel.deploy.wait_up(vessel.db.ping(rel.compose_path.clone(), spec.clone()), vessel.deploy.READINESS_ATTEMPTS, vessel.db.START_SECONDS, run) {

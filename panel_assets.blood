@@ -298,13 +298,13 @@ const pages = {
     const mine = routes.routes.filter((r) => r.workload === workload && r.environment === environment);
     const stale = vars.redeploy_needed.find((r) => r.workload === workload);
     const settings = vars.settings.filter((s) => !s.workload || s.workload === workload);
-    const kind = info.spec.database, git = info.spec.git && info.spec.git.repo ? info.spec.git : null;
+    const kind = info.spec.database || (info.spec.sqlite ? 'sqlite' : ''), git = info.spec.git && info.spec.git.repo ? info.spec.git : null;
     const built = git ? await builds(a, git) : null;
     const b = kind ? await backups(a, kind) : null;
     const releases = [...h.releases].sort((x, y) => y.id - x.id);
     return [
       top(workload, [kind ? KINDS[kind] + ' · ' : '', project, ' · ', server, ' ', tag(environment)],
-        kind && changes && active ? button('Connect an app', () => connect(a)) : null,
+        info.spec.database && changes && active ? button('Connect an app', () => connect(a)) : null,
         changes && active ? button('Restart', () => restart(a)) : null,
         !changes ? null : git ? button(active ? 'Build and deploy' : 'First build', () => build(a, git), 'main') : button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main')),
       stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.'), changes && git && active ? [' ', button('Deploy the same build', () => deploy(a, active.image))] : null) : null,
@@ -454,7 +454,7 @@ const pages = {
 
 // ---- databases
 
-const KINDS = { postgres: 'PostgreSQL', mysql: 'MySQL', mongodb: 'MongoDB', valkey: 'Valkey (Redis)' };
+const KINDS = { postgres: 'PostgreSQL', mysql: 'MySQL', mongodb: 'MongoDB', valkey: 'Valkey (Redis)', sqlite: 'SQLite' };
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const every = (x) => (x.every === '6h' ? 'every 6 hours' : x.every === 'weekly' ? DAYS[x.weekday] + 's' : 'daily') + ' at ' + String(x.every === '6h' ? x.hour % 6 : x.hour).padStart(2, '0') + ':00 UTC';
 const random = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -469,7 +469,7 @@ const afterwards = (heading, body) => addEventListener('hashchange', () => told(
 
 function newDatabase() {
   const kids = [
-    el('div', { className: 'pair' }, field('kind', 'Kind', { tag: 'select', options: Object.entries(KINDS) }), field('server', 'Server', { tag: 'select', options: me.servers.map((s) => [s.name, s.name]) }),
+    el('div', { className: 'pair' }, field('kind', 'Kind', { tag: 'select', options: Object.entries(KINDS).filter(([k]) => k !== 'sqlite') }), field('server', 'Server', { tag: 'select', options: me.servers.map((s) => [s.name, s.name]) }),
       field('project', 'Project', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }, 'The one of the apps that use it.'), field('environment', 'Environment', { value: PROD, className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }),
       field('name', 'Name', { className: 'code', required: true, maxLength: 40, pattern: '[a-z0-9][a-z0-9\\-]*', placeholder: 'db' }, 'Also its host name.'), field('memory', 'Memory limit', { className: 'code', placeholder: '512m' }, 'Optional.')),
     p('muted', 'The server makes the password and keeps it encrypted. You give it to an app with “Connect an app”.'),
@@ -488,7 +488,7 @@ async function connect(a) {
   try {
     const [all, d] = await Promise.all([call(a.on, 'placements.list'), call(a.on, 'db.list')]);
     const near = (x) => x.server === a.alias && x.project === a.project && x.environment === a.environment;
-    const apps = all.placements.filter((x) => near(x) && !d.databases.some((y) => near(y) && y.workload === x.workload)).map((x) => [x.workload, x.workload]);
+    const apps = all.placements.filter((x) => near(x) && !d.databases.some((y) => near(y) && y.workload === x.workload && y.kind !== 'sqlite')).map((x) => [x.workload, x.workload]);
     if (!apps.length) return told('No app to connect', p('', 'An app reaches this database only from the project ' + a.project + ' in ' + a.environment + '. Create it there first.'));
     ask('Connect an app to ' + a.workload, [
       field('app', 'App', { tag: 'select', options: apps }),
@@ -538,10 +538,11 @@ function schedule(a, plan, ready) {
 }
 
 function restore(a, x, others) {
+  const sqlite = (x || others[0]).engine === 'sqlite';
   ask('Restore into ' + a.workload, [
     x ? p('', 'The data of ', el('strong', null, a.workload), ' is replaced by the backup made ', when(x.at), ' (' + new Date(x.at / 1e6).toLocaleString() + ').')
       : field('snapshot', 'Backup', { tag: 'select', options: others.map((y) => [y.snapshot, new Date(y.at / 1e6).toLocaleString() + ' · ' + [y.source, y.project, y.environment, y.workload].join('/')]) }),
-    p('muted', 'Vessel backs up the present data first, so that you can go back. Apps lose their connections for a moment.'),
+    p('muted', 'Vessel backs up the present data first, so that you can go back. ' + (sqlite ? 'The app stops for a moment. Only its SQLite file is replaced, not other files in its volume.' : 'Apps lose their connections for a moment.')),
     field('skip_safety', 'Skip that backup', { type: 'checkbox' }, 'Only for a database that is too broken to be backed up. The present data is lost.'),
     field('confirm', 'Type ' + a.workload + ' to replace its data', { className: 'code', required: true, pattern: a.workload.replace(/[.\-]/g, '\\$&') }),
   ], 'Replace the data', async (v) => follow(a.on, (await call(a.on, 'restore', { ...place(a), snapshot: x ? x.snapshot : v.snapshot, skip_safety: v.skip_safety }, v.confirm)).id));
@@ -712,7 +713,8 @@ function newApp(t, git) {
       field('readiness', 'Health check', { className: 'code', placeholder: '/health' }, 'A path that answers 2xx when the app is ready. Optional.'),
       field('memory', 'Memory limit', { className: 'code', placeholder: '512m' }, 'Optional.'),
       field('volume', 'Volume', { className: 'code', placeholder: 'app-data' }, 'Keeps data between releases. Optional.'),
-      field('mount_path', 'Volume appears at', { className: 'code', placeholder: '/data' })),
+      field('mount_path', 'Volume appears at', { className: 'code', placeholder: '/data' }),
+      field('sqlite', 'SQLite file in the volume', { className: 'code', placeholder: 'app.db' }, 'So that Vessel can back it up. Optional.')),
   ];
   const f = form(kids, 'Show the plan', async (v) => {
     const known = (await call(v.server, 'servers.list')).servers;
@@ -725,7 +727,7 @@ function newApp(t, git) {
     } else {
       const inside = v.exposure === 'internal';
       manifest = { version: 1, project: v.project, environment: v.environment, destination, workloads: [{
-        name: v.name, ...(git ? { git: source.read(v) } : { image: v.image.trim() }), port: Number(v.port), host_port: Number(v.host_port), readiness: v.readiness.trim(), memory: v.memory.trim(), volume: v.volume.trim(), mount_path: v.mount_path.trim(),
+        name: v.name, ...(git ? { git: source.read(v) } : { image: v.image.trim() }), port: Number(v.port), host_port: Number(v.host_port), readiness: v.readiness.trim(), memory: v.memory.trim(), volume: v.volume.trim(), mount_path: v.mount_path.trim(), sqlite: v.sqlite.trim(),
         exposure: inside ? 'internal' : '', routes: inside ? [] : [{ host: v.host.trim(), path: '/', exposure: v.exposure }],
       }] };
     }

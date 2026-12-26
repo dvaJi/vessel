@@ -8,6 +8,8 @@ pub const POSTGRES: str = "postgres"
 pub const MYSQL: str = "mysql"
 pub const MONGODB: str = "mongodb"
 pub const VALKEY: str = "valkey"
+/// Not a server: a file in the volume of an app, named by the field `sqlite`.
+pub const SQLITE: str = "sqlite"
 
 pub const POSTGRES_IMAGE: str = "docker.io/library/postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 pub const MYSQL_IMAGE: str = "docker.io/library/mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea"
@@ -84,6 +86,27 @@ pub struct Access {
 
 pub fn known(kind: str) -> bool {
     kind == vessel.db.POSTGRES || kind == vessel.db.MYSQL || kind == vessel.db.MONGODB || kind == vessel.db.VALKEY
+}
+
+/// What there is to back up in a workload: the kind of a database, `sqlite`, or "" for nothing.
+pub fn engine(w: vessel.model.WorkloadSpec) -> str {
+    if w.database.len() > 0u64 { w.database.clone() } else if w.sqlite.len() > 0u64 { vessel.db.SQLITE.clone() } else { "" }
+}
+
+/// What a manifest gets wrong about the SQLite file of an app, each to be read after its name.
+pub fn sqlite_issues(w: vessel.model.WorkloadSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.database.len() > 0u64 { out.push("cannot have both \"database\" and \"sqlite\"") }
+    if w.volume.len() == 0u64 { out.push("needs a volume for its SQLite file") }
+    if w.replicas != 1u64 { out.push("must have one replica: a SQLite file belongs to one container") }
+    let plain: bool = w.sqlite.len() <= 200u64
+    for i in 0..w.sqlite.len() {
+        let c: u8 = w.sqlite.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/') { plain = false }
+    }
+    for part in w.sqlite.split("/") { if part.len() == 0u64 || part == "." || part == ".." { plain = false } }
+    if !plain { out.push("sqlite must be the path of a file in the volume, such as data/app.db, without a leading /") }
+    out
 }
 
 /// What a manifest gets wrong about a database, each to be read after its name.
@@ -220,8 +243,10 @@ pub fn series(kind: str, image: str) -> str {
 
 /// Fails when `image` could not read what the database has stored, or when a restore is under way.
 pub fn require_deployable(w: vessel.model.WorkloadSpec, p: vessel.store.PlacementRow, image: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
-    if w.database.len() == 0u64 { return }
+    if vessel.db.engine(w.clone()).len() == 0u64 { return }
     vessel.db.require_no_restore(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())?
+    // An app may change its image as it likes; what it does to its own file is its business.
+    if w.database.len() == 0u64 { return }
     let current: str = w.image.clone()
     if p.active_release > 0i64 {
         match vessel.store.get_release(p.active_release)? { Option.Some(rel) => current = rel.image.clone(), Option.None => () }
@@ -296,6 +321,9 @@ pub fn random_hex(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fa
 /// stopped, with the passwords it has: the data files may exist by then and only open with those.
 pub fn prepare_create(req: vessel.db.CreateRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (vessel.deploy.Prepared, str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     if !vessel.policy.allowed(role.clone(), "db.create") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot create databases" } }
+    if req.kind == vessel.db.SQLITE {
+        fail vessel.err.VError.BadRequest { message: "SQLite is a file in the volume of an app, so there is nothing to create. Name the file in the app's manifest: \"sqlite\": \"app.db\"" }
+    }
     if !vessel.db.known(req.kind.clone()) { fail vessel.err.VError.BadRequest { message: "unknown database '${req.kind}'; use postgres, mysql, mongodb or valkey" } }
     if !vessel.model.valid_name(req.name.clone()) || req.name.len() > 40u64 || req.name.contains("_") {
         fail vessel.err.VError.BadRequest { message: "a database name has at most 40 lowercase letters, digits and '-'" }
@@ -415,9 +443,10 @@ pub fn list(req: vessel.db.ListRequest, role: str) -> vessel.db.DatabaseList nee
     let databases: Vec<vessel.db.DatabaseView> = []
     for p in vessel.store.list_placements(req.server.clone())? {
         let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())?
-        if w.database.len() > 0u64 {
+        let kind: str = vessel.db.engine(w.clone())
+        if kind.len() > 0u64 {
             let image: str = match vessel.store.get_release(p.active_release)? { Option.Some(r) => r.image.clone(), Option.None => w.image.clone() }
-            databases.push(DatabaseView { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), kind: w.database.clone(), image, active_release: p.active_release, status: p.status.clone() })
+            databases.push(DatabaseView { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), kind, image, active_release: p.active_release, status: p.status.clone() })
         }
     }
     DatabaseList { databases }
