@@ -1,0 +1,434 @@
+// vessel.github - the connection to GitHub: who Vessel is there, and what it asks.
+//
+// Vessel is either a GitHub App of its own, which GitHub gives short-lived tokens, or it has one token.
+// The App's key or that token is stored encrypted like every secret. Both only ever travel on standard input,
+// so no process list shows them. Nothing here needs GitHub to reach this server.
+namespace vessel.github;
+
+pub const API: str = "https://api.github.com"
+const CONNECTION: str = "github.connection"
+/// Start of the names under which short-lived tokens are kept, encrypted.
+const ACCESS: str = "github.access."
+const SECOND: i64 = 1_000_000_000i64
+/// GitHub's tokens for an App last an hour.
+const ACCESS_NS: i64 = 3_000_000_000_000i64
+const MAX_PAGES: u64 = 5u64
+
+pub const KIND_APP: str = "app"
+pub const KIND_TOKEN: str = "token"
+
+/// No Show: `sealed` is encrypted, but has no business in a message.
+@derive(std.Json, std.Eq)
+pub struct Connection {
+    /// app, token, or "" when there is no connection.
+    pub kind: str = "",
+    pub api: str = "",
+    pub app_id: str = "",
+    pub slug: str = "",
+    pub sealed: str = "",
+    pub at: i64 = 0i64,
+    pub by: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct AppRequest {
+    /// From GitHub's page for a new App; good for one use within an hour.
+    pub code: str = "",
+    /// Or an App that exists: its id and private key.
+    pub app_id: str = "",
+    pub key: str = "",
+    pub api: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct TokenRequest {
+    pub token: str,
+    pub api: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct StatusRequest {
+    /// Asks GitHub, too. The daemon answers nobody else meanwhile.
+    pub check: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Status {
+    pub kind: str,
+    pub name: str,
+    /// Page where the App gets its repositories.
+    pub install_url: str,
+    /// Accounts that installed the App; only after asking GitHub.
+    pub accounts: Vec<str>,
+    pub at: i64,
+    pub by: str,
+    /// Why GitHub does not accept the connection, or "".
+    pub error: str,
+    /// Set by the first secret of a server, like everywhere else.
+    pub new_key: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Repo {
+    pub full_name: str,
+    pub private: bool = false,
+    pub default_branch: str = "main",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RepoList {
+    pub repos: Vec<vessel.github.Repo>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RepoName {
+    pub repo: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Named {
+    pub name: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BranchList {
+    pub branches: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Commit {
+    pub id: str,
+    /// First line of its message.
+    pub message: str,
+    pub author: str,
+}
+
+@derive(std.Json)
+struct Made { id: i64, slug: str, pem: str }
+@derive(std.Json)
+struct AppInfo { id: i64, slug: str }
+@derive(std.Json)
+struct Account { login: str = "" }
+@derive(std.Json)
+struct Installation { id: i64, account: Account = Account {} }
+@derive(std.Json)
+struct Access { token: str }
+@derive(std.Json)
+struct Repositories { repositories: Vec<vessel.github.Repo> = [] }
+@derive(std.Json)
+struct Compared { status: str }
+@derive(std.Json)
+struct CommitBody { message: str = "", author: vessel.github.Named = vessel.github.Named {} }
+@derive(std.Json)
+struct CommitInfo { sha: str, commit: CommitBody = CommitBody {} }
+@derive(std.Json)
+struct Said { message: str = "" }
+
+/// Reply of GitHub. `status` 0 means that there was none, and `body` says why.
+pub struct Reply { pub status: i64, pub body: str }
+
+pub fn load() -> vessel.github.Connection needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.get_meta(vessel.github.CONNECTION.clone())?
+    if text.len() == 0u64 { return Connection {} }
+    match vessel.model.decode_json<vessel.github.Connection>(text) { Result.Ok(c) => c, Result.Err(e) => fail e }
+}
+
+priv fn require_connection() -> vessel.github.Connection needs { sql.Db } fails { vessel.err.VError } {
+    let c: vessel.github.Connection = vessel.github.load()?
+    if c.kind.len() == 0u64 { fail vessel.err.VError.Conflict { message: "this server is not connected to GitHub; use the Servers page of the panel or: vessel github connect" } }
+    c
+}
+
+/// Address for people and for git that belongs to an API address.
+pub fn web(api: str) -> str {
+    if api.len() == 0u64 || api == vessel.github.API { "https://github.com" } else { api.replace("/api/v3", "") }
+}
+
+/// GitHub itself, a GitHub Enterprise Server, or this machine for tests.
+priv fn checked_api(api: str) -> str fails { vessel.err.VError } {
+    if api.len() == 0u64 { return vessel.github.API.clone() }
+    let host: str = api.replace("https://", "").replace("/api/v3", "")
+    let real: bool = vessel.model.valid_hostname(host.clone()) && "https://${host}/api/v3" == api
+    let here: bool = api.starts_with("http://127.0.0.1:") && vessel.model.only(api.replace("http://127.0.0.1:", ""), "") && api.len() < 24u64
+    if api != vessel.github.API && !real && !here { fail vessel.err.VError.BadRequest { message: "the API address must look like https://github.example.com/api/v3" } }
+    api.clone()
+}
+
+/// What may stand in a header: visible characters without quotes and backslashes.
+pub fn plain_token(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 4096u64 { return false }
+    for i in 0..s.len() { let c: u8 = s.byte(i); if c <= ' ' || c >= 127u8 || c == '"' || c == '\\' { return false } }
+    true
+}
+
+priv fn quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+/// One request. Everything goes to curl as a config on standard input.
+pub fn request(api: str, method: str, path: str, bearer: str, headers: Vec<str>, body: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Reply {
+    let config: str = "url = \"${api}${path}\"\nrequest = \"${method}\"\nsilent\nshow-error\nmax-time = 20\nmax-filesize = 8000000\nproto = \"=${if api.starts_with("http:") { "http" } else { "https" }}\"\nuser-agent = \"vessel\"\nwrite-out = \"\\n%{http_code}\"\n"
+    if bearer.len() > 0u64 { config = "${config}header = \"Authorization: Bearer ${bearer}\"\n" }
+    for h in headers { config = "${config}header = \"${vessel.github.quoted(h.clone())}\"\n" }
+    if headers.len() == 0u64 { config = "${config}header = \"Accept: application/vnd.github+json\"\n" }
+    if body.len() > 0u64 { config = "${config}header = \"Content-Type: application/json\"\ndata = \"${vessel.github.quoted(body)}\"\n" }
+    // Repositories that were renamed answer with their new place, on the same host.
+    if method == "GET" { config = "${config}location\nmax-redirs = 3\n" }
+    let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["curl", "--disable", "--config", "-"], stdin: config, timeout_ns: 25_000_000_000u64 })
+    if !res.ok { return Reply { status: 0i64, body: if res.error.len() > 0u64 { "cannot run curl" } else { vessel.deploy.clip(res.stderr.trim(), 200u64) } } }
+    let lines: Vec<str> = res.stdout.split("\n")
+    let last: str = (lines.get_cloned(lines.len() - 1u64) ?? "").trim().clone()
+    let status: i64 = try { std.num.parse_i64(last.clone())? } catch { _ => 0i64 }
+    let cut: u64 = res.stdout.len() - (lines.get_cloned(lines.len() - 1u64) ?? "").len()
+    Reply { status, body: if cut > 0u64 { vessel.settings.slice(res.stdout.clone(), 0u64, cut - 1u64) } else { "" } }
+}
+
+/// What a reply that is no success means. `what` is what was asked for.
+priv fn trouble(r: vessel.github.Reply, what: str) -> vessel.err.VError {
+    let said: str = match vessel.model.decode_json<Said>(r.body.clone()) { Result.Ok(s) => vessel.deploy.clip(s.message.clone(), 200u64), Result.Err(_) => "" }
+    if r.status == 0i64 { return vessel.err.VError.Execution { message: "GitHub cannot be reached: ${r.body}" } }
+    if r.status == 401i64 { return vessel.err.VError.Forbidden { message: "GitHub does not accept this connection any more; connect again" } }
+    if r.status == 404i64 { return vessel.err.VError.NotFound { what: "${what} on GitHub, or the connection may not see it" } }
+    if r.status == 429i64 || (r.status == 403i64 && said.contains("rate limit")) { return vessel.err.VError.Execution { message: "GitHub takes no more requests for now (rate limit)" } }
+    vessel.err.VError.Execution { message: "GitHub answered ${r.status} for ${what}: ${said}" }
+}
+
+priv fn parsed<T: std.Json>(r: vessel.github.Reply, what: str) -> T fails { vessel.err.VError } {
+    if r.status < 200i64 || r.status > 299i64 { fail vessel.github.trouble(r, what) }
+    match vessel.model.decode_json<T>(r.body.clone()) { Result.Ok(v) => v, Result.Err(_) => fail vessel.err.VError.Execution { message: "GitHub sent something unexpected for ${what}" } }
+}
+
+priv fn url64(s: str) -> str { s.replace("+", "-").replace("/", "_").replace("=", "") }
+
+/// The App's own identity for the next minutes. The key goes to openssl on standard input.
+pub fn jwt(app_id: str, key: str, now: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let head: str = std.enc.base64_str(std.bytes.of_str(r#"{"alg":"RS256","typ":"JWT"}"#), std.enc.Base64.UrlNoPad)
+    let seconds: i64 = now / vessel.github.SECOND
+    // GitHub's advice: begin a minute ago, because clocks differ.
+    let claims: str = std.enc.base64_str(std.bytes.of_str("{\"iat\":${seconds - 60i64},\"exp\":${seconds + 480i64},\"iss\":\"${app_id}\"}"), std.enc.Base64.UrlNoPad)
+    let text: str = "${head}.${claims}"
+    let res: vessel.exec.RunResult = run(vessel.exec.RunSpec {
+        argv: ["sh", "-c", "exec 3<&0; printf %s \"$1\" | openssl dgst -sha256 -sign /dev/fd/3 -binary | openssl base64 -A", "sh", text.clone()],
+        stdin: key.clone(), timeout_ns: 10_000_000_000u64,
+    })
+    let signature: str = vessel.github.url64(res.stdout.trim().clone())
+    if !res.ok || signature.len() < 300u64 { fail vessel.err.VError.Execution { message: "cannot sign with the App's private key; is openssl installed, and is this the key that GitHub gave?" } }
+    "${text}.${signature}"
+}
+
+priv fn unseal(c: vessel.github.Connection, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    vessel.settings.unlock([vessel.settings.NamedValue { name: "the GitHub connection", value: c.sealed.clone() }], run)?[0].value.clone()
+}
+
+priv fn own_jwt(c: vessel.github.Connection, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.github.jwt(c.app_id.clone(), vessel.github.unseal(c, run)?, vessel.store.now_ns(), run)?
+}
+
+/// A token for one installation that can only read code.
+priv fn installation_token(c: vessel.github.Connection, id: i64, jwt: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let r = vessel.github.request(c.api.clone(), "POST", "/app/installations/${id}/access_tokens", jwt, [], "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}", run)
+    let token: str = vessel.github.parsed<Access>(r, "a token for the App")?.token.clone()
+    if !vessel.github.plain_token(token.clone()) { fail vessel.err.VError.Execution { message: "GitHub sent a token that cannot be used" } }
+    token
+}
+
+priv fn access_key(repo: str) -> str { "${vessel.github.ACCESS}${vessel.model.ascii_lower(repo.split("/").get_cloned(0u64) ?? "")}" }
+
+/// A token that can read `repo`. One of an App is kept for the account for most of its hour.
+pub fn token_for(repo: str, fresh: bool, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let c: vessel.github.Connection = vessel.github.require_connection()?
+    if c.kind == vessel.github.KIND_TOKEN { return vessel.github.unseal(c, run)? }
+    let key: str = vessel.github.access_key(repo.clone())
+    let now: i64 = vessel.store.now_ns()
+    let kept: Vec<str> = vessel.store.get_meta(key.clone())?.split("|")
+    let until: i64 = try { std.num.parse_i64(kept.get_cloned(0u64) ?? "")? } catch { _ => 0i64 }
+    if !fresh && until > now && kept.len() == 2u64 {
+        return vessel.settings.unlock([vessel.settings.NamedValue { name: "GitHub's token", value: kept[1].clone() }], run)?[0].value.clone()
+    }
+    let jwt: str = vessel.github.own_jwt(c.clone(), run)?
+    let r = vessel.github.request(c.api.clone(), "GET", "/repos/${repo}/installation", jwt.clone(), [], "", run)
+    if r.status == 404i64 { fail vessel.err.VError.NotFound { what: "'${repo}' among the repositories of the App; give it access at ${vessel.github.web(c.api.clone())}/apps/${c.slug}/installations/new" } }
+    let id: i64 = vessel.github.parsed<Installation>(r, repo)?.id
+    let token: str = vessel.github.installation_token(c, id, jwt, run)?
+    let sealed: str = vessel.settings.encrypt(vessel.store.get_meta(vessel.settings.RECIPIENT.clone())?, token.clone(), run)?
+    vessel.store.set_meta(key, "${now + vessel.github.ACCESS_NS}|${sealed}")?
+    token
+}
+
+/// Asks about a repository. A kept token may be older than the App's access to it, so a refusal is asked
+/// again with a new one.
+priv fn ask(repo: str, path: str, headers: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Reply needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let c: vessel.github.Connection = vessel.github.require_connection()?
+    let r = vessel.github.request(c.api.clone(), "GET", path.clone(), vessel.github.token_for(repo.clone(), false, run)?, headers.clone(), "", run)
+    if c.kind == vessel.github.KIND_APP && (r.status == 401i64 || r.status == 404i64) {
+        return vessel.github.request(c.api.clone(), "GET", path, vessel.github.token_for(repo, true, run)?, headers, "", run)
+    }
+    r
+}
+
+pub fn is_commit(s: str) -> bool {
+    if s.len() != 40u64 { return false }
+    for i in 0..s.len() { let c: u8 = s.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// Newest commit of a branch. With `known`, GitHub does not count the request while nothing has changed.
+pub fn head(repo: str, branch: str, known: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let headers: Vec<str> = ["Accept: application/vnd.github.sha"]
+    if known.len() > 0u64 { headers.push("If-None-Match: \"${known}\"") }
+    let r = vessel.github.ask(repo.clone(), "/repos/${repo}/commits/heads/${branch}", headers, run)?
+    if r.status == 304i64 && known.len() > 0u64 { return known.clone() }
+    // 422 is GitHub's word for a branch that does not exist.
+    if r.status == 422i64 { fail vessel.err.VError.NotFound { what: "the branch '${branch}' of '${repo}'" } }
+    let id: str = r.body.trim().clone()
+    if r.status != 200i64 { fail vessel.github.trouble(r, "'${repo}'") }
+    if !vessel.github.is_commit(id.clone()) { fail vessel.err.VError.Execution { message: "GitHub sent no commit for '${repo}'" } }
+    id
+}
+
+pub fn commit(repo: str, id: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Commit needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let r = vessel.github.ask(repo.clone(), "/repos/${repo}/commits/${id}?per_page=1", [], run)?
+    if r.status == 422i64 { fail vessel.err.VError.NotFound { what: "the commit '${id}' of '${repo}'" } }
+    let info = vessel.github.parsed<CommitInfo>(r, "the commit '${id}'")?
+    if !vessel.github.is_commit(info.sha.clone()) { fail vessel.err.VError.Execution { message: "GitHub sent no commit for '${id}'" } }
+    Commit { id: info.sha.clone(), message: vessel.deploy.clip(info.commit.message.split("\n").get_cloned(0u64) ?? "", 200u64), author: vessel.deploy.clip(info.commit.author.name.clone(), 100u64) }
+}
+
+/// Whether `id` is part of a branch whose newest commit is `head`. It has to be asked: GitHub also hands out
+/// the commits of every fork under the name of the original repository.
+pub fn contains(repo: str, head: str, id: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if head == id { return true }
+    let r = vessel.github.ask(repo.clone(), "/repos/${repo}/compare/${id}...${head}?per_page=1", [], run)?
+    let status: str = vessel.github.parsed<Compared>(r, "the commit '${id}'")?.status.clone()
+    status == "ahead" || status == "identical"
+}
+
+priv fn require_admin(role: str) fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "github.connect") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot manage the connection to GitHub" } }
+}
+
+/// Repositories that an app can be built from.
+pub fn repos(role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.RepoList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.github.require_admin(role)?
+    let c: vessel.github.Connection = vessel.github.require_connection()?
+    let out: Vec<vessel.github.Repo> = []
+    if c.kind == vessel.github.KIND_TOKEN {
+        let token: str = vessel.github.unseal(c.clone(), run)?
+        for page in 1u64..(vessel.github.MAX_PAGES + 1u64) {
+            let r = vessel.github.request(c.api.clone(), "GET", "/user/repos?per_page=100&sort=pushed&page=${page}", token.clone(), [], "", run)
+            let some: Vec<vessel.github.Repo> = vessel.github.parsed<Vec<vessel.github.Repo>>(r, "the repositories")?
+            for x in some { out.push(x.clone()) }
+            if some.len() < 100u64 { break }
+        }
+        return RepoList { repos: out }
+    }
+    let jwt: str = vessel.github.own_jwt(c.clone(), run)?
+    for i in vessel.github.parsed<Vec<Installation>>(vessel.github.request(c.api.clone(), "GET", "/app/installations?per_page=100", jwt.clone(), [], "", run), "the App's installations")? {
+        let token: str = vessel.github.installation_token(c.clone(), i.id, jwt.clone(), run)?
+        for page in 1u64..(vessel.github.MAX_PAGES + 1u64) {
+            let r = vessel.github.request(c.api.clone(), "GET", "/installation/repositories?per_page=100&page=${page}", token.clone(), [], "", run)
+            let some: Vec<vessel.github.Repo> = vessel.github.parsed<Repositories>(r, "the repositories")?.repositories.clone()
+            for x in some { out.push(x.clone()) }
+            if some.len() < 100u64 { break }
+        }
+    }
+    RepoList { repos: out }
+}
+
+pub fn branches(q: vessel.github.RepoName, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.BranchList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.github.require_admin(role)?
+    if !vessel.model.valid_repo(q.repo.clone()) { fail vessel.err.VError.BadRequest { message: "a repository is OWNER/NAME" } }
+    let out: Vec<str> = []
+    for b in vessel.github.parsed<Vec<vessel.github.Named>>(vessel.github.ask(q.repo.clone(), "/repos/${q.repo}/branches?per_page=100", [], run)?, "'${q.repo}'")? { out.push(b.name.clone()) }
+    BranchList { branches: out }
+}
+
+priv fn forget_access() needs { sql.Db } fails { vessel.err.VError } {
+    try { let _ = sql.exec("DELETE FROM meta WHERE key LIKE 'github.access.%'", [])? } catch { e => fail vessel.err.VError.Storage { message: std.text.show(e) } }
+}
+
+priv fn store_connection(c: vessel.github.Connection, secret: str, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let (public, new_key) = vessel.settings.recipient(state_dir, run)?
+    let next: vessel.github.Connection = c.clone()
+    next.sealed = vessel.settings.encrypt(public, secret, run)?
+    next.at = vessel.store.now_ns()
+    next.by = principal.clone()
+    vessel.store.set_meta(vessel.github.CONNECTION.clone(), std.json.encode(next.clone()))?
+    vessel.github.forget_access()?
+    vessel.store.insert_event(next.at, principal, role, "github.connect", "github", "ok", if next.kind == vessel.github.KIND_APP { "app ${next.slug}" } else { "token" })?
+    new_key
+}
+
+/// Becomes the App that `code` stands for, or one that exists already.
+pub fn connect_app(req: vessel.github.AppRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Status needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.github.require_admin(role.clone())?
+    let api: str = vessel.github.checked_api(req.api.clone())?
+    let c = Connection { kind: vessel.github.KIND_APP.clone(), api: api.clone() }
+    let key: str = ""
+    // The code works once, so whatever could go wrong here has to go wrong before it is used.
+    let _ = vessel.settings.recipient(state_dir.clone(), run)?
+    if req.code.len() > 0u64 {
+        if req.code.len() > 200u64 || !vessel.model.only(req.code.clone(), "-_") { fail vessel.err.VError.BadRequest { message: "this is not a code from GitHub" } }
+        let made = vessel.github.parsed<Made>(vessel.github.request(api, "POST", "/app-manifests/${req.code}/conversions", "", [], "", run), "the new App")?
+        c.app_id = "${made.id}"
+        c.slug = made.slug.clone()
+        key = made.pem.clone()
+    } else {
+        if req.app_id.len() == 0u64 || !vessel.model.only(req.app_id.clone(), "") || !req.key.contains("PRIVATE KEY") { fail vessel.err.VError.BadRequest { message: "an App needs its id and its private key" } }
+        c.app_id = req.app_id.clone()
+        key = req.key.clone()
+        let jwt: str = vessel.github.jwt(c.app_id.clone(), key.clone(), vessel.store.now_ns(), run)?
+        c.slug = vessel.github.parsed<AppInfo>(vessel.github.request(api, "GET", "/app", jwt, [], "", run), "the App")?.slug.clone()
+    }
+    if c.slug.len() == 0u64 || !vessel.model.only(c.slug.clone(), "-_") { fail vessel.err.VError.Execution { message: "GitHub sent no name for the App" } }
+    let new_key: str = vessel.github.store_connection(c, key, principal, role.clone(), state_dir, run)?
+    let out = vessel.github.status(StatusRequest { check: true }, role, run)?
+    out.new_key = new_key
+    out
+}
+
+pub fn connect_token(req: vessel.github.TokenRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Status needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.github.require_admin(role.clone())?
+    let api: str = vessel.github.checked_api(req.api.clone())?
+    let token: str = req.token.trim().clone()
+    if !vessel.github.plain_token(token.clone()) { fail vessel.err.VError.BadRequest { message: "this is not a token from GitHub" } }
+    let r = vessel.github.request(api.clone(), "GET", "/rate_limit", token.clone(), [], "", run)
+    if r.status == 401i64 { fail vessel.err.VError.BadRequest { message: "GitHub does not know this token" } }
+    if r.status != 200i64 { fail vessel.github.trouble(r, "the token") }
+    let new_key: str = vessel.github.store_connection(Connection { kind: vessel.github.KIND_TOKEN.clone(), api }, token, principal, role.clone(), state_dir, run)?
+    let out = vessel.github.status(StatusRequest { check: true }, role, run)?
+    out.new_key = new_key
+    out
+}
+
+/// Forgets the connection. The App or token still exists at GitHub.
+pub fn disconnect(principal: str, role: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.github.require_admin(role.clone())?
+    vessel.store.set_meta(vessel.github.CONNECTION.clone(), "")?
+    vessel.github.forget_access()?
+    vessel.store.insert_event(vessel.store.now_ns(), principal, role, "github.disconnect", "github", "ok", "")?
+}
+
+/// The connection as it is stored, and with `check` whether GitHub still accepts it.
+pub fn status(q: vessel.github.StatusRequest, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Status needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "github.status") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read the connection to GitHub" } }
+    let c: vessel.github.Connection = vessel.github.load()?
+    let out = Status { kind: c.kind.clone(), name: c.slug.clone(), install_url: "", accounts: [], at: c.at, by: c.by.clone(), error: "" }
+    if c.kind == vessel.github.KIND_APP { out.install_url = "${vessel.github.web(c.api.clone())}/apps/${c.slug}/installations/new" }
+    if !q.check || c.kind.len() == 0u64 { return out }
+    if c.kind == vessel.github.KIND_TOKEN {
+        let why: str = try {
+            let r = vessel.github.request(c.api.clone(), "GET", "/rate_limit", vessel.github.unseal(c.clone(), run)?, [], "", run)
+            if r.status == 200i64 { "" } else { vessel.err.detail(vessel.github.trouble(r, "the token")).message.clone() }
+        } catch { e => vessel.err.detail(e).message.clone() }
+        out.error = why
+        return out
+    }
+    let listed: Result<Vec<Installation>, vessel.err.VError> = try {
+        let jwt: str = vessel.github.own_jwt(c.clone(), run)?
+        Result.Ok(vessel.github.parsed<Vec<Installation>>(vessel.github.request(c.api.clone(), "GET", "/app/installations?per_page=100", jwt, [], "", run), "the App's installations")?)
+    } catch { e => Result.Err(e) }
+    match listed {
+        Result.Ok(all) => { for i in all { out.accounts.push(i.account.login.clone()) } }
+        Result.Err(e) => out.error = vessel.err.detail(e.clone()).message,
+    }
+    out
+}

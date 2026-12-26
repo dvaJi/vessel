@@ -7,6 +7,9 @@ pub const EXPOSURE_PUBLIC: str = "public"
 
 pub const UPDATE_RECREATE: str = "recreate"
 
+pub const BUILDER_DOCKERFILE: str = "dockerfile"
+pub const BUILDER_RAILPACK: str = "railpack"
+
 pub const ARCH_AMD64: str = "amd64"
 pub const ARCH_ARM64: str = "arm64"
 
@@ -27,10 +30,27 @@ pub struct EnvVar {
     pub value: str = "",
 }
 
+/// Where an app is built from. `repo` "" means that it is not built here and runs `image`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct GitSource {
+    /// OWNER/NAME on GitHub.
+    pub repo: str = "",
+    pub branch: str = "main",
+    /// Directory of the app in the repository; "" is all of it.
+    pub path: str = "",
+    /// Path of the Dockerfile below `path`; "" is `Dockerfile`.
+    pub dockerfile: str = "",
+    /// dockerfile or railpack; "" takes the Dockerfile if there is one.
+    pub builder: str = "",
+    /// Builds and deploys each new commit of the branch, after the first build was asked for.
+    pub auto: bool = false,
+}
+
 @derive(std.Json, std.Eq, std.Show)
 pub struct WorkloadSpec {
     pub name: str,
-    pub image: str,
+    /// Left out when the app is built from `git`.
+    pub image: str = "",
     pub port: u64 = 0,
     pub host_port: u64 = 0,
     pub readiness: str = "",
@@ -53,6 +73,7 @@ pub struct WorkloadSpec {
     /// Kind of database this workload is: postgres, mysql, mongodb or valkey. Vessel then waits until it
     /// answers, refuses images that cannot read its data, and can back it up.
     pub database: str = "",
+    pub git: GitSource = GitSource {},
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -183,6 +204,51 @@ pub fn valid_volume_name(s: str) -> bool {
         }
     }
     true
+}
+
+/// Letters, digits and `extra`.
+pub fn only(s: str, extra: str) -> bool {
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let more: bool = false
+        for j in 0..extra.len() { if extra.byte(j) == c { more = true } }
+        if !plain && !more { return false }
+    }
+    true
+}
+
+/// OWNER/NAME.
+pub fn valid_repo(s: str) -> bool {
+    let parts: Vec<str> = s.split("/")
+    if parts.len() != 2u64 || s.len() > 140u64 || !vessel.model.only(s, "-_./") { return false }
+    for p in parts { if p.len() == 0u64 || p == "." || p == ".." || p.starts_with("-") { return false } }
+    true
+}
+
+pub fn valid_branch(s: str) -> bool {
+    s.len() > 0u64 && s.len() <= 200u64 && vessel.model.only(s, "-_./+") && !s.contains("..") && !s.contains("//") && !s.starts_with("-") && !s.starts_with("/") && !s.ends_with("/") && !s.ends_with(".lock")
+}
+
+/// A path below the repository, or "" for all of it.
+pub fn valid_repo_path(s: str) -> bool {
+    if s.len() == 0u64 { return true }
+    if s.len() > 200u64 || !vessel.model.only(s, "-_./+@ ") { return false }
+    for p in s.split("/") { if p.len() == 0u64 || p == "." || p == ".." || p.starts_with("-") { return false } }
+    true
+}
+
+priv fn git_issues(w: WorkloadSpec) -> Vec<str> {
+    let issues: Vec<str> = []
+    if w.image.len() > 0u64 { issues.push("has both an image and \"git\"; leave the image out") }
+    if w.database.len() > 0u64 { issues.push("is a database, which cannot be built from \"git\"") }
+    if !vessel.model.valid_repo(w.git.repo.clone()) { issues.push("git.repo must be OWNER/NAME on GitHub") }
+    if !vessel.model.valid_branch(w.git.branch.clone()) { issues.push("git.branch is not a branch name") }
+    if !vessel.model.valid_repo_path(w.git.path.clone()) { issues.push("git.path must be a directory in the repository, without a leading / or ..") }
+    if !vessel.model.valid_repo_path(w.git.dockerfile.clone()) { issues.push("git.dockerfile must be a file below git.path, without a leading / or ..") }
+    if w.git.builder != "" && w.git.builder != vessel.model.BUILDER_DOCKERFILE && w.git.builder != vessel.model.BUILDER_RAILPACK { issues.push("git.builder must be dockerfile, railpack or left out") }
+    if w.git.builder == vessel.model.BUILDER_RAILPACK && w.git.dockerfile.len() > 0u64 { issues.push("git.dockerfile makes no sense with the builder railpack") }
+    issues
 }
 
 pub fn valid_hostname(h: str) -> bool {
@@ -316,7 +382,9 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
         } else {
             names.push(wname.clone())
         }
-        if wimage.len() == 0u64 { issues.push("workload '${wname}' needs an image") }
+        if w.git.repo.len() > 0u64 {
+            for issue in vessel.model.git_issues(w.clone()) { issues.push("workload '${wname}' ${issue}") }
+        } else if wimage.len() == 0u64 { issues.push("workload '${wname}' needs an image, or \"git\" to be built from") }
         if w.update != "" && w.update != UPDATE_RECREATE {
             issues.push("workload '${wname}' update must be 'recreate' or left out")
         }

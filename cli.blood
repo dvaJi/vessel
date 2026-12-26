@@ -64,6 +64,14 @@ pub struct Args {
     pub weekday: str = "",
     pub keep: str = "",
     pub into: str = "",
+    pub commit: str = "",
+    pub app_id: str = "",
+    pub api: str = "",
+    pub cpus: str = "",
+    pub minutes: str = "",
+    pub cache: str = "",
+    pub no_cache: bool = false,
+    pub build: bool = false,
     pub replace: bool = false,
     pub skip_safety: bool = false,
     pub dry_run: bool = false,
@@ -109,6 +117,14 @@ Commands:
   routes list [--server ALIAS] [--project NAME]
   deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV] [--project NAME]
          [--idempotency-key KEY] [--request-id ID] [--state-dir DIR]
+  build WORKLOAD --server ALIAS [--env ENV] [--project NAME] [--commit SHA] [--no-cache]
+        [--idempotency-key KEY]       (builds an app from its GitHub repository and deploys it)
+  builds list WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+  builds log JOB_ID
+  builds auto WORKLOAD on|off --server ALIAS [--env ENV] [--project NAME]   (build every new commit)
+  builds limits [--memory 2g] [--cpus N] [--minutes 45] [--cache 10g]
+  github connect [--app-id ID] [--api URL]   (standard input: a token, or the private key of the App)
+  github status | github disconnect | github repos | github branches OWNER/NAME
   rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME]
            [--dry-run] [--idempotency-key KEY]
   job get JOB_ID
@@ -124,6 +140,7 @@ Commands:
   secrets set NAME ...                 (reads the value from standard input)
   secrets import --file FILE|- ...
   vars unset NAME... | secrets unset NAME... [--workload NAME]
+  vars|secrets set|import|unset ... --workload NAME --build   (for building the app, not for running it)
   db create postgres|mysql|mongodb|valkey NAME --server ALIAS --project NAME [--env ENV] [--memory 512m]
   db connect NAME --to WORKLOAD --server ALIAS --project NAME [--env ENV] [--as DATABASE_URL] [--replace]
   db list [--server ALIAS]
@@ -151,7 +168,7 @@ Defaults: --db .vessel/vessel.db, --inventory vessel-inventory.json,
           --port 7780 (ui) or 7781 (panel), --dir .vessel/panel.
 
 All local commands print JSON on stdout. Errors print {"ok":false,"error":{...}} and exit 2.
-A failed deploy/rollback prints its job JSON and exits 1.
+A failed build/deploy/rollback prints its job JSON and exits 1.
 "#
 }
 
@@ -193,7 +210,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" {
+        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -244,12 +261,24 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--weekday" { args.weekday = v }
             else if t == "--keep" { args.keep = v }
             else if t == "--into" { args.into = v }
+            else if t == "--commit" { args.commit = v }
+            else if t == "--app-id" { args.app_id = v }
+            else if t == "--api" { args.api = v }
+            else if t == "--cpus" { args.cpus = v }
+            else if t == "--minutes" { args.minutes = v }
+            else if t == "--cache" { args.cache = v }
             i = i + 2u64
         } else if t == "--dry-run" {
             args.dry_run = true
             i = i + 1u64
         } else if t == "--replace" {
             args.replace = true
+            i = i + 1u64
+        } else if t == "--no-cache" {
+            args.no_cache = true
+            i = i + 1u64
+        } else if t == "--build" {
+            args.build = true
             i = i + 1u64
         } else if t == "--no-safety-backup" {
             args.skip_safety = true
@@ -558,6 +587,9 @@ priv fn handle_principal(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.St
         if name == vessel.backup.SCHEDULER {
             fail vessel.err.VError.BadRequest { message: "principal name '${name}' is reserved for scheduled backups" }
         }
+        if name == vessel.build.WATCHER {
+            fail vessel.err.VError.BadRequest { message: "principal name '${name}' is reserved for builds of new commits" }
+        }
         if name.starts_with("panel/") {
             fail vessel.err.VError.BadRequest { message: "principal names cannot start with 'panel/'; those are the people of the web panel" }
         }
@@ -616,7 +648,7 @@ priv fn handle_settings(args: vessel.cli.Args, secret: bool) -> u8 needs { sql.D
     let words: Vec<str> = []
     for i in 2u64..args.words.len() { words.push(args.words[i].clone()) }
     if sub == "unset" {
-        let req = vessel.settings.UnsetRequest { server: args.server.clone(), project: args.project.clone(), environment, workload: args.workload.clone(), names: words }
+        let req = vessel.settings.UnsetRequest { server: args.server.clone(), project: args.project.clone(), environment, workload: args.workload.clone(), build: args.build, names: words }
         let _ = vessel.cli.output(vessel.settings.unset(req, vessel.deploy.LOCAL_PRINCIPAL.clone(), "administrator")?)
         return 0u8
     }
@@ -642,7 +674,7 @@ priv fn handle_settings(args: vessel.cli.Args, secret: bool) -> u8 needs { sql.D
     } else {
         fail vessel.err.VError.BadRequest { message: "unknown subcommand '${sub}'" }
     }
-    let req = vessel.settings.SetRequest { server: args.server.clone(), project: args.project.clone(), environment, workload: args.workload.clone(), secret, values, dotenv }
+    let req = vessel.settings.SetRequest { server: args.server.clone(), project: args.project.clone(), environment, workload: args.workload.clone(), build: args.build, secret, values, dotenv }
     let res = vessel.settings.set(req, vessel.deploy.LOCAL_PRINCIPAL.clone(), "administrator", vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run(spec) })?
     let _ = vessel.cli.output(res)
     0u8
@@ -745,6 +777,99 @@ priv fn handle_backup(args: vessel.cli.Args, restore: bool) -> u8 needs { sql.Db
     fail vessel.err.VError.BadRequest { message: "usage: vessel backup target|schedule|run|list" }
 }
 
+/// What `vessel build` did: the build, and the deploy of what it made.
+@derive(std.Json)
+struct Built { build: vessel.store.JobRow, deploy: Option<vessel.store.JobRow> }
+
+priv fn handle_build(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { vessel.err.VError } {
+    let workload: str = args.words.get_cloned(1u64) ?? ""
+    if workload.len() == 0u64 || args.words.len() > 2u64 || args.server.len() == 0u64 {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel build WORKLOAD --server S [--env E] [--project P] [--commit SHA]" }
+    }
+    let base: Vec<str> = vessel.exec.base_env()
+    let req = vessel.build.BuildRequest { server: args.server.clone(), project: args.project.clone(), environment: vessel.cli.env_or_production(args.clone()), workload, commit: args.commit.clone(), no_cache: args.no_cache, idempotency_key: args.idempotency_key.clone() }
+    let prepared = vessel.build.prepare(req, vessel.deploy.LOCAL_PRINCIPAL.clone(), "administrator", vessel.cli.state_dir_of(args.clone()))?
+    let deploy: Option<vessel.store.JobRow> = Option.None
+    match prepared.work.clone() {
+        Option.Some(work) => {
+            match vessel.build.execute(work, { spec => vessel.exec.live_run_in(base, spec) })? {
+                Option.Some(next) => {
+                    vessel.deploy.execute(next.clone(), { spec => vessel.exec.live_run_in(base, spec) })?
+                    deploy = Option.Some(vessel.deploy.require_job(next.job_id)?)
+                }
+                Option.None => (),
+            }
+        }
+        Option.None => (),
+    }
+    let build: vessel.store.JobRow = vessel.deploy.require_job(prepared.job.id)?
+    let bad: bool = build.state == "failed" || match deploy { Option.Some(d) => d.state == "failed", Option.None => false }
+    let _ = vessel.cli.output(Built { build, deploy })
+    if bad { 1u8 } else { 0u8 }
+}
+
+priv fn handle_builds(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let name: str = args.words.get_cloned(2u64) ?? ""
+    if sub == "log" {
+        let id: i64 = vessel.cli.parse_i64_arg(name, "job id")?
+        let _ = vessel.cli.output(vessel.build.log(vessel.build.LogRequest { job: id }, "administrator", vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run(spec) })?)
+        return 0u8
+    }
+    if sub == "limits" {
+        let l: vessel.build.Limits = vessel.build.limits()?
+        if args.memory.len() > 0u64 { l.memory = args.memory.clone() }
+        if args.cpus.len() > 0u64 { l.cpus = vessel.cli.parse_i64_arg(args.cpus.clone(), "--cpus")? }
+        if args.minutes.len() > 0u64 { l.minutes = vessel.cli.parse_i64_arg(args.minutes.clone(), "--minutes")? }
+        if args.cache.len() > 0u64 { l.cache = args.cache.clone() }
+        if l != vessel.build.limits()? { l = vessel.build.set_limits(l.clone(), vessel.deploy.LOCAL_PRINCIPAL.clone(), "administrator")? }
+        let _ = vessel.cli.output(l)
+        return 0u8
+    }
+    if name.len() == 0u64 || args.server.len() == 0u64 || !(sub == "list" || sub == "auto") {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel builds list|auto WORKLOAD --server S | log JOB_ID | limits" }
+    }
+    let environment: str = vessel.cli.env_or_production(args.clone())
+    let project: str = vessel.deploy.resolve_project(args.server.clone(), environment.clone(), name.clone(), args.project.clone())?
+    if sub == "list" {
+        let _ = vessel.cli.output(vessel.build.list(vessel.build.AppName { server: args.server.clone(), project, environment, workload: name }, "administrator")?)
+        return 0u8
+    }
+    let to: str = args.words.get_cloned(3u64) ?? ""
+    if to != "on" && to != "off" { fail vessel.err.VError.BadRequest { message: "usage: vessel builds auto WORKLOAD on|off --server S" } }
+    let _ = vessel.cli.output(vessel.build.set_auto(vessel.build.AutoRequest { server: args.server.clone(), project, environment, workload: name, auto: to == "on" }, vessel.deploy.LOCAL_PRINCIPAL.clone(), "administrator")?)
+    0u8
+}
+
+/// The token or key comes from standard input, like every secret.
+priv fn handle_github(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    if sub == "repos" {
+        let _ = vessel.cli.output(vessel.github.repos("administrator", { spec => vessel.exec.live_run(spec) })?)
+        return 0u8
+    }
+    if sub == "branches" {
+        let _ = vessel.cli.output(vessel.github.branches(vessel.github.RepoName { repo: args.words.get_cloned(2u64) ?? "" }, "administrator", { spec => vessel.exec.live_run(spec) })?)
+        return 0u8
+    }
+    let state_dir: str = vessel.cli.state_dir_of(args.clone())
+    let status: vessel.github.Status = if sub == "connect" && args.app_id.len() > 0u64 {
+        vessel.github.connect_app(vessel.github.AppRequest { app_id: args.app_id.clone(), key: vessel.cli.read_stdin()?, api: args.api.clone() }, who, "administrator", state_dir, { spec => vessel.exec.live_run(spec) })?
+    } else if sub == "connect" {
+        vessel.github.connect_token(vessel.github.TokenRequest { token: vessel.cli.read_stdin()?, api: args.api.clone() }, who, "administrator", state_dir, { spec => vessel.exec.live_run(spec) })?
+    } else if sub == "disconnect" {
+        vessel.github.disconnect(who, "administrator")?
+        vessel.github.status(vessel.github.StatusRequest {}, "administrator", { spec => vessel.exec.live_run(spec) })?
+    } else if sub == "status" {
+        vessel.github.status(vessel.github.StatusRequest { check: true }, "administrator", { spec => vessel.exec.live_run(spec) })?
+    } else {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel github connect|status|disconnect|repos|branches" }
+    }
+    let _ = vessel.cli.output(status)
+    0u8
+}
+
 priv fn handle_audit(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(1u64) ?? ""
     if sub == "list" {
@@ -781,6 +906,12 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_routes(args)?
     } else if cmd == "deploy" {
         return vessel.cli.handle_deploy(args)?
+    } else if cmd == "build" {
+        return vessel.cli.handle_build(args)?
+    } else if cmd == "builds" {
+        return vessel.cli.handle_builds(args)?
+    } else if cmd == "github" {
+        return vessel.cli.handle_github(args)?
     } else if cmd == "rollback" {
         return vessel.cli.handle_rollback(args)?
     } else if cmd == "proxy" {

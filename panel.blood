@@ -63,10 +63,10 @@ struct ServerName { name: str, local: bool }
 struct Me { name: str, role: str, servers: Vec<ServerName>, zones: Vec<str> }
 @derive(std.Json)
 struct Call { server: str = "", op: str = "", payload: str = "", confirm: str = "" }
-/// The part of a deploy, rollback or restart that decides whether it needs a confirmation. The defaults
+/// The part of a build, deploy, rollback or restart that decides whether it needs a confirmation. The defaults
 /// are the daemon's.
 @derive(std.Json)
-struct Scope { environment: str = "production", workload: str = "", dry_run: bool = false }
+struct Scope { environment: str = "production", workload: str = "", dry_run: bool = false, auto: bool = true }
 @derive(std.Json)
 struct NewDatabase { server: str = "", destination: str = "", kind: str = "", name: str = "", project: str = "", environment: str = "production", memory: str = "", confirm: str = "" }
 @derive(std.Json)
@@ -92,7 +92,7 @@ struct Page { before_id: i64 = 0i64 }
 @derive(std.Json)
 struct Events { events: Vec<vessel.panel.store.EventRow> }
 
-priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore "
+priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore build build.list build.log build.auto builder.get builder.set github.status github.app github.token github.disconnect github.repos github.branches "
 
 /// The host part of the public address, or "".
 pub fn public_host(cfg: vessel.panel.Config) -> str { cfg.public_url.replace("https://", "") }
@@ -186,7 +186,7 @@ priv fn require_server(name: str) -> vessel.panel.store.ServerRow needs { sql.Db
 priv fn ask(cfg: vessel.panel.Config, s: vessel.panel.store.ServerRow, me: vessel.panel.store.PersonRow, op: str, payload: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
     let line: str = std.json.encode(vessel.rpc.Request { id: "panel", op: op.clone(), payload: payload.clone(), actor: me.name.clone(), actor_role: me.role.clone() })
     if line.len() >= vessel.rpc.MAX_FRAME_BYTES { fail vessel.err.VError.BadRequest { message: "this is more than a server takes at once (64 KiB)" } }
-    let timeout: u64 = if op == "apply" { vessel.panel.ssh.APPLY_TIMEOUT_NS } else { vessel.panel.ssh.TIMEOUT_NS }
+    let timeout: u64 = if op == "apply" || op.starts_with("github.") { vessel.panel.ssh.APPLY_TIMEOUT_NS } else { vessel.panel.ssh.TIMEOUT_NS }
     let reply: str = vessel.panel.ssh.ask(cfg.dir.clone(), cfg.socket.clone(), s.clone(), line, timeout, run)?
     let r: vessel.rpc.Response = match vessel.model.decode_json<vessel.rpc.Response>(reply) {
         Result.Ok(r) => r,
@@ -243,9 +243,9 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
     if action == "call" {
         let c = vessel.panel.decoded<Call>(body)?
         if c.op.contains(" ") || !OPS.contains(" ${c.op} ") { fail vessel.err.VError.BadRequest { message: "the panel does not pass on '${c.op}'" } }
-        if c.op == "deploy" || c.op == "rollback" || c.op == "app.restart" {
+        if c.op == "deploy" || c.op == "rollback" || c.op == "app.restart" || c.op == "build" || c.op == "build.auto" {
             let scope = vessel.panel.decoded<Scope>(c.payload.clone())?
-            if scope.environment == "production" && !(c.op == "rollback" && scope.dry_run) && (scope.workload.len() == 0u64 || c.confirm != scope.workload) {
+            if scope.environment == "production" && !(c.op == "rollback" && scope.dry_run) && !(c.op == "build.auto" && !scope.auto) && (scope.workload.len() == 0u64 || c.confirm != scope.workload) {
                 fail vessel.err.VError.BadRequest { message: "this changes production: type the name of the app to confirm" }
             }
         }
@@ -436,7 +436,8 @@ pub layer Front: http.Exchange {
         } else {
             http.Response.text(200u16, vessel.panel.INDEX_HTML.clone()).with_content_type("text/html; charset=utf-8")
         }
-        http.Outcome.Reply(vessel.ui.guarded(page))
+        // The form that makes a GitHub App goes there. Nothing else leaves this page.
+        http.Outcome.Reply(vessel.ui.guarded_with(page, "https://github.com"))
     }
 }
 

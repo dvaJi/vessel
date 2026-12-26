@@ -138,7 +138,8 @@ def main():
 
     # The page needs no sign-in, everything else does.
     with urllib.request.urlopen(URL) as r:
-        expect("default-src 'none'" in r.headers["Content-Security-Policy"], "the page has a strict policy")
+        policy = r.headers["Content-Security-Policy"]
+        expect("default-src 'none'" in policy and policy.endswith("form-action https://github.com"), f"the page has a strict policy: {policy}")
     for action in ("me", "call", "servers", "people", "plan", "events"):
         api(action, want=401)
     api("hello", headers={"Host": "evil.example"}, want=421)
@@ -228,6 +229,18 @@ def main():
     call(dan, "here", "backup.target.set", {"server": "here", "name": "x", "bucket": "buck"}, want=403)
     expect(call(eve, "here", "backup.list") == {"backups": [], "plans": []}, "a viewer sees the list of backups")
     ok("only administrators create databases, name buckets and restore, each with the name typed")
+
+    # Builds: scripts/e2e-builds.py runs them; here it is about who may do what.
+    app = {**where, "workload": "web"}
+    call(alice, "here", "build", app, want=400)
+    call(alice, "here", "build.auto", {**app, "auto": True}, want=400)
+    expect("not built from a repository" in call(alice, "here", "build", app, confirm="web", want=400)["message"], "an app from an image is not built")
+    call(dan, "here", "build", app, confirm="web", want=403)
+    call(eve, "here", "build", {**app, "environment": "staging"}, want=403)
+    for op in ("github.repos", "github.token", "github.app", "github.disconnect", "builder.set"):
+        call(dan, "here", op, {"token": "x"}, want=403)
+    expect(call(eve, "here", "github.status")["kind"] == "", "a viewer sees whether GitHub is connected")
+    ok("builds need the same rights as deploys, and only administrators connect GitHub")
 
     # One server is down: the others still answer, at once.
     os.killpg(next(p for p in procs if "sshd" in p.args[0]).pid, signal.SIGTERM)

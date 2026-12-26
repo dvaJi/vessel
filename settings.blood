@@ -28,6 +28,8 @@ pub struct SetRequest {
     pub project: str,
     pub environment: str = "production",
     pub workload: str = "",
+    /// For building the app `workload` instead of running it.
+    pub build: bool = false,
     pub secret: bool = false,
     pub values: Vec<vessel.settings.NamedValue> = [],
     pub dotenv: str = "",
@@ -39,6 +41,7 @@ pub struct UnsetRequest {
     pub project: str,
     pub environment: str = "production",
     pub workload: str = "",
+    pub build: bool = false,
     pub names: Vec<str>,
 }
 
@@ -54,6 +57,7 @@ pub struct ListRequest {
 pub struct SettingView {
     pub name: str,
     pub workload: str,
+    pub build: bool = false,
     pub secret: bool,
     pub value: str,
     pub updated_at: i64,
@@ -221,6 +225,21 @@ priv fn require_place(server: str, project: str, environment: str, workload: str
     }
 }
 
+/// Where the values for building an app are kept, apart from those it runs with. No workload can have this
+/// name, so neither ever sees the other's.
+pub fn build_key(workload: str) -> str { "build:${workload}" }
+
+/// The key in the table for a request.
+priv fn key_of(workload: str, build: bool, names: Vec<str>) -> str fails { vessel.err.VError } {
+    if !build { return workload.clone() }
+    if workload.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "values for a build belong to one app; name it" } }
+    for n in names {
+        // These steer the builder itself: which program reads the Dockerfile, and whose cache it gets.
+        if n.starts_with("BUILDKIT_") || n == "GIT_AUTH_TOKEN" || n == "GIT_AUTH_HEADER" { fail vessel.err.VError.BadRequest { message: "'${n}' is a name that the builder uses itself" } }
+    }
+    vessel.settings.build_key(workload)
+}
+
 priv fn joined(names: Vec<str>) -> str {
     let out: str = ""
     for n in names { out = if out.len() == 0u64 { n.clone() } else { "${out}, ${n}" } }
@@ -247,6 +266,9 @@ pub fn set(req: vessel.settings.SetRequest, principal: str, role: str, state_dir
     if values.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "nothing to set" } }
     if values.len() > vessel.settings.MAX_NAMES { fail vessel.err.VError.BadRequest { message: "at most ${vessel.settings.MAX_NAMES} names at once" } }
     let rows: Vec<vessel.store.SettingRow> = vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())?
+    let given: Vec<str> = []
+    for v in values { given.push(v.name.clone()) }
+    let key: str = vessel.settings.key_of(req.workload.clone(), req.build, given)?
     let seen: Vec<str> = []
     for v in values {
         if !vessel.settings.valid_name(v.name.clone()) { fail vessel.err.VError.BadRequest { message: "name '${vessel.deploy.clip(v.name.clone(), 60u64)}' is invalid; use letters, digits and _" } }
@@ -255,13 +277,13 @@ pub fn set(req: vessel.settings.SetRequest, principal: str, role: str, state_dir
         if v.value.len() > vessel.settings.MAX_VALUE { fail vessel.err.VError.BadRequest { message: "the value of '${v.name}' is longer than ${vessel.settings.MAX_VALUE} bytes" } }
         if v.value.contains("\u{0}") { fail vessel.err.VError.BadRequest { message: "the value of '${v.name}' contains a zero byte" } }
         if req.secret && v.value.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "secret '${v.name}' is empty" } }
-        match vessel.settings.find(rows.clone(), req.workload.clone(), v.name.clone()) {
+        match vessel.settings.find(rows.clone(), key.clone(), v.name.clone()) {
             // Else a slip would put the new value in the open, in the list and in Compose files.
             Option.Some(r) => { if r.secret == 1i64 && r.deleted == 0i64 && !req.secret { fail vessel.err.VError.Conflict { message: "'${v.name}' is a secret; unset it first to make it a variable" } } }
             Option.None => (),
         }
     }
-    vessel.db.require_free_names(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), seen.clone(), rows.clone())?
+    if !req.build { vessel.db.require_free_names(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), seen.clone(), rows.clone())? }
     let new_key: str = ""
     let to: str = ""
     if req.secret {
@@ -273,14 +295,14 @@ pub fn set(req: vessel.settings.SetRequest, principal: str, role: str, state_dir
     let next: Vec<vessel.store.SettingRow> = []
     let changed: Vec<str> = []
     for v in values {
-        let same: bool = !req.secret && match vessel.settings.find(rows.clone(), req.workload.clone(), v.name.clone()) {
+        let same: bool = !req.secret && match vessel.settings.find(rows.clone(), key.clone(), v.name.clone()) {
             Option.Some(r) => r.secret == 0i64 && r.deleted == 0i64 && r.value == v.value,
             Option.None => false,
         }
         if !same {
             changed.push(v.name.clone())
             next.push(vessel.store.SettingRow {
-                workload: req.workload.clone(),
+                workload: key.clone(),
                 name: v.name.clone(),
                 secret: if req.secret { 1i64 } else { 0i64 },
                 value: if req.secret { vessel.settings.encrypt(to.clone(), v.value.clone(), run)? } else { v.value.clone() },
@@ -292,7 +314,7 @@ pub fn set(req: vessel.settings.SetRequest, principal: str, role: str, state_dir
     }
     if next.len() > 0u64 {
         vessel.store.put_settings(req.server.clone(), req.project.clone(), req.environment.clone(), next)?
-        let what: str = if req.secret { "secrets" } else { "variables" }
+        let what: str = "${if req.build { "build " } else { "" }}${if req.secret { "secrets" } else { "variables" }}"
         vessel.store.insert_event(at, principal, role, "settings.set", vessel.settings.place_text(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone()), "ok", "${what}: ${vessel.settings.joined(changed.clone())}")?
     }
     ChangeResult { changed, redeploy_needed: vessel.settings.redeploy_needed(req.server.clone(), req.project.clone(), req.environment.clone())?, new_key }
@@ -303,11 +325,12 @@ pub fn unset(req: vessel.settings.UnsetRequest, principal: str, role: str) -> ve
     vessel.settings.require_place(req.server.clone(), req.project.clone(), req.environment.clone(), "")?
     if req.names.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "nothing to unset" } }
     let rows: Vec<vessel.store.SettingRow> = vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())?
-    vessel.db.require_free_names(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), req.names.clone(), rows.clone())?
+    if !req.build { vessel.db.require_free_names(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), req.names.clone(), rows.clone())? }
+    let key: str = vessel.settings.key_of(req.workload.clone(), req.build, [])?
     let at: i64 = vessel.store.now_ns()
     let next: Vec<vessel.store.SettingRow> = []
     for name in req.names.clone() {
-        match vessel.settings.find(rows.clone(), req.workload.clone(), name.clone()) {
+        match vessel.settings.find(rows.clone(), key.clone(), name.clone()) {
             Option.Some(r) => {
                 if r.deleted == 1i64 { fail vessel.err.VError.NotFound { what: "'${name}'" } }
                 // The row stays, without its value, so that `redeploy_needed` can tell what changed.
@@ -317,7 +340,7 @@ pub fn unset(req: vessel.settings.UnsetRequest, principal: str, role: str) -> ve
         }
     }
     vessel.store.put_settings(req.server.clone(), req.project.clone(), req.environment.clone(), next)?
-    vessel.store.insert_event(at, principal, role, "settings.unset", vessel.settings.place_text(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone()), "ok", vessel.settings.joined(req.names.clone()))?
+    vessel.store.insert_event(at, principal, role, "settings.unset", vessel.settings.place_text(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone()), "ok", "${if req.build { "for builds: " } else { "" }}${vessel.settings.joined(req.names.clone())}")?
     ChangeResult { changed: req.names.clone(), redeploy_needed: vessel.settings.redeploy_needed(req.server.clone(), req.project.clone(), req.environment.clone())? }
 }
 
@@ -329,7 +352,8 @@ pub fn list(req: vessel.settings.ListRequest, role: str) -> vessel.settings.List
     let settings: Vec<vessel.settings.SettingView> = []
     for r in vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())? {
         if r.deleted == 0i64 {
-            settings.push(SettingView { name: r.name.clone(), workload: r.workload.clone(), secret: r.secret == 1i64, value: if r.secret == 1i64 { "" } else { r.value.clone() }, updated_at: r.updated_at, updated_by: r.updated_by.clone() })
+            let build: bool = r.workload.starts_with("build:")
+            settings.push(SettingView { name: r.name.clone(), workload: if build { vessel.settings.slice(r.workload.clone(), 6u64, r.workload.len()) } else { r.workload.clone() }, build, secret: r.secret == 1i64, value: if r.secret == 1i64 { "" } else { r.value.clone() }, updated_at: r.updated_at, updated_by: r.updated_by.clone() })
         }
     }
     ListResult { settings, redeploy_needed: vessel.settings.redeploy_needed(req.server.clone(), req.project.clone(), req.environment.clone())? }
@@ -343,6 +367,14 @@ pub fn effective(rows: Vec<vessel.store.SettingRow>, workload: str) -> Vec<vesse
     for r in rows {
         if r.deleted == 0i64 && r.workload.len() == 0u64 && vessel.settings.find(own.clone(), workload.clone(), r.name.clone()) is Option.None { out.push(r.clone()) }
     }
+    out
+}
+
+/// Values for building one app.
+pub fn for_build(rows: Vec<vessel.store.SettingRow>, workload: str) -> Vec<vessel.store.SettingRow> {
+    let key: str = vessel.settings.build_key(workload)
+    let out: Vec<vessel.store.SettingRow> = []
+    for r in rows { if r.deleted == 0i64 && r.workload == key { out.push(r.clone()) } }
     out
 }
 

@@ -10,6 +10,7 @@ const DOC_SUMMARIES: Record<string, string> = {
   manifest: "Inventory and manifest schemas, validation rules, generated Compose and Cloudflare provider metadata.",
   apps: "Ready-made n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates.",
   databases: "PostgreSQL, MySQL, MongoDB and Valkey: create, connect an app, encrypted backups to S3 or R2, schedules, restore, limits.",
+  builds: "Connect GitHub as an App or with a token, build with a Dockerfile or Railpack, build every commit, secrets for builds, limits.",
   "daemon-rpc": "Daemon socket lifecycle, peer-uid identity, role matrix, NDJSON protocol and every RPC op.",
   panel: "vessel panel: people who sign in, roles, several servers over SSH, Cloudflare Access and what a stolen key means.",
   ui: "vessel ui: read-only loopback web page as a daemon socket client, access checks and limits.",
@@ -100,11 +101,11 @@ Ask the human before running installers or changing a host if your harness requi
 
 ## Safe operating flow
 
-1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 4\` on master.
+1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 5\` on master.
 2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. For the Cloudflare provider, the inventory JSON also carries \`zones[].zone_id\` and \`servers[].tunnel_id\`.
 3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload. For n8n, Uptime Kuma, Umami, Grafana, Vaultwarden or Forgejo, \`vessel app new NAME --server ALIAS --host HOSTNAME --exposure public|access\` writes the manifest and prints the steps.
 4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states.
-5. Deploy: \`vessel deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV]\`. Production requires an immutable \`@sha256:\` digest. Use idempotency keys for retries.
+5. Deploy: \`vessel deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV]\`. Production requires an immutable \`@sha256:\` digest. A workload with \`git\` in its manifest has no image: use \`vessel build WORKLOAD --server ALIAS\` instead. Use idempotency keys for retries.
 6. Verify: \`vessel job get ID\`, \`vessel history WORKLOAD --server ALIAS\`, \`vessel routes list\`, \`vessel logs WORKLOAD --server ALIAS\`. Audit via RPC \`audit.list\` or local \`vessel audit list\` (administrator only).
 7. Roll back: \`vessel rollback WORKLOAD --server ALIAS --to RELEASE_ID [--dry-run]\`.
 
@@ -121,22 +122,22 @@ Request line (one per connection, maximum 64 KiB):
 Payloads are JSON-encoded strings. Response:
 
 \`\`\`json
-{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":4,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
+{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":5,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
 \`\`\`
 
-Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`db.list\`, \`db.create\`, \`db.connect\`, \`backup.list\`, \`backup.targets\`, \`backup.target.set\`, \`backup.target.remove\`, \`backup.plan\`, \`backup.run\`, \`restore\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
+Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`db.list\`, \`db.create\`, \`db.connect\`, \`backup.list\`, \`backup.targets\`, \`backup.target.set\`, \`backup.target.remove\`, \`backup.plan\`, \`backup.run\`, \`restore\`, \`build\`, \`build.list\`, \`build.log\`, \`build.auto\`, \`builder.get\`, \`builder.set\`, \`github.status\`, \`github.app\`, \`github.token\`, \`github.disconnect\`, \`github.repos\`, \`github.branches\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
 
-On master, not in ${RELEASE_TAG}: the \`db.*\`, \`backup.*\` and \`restore\` ops create databases and back them up. Also, the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
+On master, not in ${RELEASE_TAG}: the \`db.*\`, \`backup.*\` and \`restore\` ops create databases and back them up. Also, \`build\` builds an app from its GitHub repository and ends with a line \`deploy: job N\` in its output; poll that job as well. Also, the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
 
 Roles and capabilities (checked before payload decode on mutating ops):
 
 | Role | Allowed ops | Environment rule |
 | --- | --- | --- |
-| observer | status, servers.list, routes.list, job.get, logs, history, settings.list, db.list, backup.list, backup.targets | none |
-| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset, db.connect, backup.run, backup.plan | not production |
-| production_ci | reads + deploy, rollback | production requires digest; cannot plan/apply |
+| observer | status, servers.list, routes.list, job.get, logs, history, settings.list, db.list, backup.list, backup.targets, build.list, builder.get, github.status | none |
+| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset, db.connect, backup.run, backup.plan, build, build.log, build.auto | not production |
+| production_ci | reads + deploy, rollback, build | production requires a digest or a build of this server; cannot plan/apply |
 | edge_operator | reads + plan.create, apply | none |
-| administrator | everything, including audit.list, db.create, backup.target.set, backup.target.remove and restore | none |
+| administrator | everything, including audit.list, db.create, backup.target.set, backup.target.remove, restore, builder.set and the other github.* ops | none |
 | panel | only for the web panel: acts for the person it names, with that person's role | that role's |
 
 Identity comes from the Unix socket peer uid and the \`principals\` table. Payloads cannot choose a principal or role; only the web panel may name the person it asks for. A stalled connection is closed after a 10 second read deadline. Production images must contain \`@sha256:\`.

@@ -1,6 +1,6 @@
 # Manifests, inventory and generated Compose
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel uses two JSON documents plus a generated Compose file per release:
 
@@ -94,7 +94,8 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 | Field | Required | Default | Notes |
 |---|---|---|---|
 | `name` | yes | — | lowercase slug; unique within the manifest |
-| `image` | yes | — | image reference; production deploys must include `@sha256:` |
+| `image` | yes, without `git` | — | image reference; production deploys must include `@sha256:` |
+| `git` | no | — | [builds the app from a repository](#an-app-from-a-repository) instead of running an image |
 | `port` | no | `0` | container port; required (1–65535) for routed workloads |
 | `host_port` | no | `0` | loopback host port for routed workloads; defaults to `port`; effective ports must be unique among routed workloads |
 | `readiness` | no | `""` | HTTP path starting with `/`; probed on the workload's loopback port. A workload without routes but with a `port` gets a private one for this. Without `readiness` the container must stay up for 3 seconds |
@@ -111,6 +112,21 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 | `readiness_timeout` | no | `0` | seconds the app may take to answer `readiness`, up to 900; `0` keeps the default, about 5 s, or 30 s when the old release still serves |
 | `exposure` | no | `""` | optional; only `internal` (or empty) is valid for a workload without routes |
 | `routes` | no | `[]` | see below |
+
+### An app from a repository
+
+With `git`, leave `image` out. Nothing is built by `apply`; that takes [`vessel build`](builds.md#build-an-app).
+
+| Field in `git` | Required | Default | Notes |
+|---|---|---|---|
+| `repo` | yes | — | `OWNER/NAME` on GitHub |
+| `branch` | no | `"main"` | only commits of this branch are built |
+| `path` | no | `""` | directory of the app in the repository |
+| `dockerfile` | no | `""` | file below `path`; empty means `Dockerfile` |
+| `builder` | no | `""` | `dockerfile` or `railpack`; empty takes the Dockerfile if there is one |
+| `auto` | no | `false` | [builds and deploys every new commit](builds.md#build-every-commit), after a first build by hand |
+
+A database cannot have `git`.
 
 ### Route fields
 

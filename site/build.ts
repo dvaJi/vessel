@@ -26,6 +26,7 @@ const DOC_DEFS: DocDef[] = [
   { id: "manifest", source: "docs/manifest.md", nav: "Manifests and Compose", group: "Concepts", rawPath: "/docs/manifest.md" },
   { id: "apps", source: "docs/apps.md", nav: "Ready-made apps", group: "Start", rawPath: "/docs/apps.md" },
   { id: "databases", source: "docs/databases.md", nav: "Databases and backups", group: "Start", rawPath: "/docs/databases.md" },
+  { id: "builds", source: "docs/builds.md", nav: "Builds from GitHub", group: "Start", rawPath: "/docs/builds.md" },
   { id: "cli", source: "docs/cli.md", nav: "CLI reference", group: "Reference", rawPath: "/docs/cli.md" },
   { id: "daemon-rpc", source: "docs/daemon-rpc.md", nav: "Daemon and RPC", group: "Reference", rawPath: "/docs/daemon-rpc.md" },
   { id: "panel", source: "docs/panel.md", nav: "Panel", group: "Start", rawPath: "/docs/panel.md" },
