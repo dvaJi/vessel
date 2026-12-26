@@ -9,6 +9,7 @@ const DOC_SUMMARIES: Record<string, string> = {
   cli: "Every local command, flag, JSON shape and exit code, plus secrets sync, audit list and provider options.",
   manifest: "Inventory and manifest schemas, validation rules, generated Compose and Cloudflare provider metadata.",
   apps: "Ready-made n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates.",
+  databases: "PostgreSQL, MySQL, MongoDB and Valkey: create, connect an app, encrypted backups to S3 or R2, schedules, restore, limits.",
   "daemon-rpc": "Daemon socket lifecycle, peer-uid identity, role matrix, NDJSON protocol and every RPC op.",
   panel: "vessel panel: people who sign in, roles, several servers over SSH, Cloudflare Access and what a stolen key means.",
   ui: "vessel ui: read-only loopback web page as a daemon socket client, access checks and limits.",

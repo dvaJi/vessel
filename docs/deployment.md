@@ -1,6 +1,6 @@
 # Deployment and releases
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This page covers host prerequisites, building/releasing the binary and container image, the GitHub Actions workflows, the server-side wiring recipe, the Cloudflare edge provider, secrets/backup operations and the ingress/proxy decision. It also states the current automation boundaries so you know what is tested today versus what remains a recipe.
 
@@ -212,6 +212,8 @@ and runs the fixed argv `sops --decrypt --output <dest> <source>` (no shell) onc
 - Run `vessel secrets sync` on the host **before** `deploy`; containers mount each secret file as `/run/secrets/<NAME>` through Compose secret file references. Keep secret files mode 0600 and owned by the container user. When containers run as several users, use 0644 files in a 0700 directory, as [ready-made apps](apps.md#secrets) do. Job output scrubbing replaces declared secret values (≥4 chars) with `***` before job rows are persisted.
 
 ### Restic backups and restore drill
+
+For databases, use the [built-in backups](databases.md). This runbook is for Vessel's own state and the volumes of other apps. A copy of a running database's volume may not be readable.
 
 Back up on the host (in production use an off-host repository; a local repository is shown for the drill):
 
