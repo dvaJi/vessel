@@ -50,8 +50,8 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
-| `scripts/e2e-builds.py app\|dockerfile\|railpack` | `app`: a GitHub App against a stand-in (needs `age` and `openssl`). The others build `scripts/fixtures/build` from GitHub (also need Docker with Buildx, and `REPO`, `BRANCH`, `COMMIT`, `GITHUB_TOKEN`) |
-| `scripts/e2e-databases.py KIND` | One kind of database with a real server, Restic and an S3 server (needs Docker and `age`) |
+| `scripts/e2e-builds.py app\|dockerfile\|interrupted\|railpack\|preview` | `app`: a GitHub App against a stand-in (needs `age` and `openssl`). The others build `scripts/fixtures/build` from GitHub (also need Docker with Buildx, and `REPO`, `BRANCH`, `COMMIT`, `GITHUB_TOKEN`) |
+| `scripts/e2e-databases.py KIND [restores\|crashes]` | One kind of database with a real server, Restic and an S3 server (needs Docker and `age`). Without a part it runs both |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |
 | `README.md` | Landing page and quick start |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background proposal and evaluation |

@@ -1,0 +1,43 @@
+name: Set up Blood
+description: Installs Clang and the pinned Blood toolchain side by side, then locks and fetches the packages.
+
+inputs:
+  version:
+    description: Blood version
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood toolchain and Clang
+      shell: bash
+      env:
+        BLOOD_VERSION: ${{ inputs.version }}
+      run: |
+        # apt and the Blood download do not need each other. curl and git come with the runner image: apt must
+        # not replace curl while the installer uses it.
+        (
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+        ) > "${RUNNER_TEMP}/apt.log" 2>&1 &
+        apt=$!
+        blood=0
+        {
+          curl -fsSL -o "${RUNNER_TEMP}/install-blood.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&
+            sh "${RUNNER_TEMP}/install-blood.sh" --version "${BLOOD_VERSION}"
+        } || blood=$?
+        wait "${apt}" || { cat "${RUNNER_TEMP}/apt.log"; echo "::error::apt failed"; exit 1; }
+        [ "${blood}" = 0 ] || { echo "::error::the Blood installer failed"; exit 1; }
+        echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+
+    - name: Verify toolchain
+      shell: bash
+      run: |
+        blood --version
+        clang --version | head -1
+
+    - name: Lock and fetch packages
+      shell: bash
+      run: |
+        blood pkg lock
+        blood pkg fetch

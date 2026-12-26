@@ -113,7 +113,7 @@ See [CLI reference](docs/cli.md) for every command, [Manifests and Compose](docs
 
 ## Build, release and container
 
-- **CI** (`.github/workflows/ci.yml`): installs Blood 0.0.23 on `ubuntu-24.04`, relocks/fetches, runs `blood check`, `blood lint`, `blood test`, builds `vessel`, runs both Linux e2e scripts (daemon socket/RPC/audit/secrets sync and sshd forced-command identity path), and builds/smoke-tests the Docker image.
+- **CI** (`.github/workflows/ci.yml`): installs Blood 0.0.23 on `ubuntu-24.04`, relocks/fetches, runs `blood check`, `blood lint`, `blood test`, and beside that builds `vessel` and builds/smoke-tests the Docker image; the integration tests then run in parallel jobs with the built binary.
 - **Release** (`.github/workflows/release.yml`, triggered by tags `v*`): builds and tests Linux x86-64 and ARM64 binaries, packages `vessel-linux-x64.tar.gz` / `vessel-linux-arm64.tar.gz` with `SHA256SUMS.txt`, creates a GitHub release, and pushes the multi-arch (`linux/amd64,linux/arm64`) image to `ghcr.io/<lowercase-owner>/vessel:<tag>` + `:latest`.
 - **Dockerfile:** multi-stage, pinned Blood 0.0.23 archive with SHA-256 verification, Clang build stage, minimal Ubuntu 24.04 runtime (`vessel` entrypoint, non-root `vessel` user, `curl` for readiness probes). See [Deployment and releases](docs/deployment.md#docker-image).
 - **Makefile:** `make lock check lint test build verify docker` for Linux/macOS convenience.
