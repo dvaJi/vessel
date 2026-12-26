@@ -1,6 +1,6 @@
 # Manual escape path
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is removable. Everything it applies is ordinary files and Docker resources you can inspect and operate without the binary. This is the runbook for an operator when the CLI, daemon or laptop is unavailable. For interpreting errors first, see [Troubleshooting](troubleshooting.md); for command details see [CLI reference](cli.md).
 
@@ -72,6 +72,24 @@ Decrypt host/environment secrets into `/etc/vessel/secrets/<project>/<environmen
 2. To take a route offline manually: disable/delete the Cloudflare DNS record (CNAME to `<tunnel-id>.cfargotunnel.com`) and, for Access routes, keep the Access application in place. Remove the local cloudflared ingress rule if it exists. Order: stop routing first, then remove protection only when deletion is intended.
 3. Tunnel configuration (management and per-destination application tunnels) lives in Cloudflare/cloudflared, not in Vessel's database. Keep a copy of the tunnel IDs and ingress rules outside the host.
 
+## Images that Vessel built
+
+An app [built from GitHub](builds.md) runs an image `vessel.local/build:b<JOB>-<COMMIT>-…` that exists only in this server's Docker. Keep a copy before you move or wipe the server, or build the commit again elsewhere:
+
+```sh
+docker image ls vessel.local/build
+docker save vessel.local/build:b12-3f9ac1d27be8-0123456789ab | gzip > web.tar.gz     # elsewhere: docker load < web.tar.gz
+```
+
+**`docker image prune -a` removes the ones that are not running.** A rollback to such a release then says that the commit has to be built again.
+
+To remove what builds leave behind, with no build running:
+
+```sh
+docker rm -f $(docker ps -aq --filter name=buildx_buildkit_vessel-)
+docker volume rm $(docker volume ls -q --filter name=buildx_buildkit_vessel-)     # the cache
+```
+
 ## Database backups without Vessel
 
 Backups made with [Vessel](databases.md) are ordinary Restic repositories. You need the bucket's key and the repository password:
@@ -88,8 +106,8 @@ The dump is `./restored/work/dump`. Load it with the database's own tool: `pg_re
 ## Control database backup and restore
 
 - Preferred: stop the daemon (or ensure no writes), then copy `vessel.db` (and any `-wal`/`-shm` files) to encrypted off-host storage with Restic. A consistent hot-copy alternative is `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` or `VACUUM INTO`. A consistent copy requires no active writer unless you use those SQLite backup methods.
-- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 4`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
-- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 4`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
+- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 5`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
+- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 5`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
 
 ## Removing Vessel while keeping workloads running
 

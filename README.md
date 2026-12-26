@@ -20,6 +20,7 @@ Start at the documentation index: **[docs/index.md](docs/index.md)**.
 | [Ready-made apps](docs/apps.md) | n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo: setup, first sign-in, secrets, updates |
 | [Daemon and RPC](docs/daemon-rpc.md) | Socket daemon, peer-uid identity, roles, protocol, all RPC ops (incl. `audit.list`), timeouts, `vessel rpc` bridge, systemd/sshd wiring |
 | [Databases and backups](docs/databases.md) | PostgreSQL, MySQL, MongoDB and Valkey: create, connect, back up to S3 or R2, restore |
+| [Builds from GitHub](docs/builds.md) | Connect GitHub, Dockerfile or Railpack, build every commit, secrets for builds, limits |
 | [Panel](docs/panel.md) | `vessel panel`: sign-in, roles, several servers, Cloudflare Access, what a stolen key means |
 | [Web page](docs/ui.md) | `vessel ui`: what it shows, who may see it, remote hosts |
 | [Comparison](docs/comparison.md) | Vessel next to Gocker, Dokploy and Coolify, with sources |
@@ -40,10 +41,11 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 - **Updates without a gap:** `vessel proxy run`, a small HTTP proxy written in Blood, sits in front of routed apps without a volume. A new release starts beside the old one and traffic moves after its check; see [Updates without a gap](docs/deployment.md#updates-without-a-gap).
 - **Variables and secrets:** set them per environment or workload, or paste a whole `.env` file. Secrets are encrypted with `age` and can be replaced but not read back; see [Variables and secrets](docs/deployment.md#variables-and-secrets).
 - **Databases and backups:** `vessel db create` starts PostgreSQL, MySQL, MongoDB or Valkey with a generated password; backups go encrypted to S3 or R2, by schedule or now, and can be restored from the panel; see [Databases and backups](docs/databases.md).
+- **Builds from GitHub:** `vessel build` builds a commit on the server with its Dockerfile or Railpack, within a memory limit, and deploys it; new commits can be built by themselves. See [Builds](docs/builds.md).
 - **Agent identity & roles:** RPC principals resolved from Unix peer uid in the `principals` table; roles `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator` with environment and digest restrictions. RPC authorization is checked before payload parsing; audit events export via `vessel audit list` / RPC `audit.list` (administrator only).
-- **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 4`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
+- **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 5`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
 - **Background jobs:** the daemon answers a deploy at once with a job ID and keeps answering while it runs; jobs cut off by a crash end as `failed` at the next start.
-- **Panel:** `vessel panel run` serves a page where people sign in, deploy, roll back, set variables and secrets, start new apps, and create, back up and restore databases on one or more servers. Each server's daemon applies their role; see [Panel](docs/panel.md).
+- **Panel:** `vessel panel run` serves a page where people sign in, deploy, roll back, set variables and secrets, start new apps, build them from GitHub, and create, back up and restore databases on one or more servers. Each server's daemon applies their role; see [Panel](docs/panel.md).
 - **Read-only web page:** `vessel ui` shows workloads, releases, jobs, routes and audit events on `127.0.0.1`, with the role of the OS user who runs it.
 - **Documentation & workflow:** full docs set with index, manual escape guide, troubleshooting, multi-stage `Dockerfile`, `Makefile`, and GitHub Actions CI/release workflows.
 
@@ -51,12 +53,13 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 
 ## How it compares
 
-Vessel is a pre-alpha MVP for agents and CI that deploy ready-made images. The others are finished panels for people.
+Vessel is a pre-alpha MVP for agents, CI and small teams. The others are finished panels for people.
 
 | | Vessel | Gocker 0.3 | Dokploy | Coolify |
 |---|---|---|---|---|
 | Web page | panel, optional | full panel | full panel | full panel |
-| Builds from Git, previews | no | yes | yes | yes |
+| Builds from Git | yes, GitHub only | yes | yes | yes |
+| Preview for pull requests | no | yes | yes | yes |
 | Domains and certificates | Cloudflare Access and DNS | built in | Traefik | Traefik or Caddy |
 | Ready-made apps | 6 templates | yes | yes | yes |
 | Managed databases | 4 kinds, encrypted backups to S3 or R2 | yes | yes | yes |
@@ -83,7 +86,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood pkg lock && blood pkg fetch      # relock per platform (see note below)
 blood check
 blood lint
-blood test                             # 82 tests
+blood test                             # 135 tests
 blood build vessel.main -o ./vessel
 ```
 
@@ -145,8 +148,9 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only web page as a client of the daemon socket |
 | `daemon.blood`, `rpc.blood` | Unix-socket daemon, peer-uid identity, RPC protocol/dispatch, `vessel rpc` bridge |
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |
+| `build*.blood`, `github.blood` | builds from GitHub |
 | `store.blood`, `model.blood`, `policy.blood`, `errors.blood`, `fleet.blood` | SQLite store (schema versioning, durable pragma), schemas/validation, role matrix, errors, inventory/fleet |
-| `*_tests.blood` | 82 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
+| `*_tests.blood` | 135 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
 | `docs/` | Documentation set starting at [docs/index.md](docs/index.md) |
 | `.github/workflows/`, `Dockerfile`, `.dockerignore`, `Makefile`, `scripts/` | CI/release, container image, local tasks, Linux/sshd e2e scripts |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background design brief and technical evaluation |

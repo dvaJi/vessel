@@ -1,6 +1,6 @@
 # Panel
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel panel run` serves a web page where people sign in and look after the apps of one or more servers. It is optional. The command line and agents work the same with or without it.
 
@@ -8,17 +8,17 @@
 
 | Page | What you do there |
 |---|---|
-| Apps | see every app of every server, start a new one from an image or a [template](apps.md) |
-| An app | deploy, roll back, restart, change variables and secrets, read its output |
+| Apps | see every app of every server, start a new one from an image, a [GitHub repository](builds.md) or a [template](apps.md) |
+| An app | build, deploy, roll back, restart, change variables and secrets, read its output |
 | Databases | create a database, connect an app to it, set up a bucket, back up, schedule and [restore](databases.md) |
-| Activity | follow deploys, restarts, backups and restores |
-| Servers | add and check servers, and the domains for new apps |
+| Activity | follow builds, deploys, restarts, backups and restores |
+| Servers | add and check servers, connect them to GitHub, and the domains for new apps |
 | People | invite people, change what they may do, remove them |
 | Log | who did what, per server and in the panel itself |
 
 Containers under **Running now** are asked from Docker each time. This differs from [`vessel ui`](ui.md), which shows what Vessel recorded.
 
-**Not in the panel yet:** stopping and removing apps, deleting databases, builds from Git, and changing the port, volume or address of an app that exists. Use a [manifest](manifest.md) for the last one.
+**Not in the panel yet:** stopping and removing apps, deleting databases, and changing the port, volume, address or repository of an app that exists. Use a [manifest](manifest.md) for the last one.
 
 ## Start it
 
@@ -69,10 +69,10 @@ To use it without a tunnel, put [Cloudflare Access](#cloudflare-access) in front
 | Role | In the panel | May |
 |---|---|---|
 | `observer` | Viewer | look at apps, activity and variables; not at the output of apps |
-| `deployment_agent` | Developer | also deploy, roll back, restart, read output, change variables and secrets, connect databases, and back them up on a schedule or now, **except in production** |
-| `administrator` | Administrator | everything, also production, new apps and databases, buckets, restores, servers and people |
+| `deployment_agent` | Developer | also build, deploy, roll back, restart, read output, change variables and secrets, connect databases, and back them up on a schedule or now, **except in production** |
+| `administrator` | Administrator | everything, also production, new apps and databases, buckets, restores, GitHub, servers and people |
 
-Each server's daemon applies the role, not only the page. In production, a deploy, rollback, restart or new database also needs its name typed in. A restore always does. The panel checks that; it protects against slips, not against an administrator.
+Each server's daemon applies the role, not only the page. In production, a build, deploy, rollback, restart or new database also needs its name typed in. A restore always does. The panel checks that; it protects against slips, not against an administrator.
 
 **Variables are open to every role.** Put passwords in secrets.
 
