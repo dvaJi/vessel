@@ -9,7 +9,7 @@ As of 26 December 2026. **Choose one of the other three if you want a finished p
 | Made for | agents, CI and terminals | people, in a web panel | people and teams, in a web panel | people and teams, in a web panel |
 | Web page | yes, an optional panel | full panel | full panel | full panel |
 | Builds from Git | yes (GitHub only; Dockerfile or Railpack) | yes | yes | yes |
-| Preview for pull requests | no | yes | yes (automatic for GitHub) | yes |
+| Preview for pull requests | yes (GitHub only; a fork waits for approval) | yes | yes (automatic for GitHub) | yes |
 | Update without a gap | yes, for apps without volumes, with the optional proxy | yes, for apps without volumes | yes, with a Swarm health check | rolling; not for Compose, and not guaranteed |
 | Goes back when a deploy fails | yes | yes | not checked | not checked |
 | Rollback to an older release | yes | yes | yes | yes, while the image is still there |
@@ -53,4 +53,4 @@ Something wrong or out of date? Please open an issue.
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

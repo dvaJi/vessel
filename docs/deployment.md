@@ -1,6 +1,6 @@
 # Deployment and releases
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This page covers host prerequisites, building/releasing the binary and container image, the GitHub Actions workflows, the server-side wiring recipe, the Cloudflare edge provider, secrets/backup operations and the ingress/proxy decision. It also states the current automation boundaries so you know what is tested today versus what remains a recipe.
 
@@ -57,7 +57,7 @@ Two workflows live in `.github/workflows/`:
 ### `ci.yml` — pull requests and pushes
 
 - **`linux-x64`** (`ubuntu-24.04`): installs Clang/lld/curl/git, installs Blood 0.0.23 via `install.sh --version 0.0.23`, relocks and fetches packages for Linux, runs `blood check`, `blood lint`, `blood test`, builds `vessel.main`, and smoke-runs `vessel help`. It then runs `scripts/e2e-linux.sh dist/vessel` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), installs `openssh-server`, and runs `sudo bash scripts/e2e-sshd.sh dist/vessel` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user).
-- **`builds`** (needs `linux-x64`): runs `scripts/e2e-builds.py`: two apps of this repository built from the real GitHub with real Docker, and a GitHub App against a stand-in.
+- **`builds`** (needs `linux-x64`): runs `scripts/e2e-builds.py`: two apps of this repository built from the real GitHub with real Docker, a GitHub App against a stand-in, and the pull request itself as a [preview](previews.md).
 - **`docker`** (needs `linux-x64`): builds the Dockerfile with Buildx (`load: true`, no push, GHA cache) and smoke-runs `vessel help` inside the image.
 
 ### `release.yml` — tags `v*` only
@@ -119,12 +119,13 @@ The full system spans trust boundaries outside this repository (Cloudflare accou
 6. **Secrets:** set them with `vessel secrets set`, see [Variables and secrets](#variables-and-secrets). Or keep them in files (Compose references tested; `vessel secrets sync` e2e-tested with a stand-in `sops` binary): decrypt with SOPS+age into `/etc/vessel/secrets/<project>/<environment>/<NAME>` (0600, group-readable by the container user or bind via the daemon) using `vessel secrets sync` or your own tooling; Compose mounts them under `/run/secrets/<NAME>`. Job output is scrubbed of declared secret values before persistence. See [Secrets, backups and restore](#secrets-backups-and-restore).
 7. **Fleet inventory** (tested file editing/fake transport; ssh path only against an unreachable host): commit `vessel-inventory.json` in private Git (no secrets); agents run `vessel fleet status` or the daemon `status` op for per-host data. Offline hosts are `unknown` with `partial: true`.
 8. **CI deployment flow** (tested pipeline pieces; GitHub workflow provided): build images in GitHub Actions, push multi-arch images to GHCR, submit an approved digest to the target daemon as `production_ci` via the restricted `vessel rpc` forced command (`deploy` op; `environment: production` requires `@sha256:`). Deployment agents may target non-production environments only. The reply to `deploy` only says that the job is queued: poll `job.get` until its `state` is `done` or `failed`, and fail the CI step on `failed` ([Jobs](daemon-rpc.md#jobs)).
-9. **Monitoring and backups** (monitoring external; backup recipe drilled in a container): keep Grafana/VictoriaMetrics/VictoriaLogs independent; back up the SQLite control DB, release files and data volumes with Restic per [Secrets, backups and restore](#secrets-backups-and-restore) and [Manual escape path](escape.md). The control DB now runs with `PRAGMA synchronous = FULL` (set by `init_schema`) and `meta.schema_version = 5`.
+9. **Monitoring and backups** (monitoring external; backup recipe drilled in a container): keep Grafana/VictoriaMetrics/VictoriaLogs independent; back up the SQLite control DB, release files and data volumes with Restic per [Secrets, backups and restore](#secrets-backups-and-restore) and [Manual escape path](escape.md). The control DB now runs with `PRAGMA synchronous = FULL` (set by `init_schema`) and `meta.schema_version = 6`.
 10. **Removal / escape:** see [Manual escape path](escape.md); Vessel is deletable while workloads keep running.
 
 ### Upgrade
 
-- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`5`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (5)`), so never downgrade against a newer DB. Version 2 added two columns to `releases`, version 3 one more and the table `settings`, version 4 the three tables for backups. The first start of a newer binary does this, and older binaries then refuse the database, so back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
+- Replace `/usr/local/bin/vessel` with the new binary and restart `vessel daemon`; schema init is idempotent and runs `PRAGMA synchronous = FULL`. `meta.schema_version` records the schema (`6`); a binary that finds a newer schema version refuses to start with `unsupported` (`control database schema version N is newer than this binary supports (6)`), so never downgrade against a newer DB. Version 2 added two columns to `releases`, version 3 one more and the table `settings`, version 4 the three tables for backups, version 5 the tables for builds, version 6 one more column of `releases` and the table for previews. The first start of a newer binary does this, and older binaries then refuse the database, so back up `--db` and `<state-dir>` before upgrading. Release IDs and history persist. Keep the old binary until acceptance.
+- If you use [the proxy](#updates-without-a-gap), restart it too when you want [previews](previews.md): `systemctl restart vessel-proxy`. An older one keeps serving your apps, but knows no previews.
 - Code changes should follow the pinned Blood snapshot; re-run the full gate ([Development guide](development.md)) and the container checks.
 
 ## Cloudflare edge provider
@@ -146,13 +147,14 @@ Prerequisites:
 
 What the adapter does (`vessel.edge.cloudflare_op`, fixed-argv `curl` through the normal runner):
 
-- `ensure_access` (routes with exposure `access`): looks up the Access app for the domain; creates a `self_hosted` app (`session_duration: 24h`) when absent; then ensures at least one policy exists, creating `vessel-allow-authenticated` (`decision: allow`, `include: [{"everyone":{}}]`, precedence `1`) only when the app has no policies. That policy still requires Cloudflare Access authentication; tighten it in Cloudflare to specific emails/groups/service tokens as desired.
+- `ensure_access` (routes with exposure `access`): looks up the Access app for the domain; creates a `self_hosted` app (`session_duration: 24h`) when absent; then ensures at least one policy exists, creating `vessel-allow-authenticated` (`decision: allow`, `include: [{"everyone":{}}]`, precedence `1`) only when the app has no policies. That policy still requires Cloudflare Access authentication; tighten it in Cloudflare to specific emails/groups/service tokens as desired. For a [preview](previews.md) it first looks for an app with a wildcard, such as `pr-*-shop.example.com`, and uses that one.
 - `ensure_route`: local no-op returning id `local:<host>` (Compose already binds the loopback port; tunnel ingress is pre-provisioned).
 - `ensure_dns`: lists CNAME records for the host in the zone. Missing → creates proxied CNAME `<host>` → `<tunnel_id>.cfargotunnel.com`. Existing matching proxied record → reuses its id. Existing record with different content/target or unproxied → fails (`not managed by Vessel`) instead of overwriting.
 - `remove_dns` (compensation): deletes only a record whose content matches this server's tunnel target; non-matching records are refused (`refusing to delete ... not managed by Vessel`); a missing record is a no-op.
+- `remove_access` ([previews](previews.md) only): deletes the Access app that Vessel made for a preview. One that existed before stays.
 - `remove_route`: local no-op.
 
-Verification: 5 unit tests in `edge_tests.blood` use a fake runner to assert the curl argv (token config only, `--proto =https`, JSON bodies) and response handling for Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged delete and transport/config/inventory errors. **No live Cloudflare API calls have been made.** For a first rollout, use a disposable zone or test host, run `apply --provider cloudflare`, inspect `vessel routes list` (`access_app_id`/`dns_record_id` populated with Cloudflare ids), verify DNS/Access in the Cloudflare dashboard, then exercise a failing route to observe compensation and audit events.
+Verification: 6 unit tests in `edge_tests.blood` use a fake runner to assert the curl argv (token config only, `--proto =https`, JSON bodies) and response handling for Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged delete and transport/config/inventory errors. **No live Cloudflare API calls have been made.** For a first rollout, use a disposable zone or test host, run `apply --provider cloudflare`, inspect `vessel routes list` (`access_app_id`/`dns_record_id` populated with Cloudflare ids), verify DNS/Access in the Cloudflare dashboard, then exercise a failing route to observe compensation and audit events.
 
 ## Variables and secrets
 
@@ -230,11 +232,11 @@ restic -r /var/backups/vessel-restic check
 # restore drill into a scratch directory (never overwrite live state first):
 restic -r /var/backups/vessel-restic restore latest --target /tmp/vessel-restore
 sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'PRAGMA integrity_check;'       # expect: ok
-sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHERE key = "schema_version";' # 5
+sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHERE key = "schema_version";' # 6
 ```
 
 - The control DB is WAL with `synchronous = FULL`; restic captures `vessel.db` plus `-wal`/`-shm` files. For a hot consistent copy either stop the daemon for the backup window, use `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` / `VACUUM INTO`, or verify the restore with `integrity_check` before swapping in (restore procedure in [Manual escape path](escape.md)).
-- Restore into place: stop `vessel daemon`, restore the snapshot/DB + `<state-dir>` Compose files (needed for rollback), start the daemon, verify `vessel status` (`schema_version: 5`), `vessel routes list`, `vessel audit list`.
+- Restore into place: stop `vessel daemon`, restore the snapshot/DB + `<state-dir>` Compose files (needed for rollback), start the daemon, verify `vessel status` (`schema_version: 6`), `vessel routes list`, `vessel audit list`.
 - **Drill result (container, Ubuntu 24.04, restic from apt):** backed up a 4 KiB random data file plus a SQLite control DB (`meta` row), `restic check` reported no errors, deleted the originals, restored to a scratch target, SHA-256 matched for both files, and `PRAGMA integrity_check` returned `ok` with `schema_version = 1`.
 - **Audit trail off-host:** schedule `vessel --db /var/lib/vessel/vessel.db audit list > /var/backups/vessel-audit-$(date +%F).json` (or RPC `audit.list` as an administrator) and include it in backups. `observer` cannot read audit events.
 
@@ -315,7 +317,7 @@ The proxy is Vessel's own, written in Blood like the rest. It can be small becau
 | Processor time per request | 20 µs | 125 µs |
 | Time added to one request (median) | about 0.03 ms | about 0.12 ms |
 
-Caddy does far more, and is proven on the open internet, which this proxy is not. `scripts/e2e-relay.py` tests the proxy with 43 checks of unusual clients and apps, and `scripts/e2e-gapless.sh` tests whole deploys under constant traffic.
+Caddy does far more, and is proven on the open internet, which this proxy is not. `scripts/e2e-relay.py` tests the proxy with 52 checks of unusual clients and apps, and `scripts/e2e-gapless.sh` tests whole deploys under constant traffic.
 
 ## Current automation boundaries
 
@@ -325,7 +327,7 @@ Caddy does far more, and is proven on the open internet, which this proxy is not
 | SSH fleet status | Fixed argv implemented and unit-tested; live run only against a non-existent host |
 | Updates without a gap | Optional, for routed apps without a volume ([Updates without a gap](#updates-without-a-gap)); everything else is replaced by Compose with a short gap |
 | SOPS/age decryption, Restic backups | `vessel secrets sync` wrapper implemented and e2e-tested with a stand-in `sops`; Restic recipe drilled in a container; SOPS/age/restic binaries and keys remain operator-managed |
-| Hardening | Schema version (`meta.schema_version=5`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; jobs run on a background worker and are recovered after a crash; connections are answered one at a time |
+| Hardening | Schema version (`meta.schema_version=6`), `synchronous=FULL`, 10 s daemon read timeout, secret-value job-output redaction, audit export, auth-before-payload-check, socketpair and sshd/daemon e2e tests; jobs run on a background worker and are recovered after a crash; connections are answered one at a time |
 | Windows daemon/rpc | Unsupported (Unix sockets unavailable in Blood on Windows); local CLI works |
 | macOS | Untested (release archive exists upstream) |
 | Release pipeline | Workflows authored and Dockerfile built/tested locally; GitHub Actions run itself was not triggered from here |

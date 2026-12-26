@@ -1,6 +1,6 @@
 # Development guide
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-platform lock caveat, lint policy, the testing strategy, and how to extend commands/ops/providers safely.
 
@@ -28,6 +28,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `edge.blood` | Edge provider ops/outcome, deterministic memory provider, Cloudflare fixed-argv `curl` provider |
 | `settings.blood` | Variables and secrets: `.env` parser, `age` encryption, what a release gets |
 | `build.blood`, `build_store.blood`, `github.blood` | [Builds](builds.md), their tables, and the connection to GitHub |
+| `preview.blood`, `preview_store.blood` | [Previews](previews.md) of pull requests and their table |
 | `db.blood`, `backup.blood`, `backup_store.blood` | [Databases](databases.md), their backups and restores, and the tables for them |
 | `secrets.blood` | SOPS/age decrypt hook (`vessel secrets sync`, fixed-argv `sops --decrypt --output`) |
 | `apps.blood` | Ready-made apps: pinned images and settings, turned into a manifest and steps |
@@ -63,7 +64,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 136 tests; inner loop: blood test -k 'name'
+blood test                          # 159 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -113,9 +114,10 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `deploy_tests.blood` (7) | deploy pull/up/readiness, Compose file content and labels, secret-file value redaction in job output, idempotency replay/conflict, production digest rule, pull failure, readiness failure + compensation + previous release kept, role checks, production CI existing-placement/digest path, rollback dry-run/success/active conflict/failed compensation |
 | `fleet_tests.blood` (4) | inventory editing/validation, longest-suffix zone matching, fleet status partial/unknown/timeout, fixed ssh argv |
 | `rpc_tests.blood` (1) | full op workflow via `vessel.rpc.handle`: plan/create/apply, observer vs CI vs edge roles, deploy idempotency, job/logs/history/routes, audit.list role gate, forbidden/bad_request/version/parse errors |
-| `edge_tests.blood` (5) | Cloudflare curl argv (`--config`, `--proto =https`, no token in argv), Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged removal, config/inventory/transport errors, id validation |
+| `edge_tests.blood` (6) | Cloudflare curl argv (`--config`, `--proto =https`, no token in argv), Access app/policy create/reuse, DNS create/reuse/conflict, managed/unmanaged removal, config/inventory/transport errors, id validation |
 | `settings_tests.blood` (8) | `.env` parsing, levels, what reaches the Compose file and the start, no secret in lists/events/rows/output, rollback, failed deploy, missing key |
 | `build_tests.blood` (11) | which step of a build sees which secret, what is started, what is removed, following a branch, the GitHub connection |
+| `preview_tests.blood` (7) | what a preview gets and what not, forks and approval, limits, closing, trouble with GitHub or Cloudflare |
 | `db_tests.blood` (13) | creating, connecting and updating databases, buckets, schedules, backups, restores and what is left after a crash; no secret in argv or rows |
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
 | `panel_tests.blood` (13) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
