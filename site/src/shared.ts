@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 export const SITE_URL = "https://vesselops.dev";
 export const REPO_URL = "https://github.com/dvaJi/vessel";
-export const RELEASE_TAG = "v0.0.1";
+export const RELEASE_TAG = "v0.1.0";
 export const RELEASE_URL = `${REPO_URL}/releases/tag/${RELEASE_TAG}`;
 export const GHCR_IMAGE = "ghcr.io/dvaji/vessel";
 export const BLOOD_VERSION = "0.0.23";

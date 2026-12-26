@@ -1,0 +1,368 @@
+// vessel.update - `vessel version` and `vessel update`: replaces the binary with a published release.
+//
+// Nothing changes before the new binary has the published SHA-256, says its version, and has opened a copy of
+// the control database. The swap is one rename, so a command that starts meanwhile gets one version or the other.
+namespace vessel.update;
+
+/// The release workflow refuses a tag that differs from it. package.blood has the same number.
+pub const VERSION: str = "0.2.0"
+pub const RELEASES_URL: str = "https://github.com/dvaJi/vessel/releases"
+pub const UNIT_DIR: str = "/etc/systemd/system"
+const SHORT_NS: u64 = 60_000_000_000u64
+const LONG_NS: u64 = 600_000_000_000u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct VersionInfo {
+    pub version: str,
+    /// Of the control database. A binary cannot open a database with a higher one.
+    pub schema_version: i64,
+}
+
+pub fn info() -> vessel.update.VersionInfo {
+    vessel.update.VersionInfo { version: vessel.update.VERSION.clone(), schema_version: vessel.store.SCHEMA_VERSION }
+}
+
+pub struct Request {
+    /// The binary to replace, without symbolic links.
+    pub exe: str,
+    pub releases: str,
+    /// "x64" or "arm64"
+    pub arch: str,
+    /// A release such as v0.2.0, or "" for the newest.
+    pub to: str = "",
+    pub check: bool = false,
+    pub restart: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Report {
+    pub current: str,
+    pub latest: str,
+    pub update_available: bool = false,
+    pub updated: bool = false,
+    pub path: str,
+    /// The binary from before.
+    pub previous: str = "",
+    /// Copies of the control databases from before.
+    pub backups: Vec<str> = [],
+    pub restarted: Vec<str> = [],
+    /// Services that run the version from before until they are restarted.
+    pub needs_restart: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AutoReport {
+    pub auto: str,
+}
+
+/// A running systemd service of this binary.
+@derive(std.Eq, std.Show)
+pub struct Unit {
+    pub name: str,
+    /// "daemon", "proxy" or "other"
+    pub kind: str,
+    /// The control database of a daemon.
+    pub db: str = "",
+}
+
+/// MAJOR.MINOR.PATCH, with or without a "v". Nothing else, as it becomes part of an address.
+pub fn parse(tag: str) -> Option<Vec<i64>> {
+    let text: str = if tag.starts_with("v") { vessel.settings.slice(tag, 1u64, tag.len()) } else { tag.clone() }
+    let parts: Vec<str> = text.split(".")
+    if parts.len() != 3u64 { return Option.None }
+    let out: Vec<i64> = []
+    for p in parts {
+        if p.len() == 0u64 || p.len() > 6u64 { return Option.None }
+        for b in std.bytes.of_str(p) { if b < 48u8 || b > 57u8 { return Option.None } }
+        out.push(try { std.num.parse_i64(p.clone())? } catch { _ => return Option.None })
+    }
+    Option.Some(out)
+}
+
+/// Whether `a` is a later version than `b`.
+pub fn newer(a: Vec<i64>, b: Vec<i64>) -> bool {
+    for i in 0u64..3u64 {
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+/// The sum of `file` in the output format of sha256sum.
+pub fn sum_of(sums: str, file: str) -> str {
+    for l in sums.lines() {
+        let words: Vec<str> = []
+        for w in l.trim().split(" ") { if w.len() > 0u64 { words.push(w.clone()) } }
+        if words.len() == 2u64 && words[0].len() == 64u64 && (words[1] == file || words[1] == "*${file}") { return words[0].clone() }
+    }
+    ""
+}
+
+/// Reads `systemctl show -p Id -p ExecStart`: blocks of NAME=VALUE with an empty line between them.
+pub fn units(shown: str, exe: str) -> Vec<vessel.update.Unit> {
+    let out: Vec<vessel.update.Unit> = []
+    let id: str = ""
+    let words: Vec<str> = []
+    let lines: Vec<str> = shown.lines()
+    lines.push("")
+    for l in lines {
+        if l.starts_with("Id=") { id = vessel.settings.slice(l, 3u64, l.len()) }
+        if l.starts_with("ExecStart=") && l.contains("path=${exe} ;") {
+            let after: Vec<str> = l.split("argv[]=")
+            if after.len() > 1u64 { words = after[1].split(" ;")[0].split(" ") }
+        }
+        if l.trim().len() == 0u64 {
+            if id.len() > 0u64 && words.len() > 0u64 {
+                let u = vessel.update.Unit { name: id.clone(), kind: "other" }
+                for i in 1u64..words.len() {
+                    if words[i] == "daemon" { u.kind = "daemon" }
+                    if words[i] == "proxy" { u.kind = "proxy" }
+                    if words[i] == "--db" && i + 1u64 < words.len() { u.db = words[i + 1u64].clone() }
+                }
+                if u.kind != "daemon" { u.db = "" }
+                out.push(u)
+            }
+            id = ""
+            words = []
+        }
+    }
+    out
+}
+
+priv fn failed(message: str) -> vessel.err.VError { vessel.err.VError.Execution { message: message.clone() } }
+
+/// Runs a command that has to succeed.
+priv fn must(argv: Vec<str>, timeout_ns: u64, what: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let r = run(vessel.exec.RunSpec { argv: argv.clone(), timeout_ns })
+    if !r.ok {
+        let why: str = if r.timed_out { "it took too long" } else if r.stderr.trim().len() > 0u64 { r.stderr.trim() } else if r.error.len() > 0u64 { "cannot run ${argv[0]}" } else { "${argv[0]} ended with ${r.exit_code}" }
+        fail vessel.update.failed("${what}: ${why}")
+    }
+    r.stdout.clone()
+}
+
+priv fn curl(releases: str, rest: Vec<str>) -> Vec<str> {
+    // Also after a redirect. Only a test server has another address.
+    let argv: Vec<str> = ["curl", "-fsSL", "--retry", "2", "--connect-timeout", "20", "--proto", if releases.starts_with("https://") { "=https" } else { "=http,https" }]
+    for a in rest { argv.push(a.clone()) }
+    argv
+}
+
+/// `look(db, copy)` counts the jobs that the daemon has open in `db`, and with a `copy` writes the database there.
+pub fn update(req: vessel.update.Request, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult, look: (str, str) -> Result<i64, str>) -> vessel.update.Report fails { vessel.err.VError } {
+    let mine: Vec<i64> = vessel.update.parse(vessel.update.VERSION) ?? [0i64, 0i64, 0i64]
+    let tag: str = req.to.clone()
+    if tag.len() == 0u64 {
+        let url: str = vessel.update.must(vessel.update.curl(req.releases, ["--max-time", "60", "-o", "/dev/null", "-w", "%{url_effective}", "${req.releases}/latest"]), LONG_NS, "cannot find the newest release", run)?
+        let parts: Vec<str> = url.trim().split("/")
+        tag = parts[parts.len() - 1u64].clone()
+    }
+    let wanted: Vec<i64> = match vessel.update.parse(tag) {
+        Option.Some(v) => v.clone(),
+        Option.None => {
+            if req.to.len() > 0u64 { fail vessel.err.VError.BadRequest { message: "--to needs a release such as v0.2.0" } }
+            fail vessel.update.failed("the newest release has no version: '${tag}'")
+        }
+    }
+    let version: str = "${wanted[0]}.${wanted[1]}.${wanted[2]}"
+    tag = "v${version}"
+    let report = vessel.update.Report { current: vessel.update.VERSION.clone(), latest: version.clone(), path: req.exe.clone() }
+    report.update_available = if req.to.len() > 0u64 { wanted != mine } else { vessel.update.newer(wanted, mine) }
+    if req.check || !report.update_available { return report }
+
+    // No systemd, no services.
+    let shown = run(vessel.exec.RunSpec { argv: ["systemctl", "show", "*.service", "--state=running", "-p", "Id", "-p", "ExecStart"], timeout_ns: SHORT_NS })
+    let services: Vec<vessel.update.Unit> = if shown.ok { vessel.update.units(shown.stdout, req.exe) } else { [] }
+    if req.restart { vessel.update.require_idle(services.clone(), look)? }
+
+    let cut: Vec<str> = req.exe.split("/")
+    let dir: str = vessel.settings.slice(req.exe, 0u64, req.exe.len() - cut[cut.len() - 1u64].len())
+    // In the directory of the binary: a rename does not work from one file system to another.
+    let made = run(vessel.exec.RunSpec { argv: ["mktemp", "-d", "${dir}.vessel-update.XXXXXX"], timeout_ns: SHORT_NS })
+    let tmp: str = made.stdout.trim()
+    if !made.ok || !tmp.starts_with("${dir}.vessel-update.") { fail vessel.err.VError.Forbidden { message: "cannot write to ${dir}; run this as the user who owns it, for example with sudo" } }
+    let outcome: Result<vessel.update.Report, vessel.err.VError> = try {
+        Result.Ok(vessel.update.replace(req.clone(), tag, tmp, services, report, run, look)?)
+    } catch { e => Result.Err(e) }
+    let _ = run(vessel.exec.RunSpec { argv: ["rm", "-rf", "--", tmp], timeout_ns: SHORT_NS })
+    match outcome { Result.Ok(r) => r.clone(), Result.Err(e) => fail e }
+}
+
+priv fn require_idle(services: Vec<vessel.update.Unit>, look: (str, str) -> Result<i64, str>) fails { vessel.err.VError } {
+    for u in services {
+        if u.db.len() == 0u64 { continue }
+        let open: i64 = match look(u.db.clone(), "") {
+            Result.Ok(n) => n,
+            Result.Err(why) => fail vessel.err.VError.Storage { message: "cannot read '${u.db}': ${why}" },
+        }
+        // A restart would end them as failed.
+        if open > 0i64 { fail vessel.err.VError.Conflict { message: "${u.name} has ${open} unfinished job(s); try again when they are done" } }
+    }
+}
+
+priv fn replace(req: vessel.update.Request, tag: str, tmp: str, services: Vec<vessel.update.Unit>, begun: vessel.update.Report, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult, look: (str, str) -> Result<i64, str>) -> vessel.update.Report fails { vessel.err.VError } {
+    let report: vessel.update.Report = begun.clone()
+    let name: str = "vessel-linux-${req.arch}"
+    let archive: str = "${tmp}/${name}.tar.gz"
+    let from: str = "${req.releases}/download/${tag}"
+    let sums: str = vessel.update.must(vessel.update.curl(req.releases, ["--max-time", "60", "${from}/SHA256SUMS.txt"]), LONG_NS, "cannot download the checksums of ${tag}", run)?
+    let expected: str = vessel.update.sum_of(sums, "${name}.tar.gz")
+    if expected.len() == 0u64 { fail vessel.update.failed("${tag} has no checksum for ${name}.tar.gz") }
+    let _ = vessel.update.must(vessel.update.curl(req.releases, ["--max-time", "300", "-o", archive.clone(), "${from}/${name}.tar.gz"]), LONG_NS, "cannot download ${tag}", run)?
+    let actual: str = vessel.update.must(["sha256sum", archive.clone()], SHORT_NS, "cannot check the download", run)?
+    if actual.split(" ")[0] != expected { fail vessel.update.failed("the download of ${tag} does not have the published SHA-256") }
+    // Without --no-same-owner root would give the file to a user id of the build machine.
+    let _ = vessel.update.must(["tar", "-xzf", archive.clone(), "--no-same-owner", "-C", tmp.clone(), name.clone()], SHORT_NS, "cannot unpack ${tag}", run)?
+    let next: str = "${tmp}/${name}"
+    let _ = vessel.update.must(["chmod", "0755", next.clone()], SHORT_NS, "cannot unpack ${tag}", run)?
+
+    let said: str = vessel.update.must([next.clone(), "version"], SHORT_NS, "${tag} does not run here, or is too old for this command", run)?
+    let new: vessel.update.VersionInfo = match vessel.model.decode_json<vessel.update.VersionInfo>(said) {
+        Result.Ok(v) => v,
+        Result.Err(_) => fail vessel.update.failed("${tag} does not say its version"),
+    }
+    if "v${new.version}" != tag { fail vessel.update.failed("${tag} says that it is ${new.version}") }
+    if new.schema_version < vessel.store.SCHEMA_VERSION { fail vessel.err.VError.Unsupported { message: "${tag} cannot open the control database of this version (${vessel.store.SCHEMA_VERSION}, it knows ${new.schema_version})" } }
+
+    for i in 0u64..services.len() {
+        let u: vessel.update.Unit = services[i].clone()
+        if u.db.len() == 0u64 { continue }
+        let copy: str = "${tmp}/control-${i}.db"
+        match look(u.db.clone(), copy.clone()) {
+            Result.Ok(_) => (),
+            Result.Err(why) => fail vessel.err.VError.Storage { message: "cannot copy '${u.db}': ${why}" },
+        }
+        let kept: str = "${u.db}.before-update"
+        let _ = vessel.update.must(["install", "-m", "0600", copy.clone(), kept.clone()], SHORT_NS, "cannot keep a copy of '${u.db}'", run)?
+        let _ = vessel.update.must(["chown", "-h", "--reference=${u.db}", kept.clone()], SHORT_NS, "cannot keep a copy of '${u.db}'", run)?
+        report.backups.push(kept)
+        // Upgrades the copy, as the start of the new daemon will upgrade the original.
+        let _ = vessel.update.must([next.clone(), "--db", copy, "status"], LONG_NS, "${tag} cannot open a copy of '${u.db}', so nothing was changed", run)?
+    }
+    // Something may have begun during the download.
+    if req.restart { vessel.update.require_idle(services.clone(), look)? }
+
+    report.previous = "${req.exe}.old"
+    let _ = vessel.update.must(["cp", "-pf", req.exe.clone(), report.previous.clone()], SHORT_NS, "cannot keep the binary from before", run)?
+    let _ = vessel.update.must(["mv", "-f", next, req.exe.clone()], SHORT_NS, "cannot replace '${req.exe}'", run)?
+    report.updated = true
+
+    for u in services {
+        // Every app behind the proxy would be unreachable for a moment, so a person picks the time.
+        if !req.restart || u.kind == "proxy" { report.needs_restart.push(u.name.clone()); continue }
+        report.restarted.push(u.name.clone())
+        if vessel.update.restarted(u.name.clone(), run) { continue }
+        if new.schema_version != vessel.store.SCHEMA_VERSION {
+            fail vessel.update.failed("${u.name} does not stay up with ${tag}, see journalctl -u ${u.name}. The database may be upgraded already, so the version from before was not put back; it is at '${report.previous}', and its database at '${std.text.join(report.backups.clone(), "', '")}'")
+        }
+        // The archive's directory is still there, and a rename also works while the file runs.
+        let back: str = "${tmp}/back"
+        let _ = vessel.update.must(["cp", "-p", report.previous.clone(), back.clone()], SHORT_NS, "${u.name} does not stay up with ${tag}, and '${report.previous}' cannot be put back", run)?
+        let _ = vessel.update.must(["mv", "-f", back, req.exe.clone()], SHORT_NS, "${u.name} does not stay up with ${tag}, and '${report.previous}' cannot be put back", run)?
+        let down: Vec<str> = []
+        for n in report.restarted { if !vessel.update.restarted(n.clone(), run) { down.push(n.clone()) } }
+        fail vessel.update.failed("${u.name} does not stay up with ${tag}, so ${vessel.update.VERSION} is back${if down.len() > 0u64 { ", but ${std.text.join(down, ", ")} does not run" } else { " and runs" }}. See journalctl -u ${u.name}")
+    }
+    report
+}
+
+/// Restarts a service and tells whether it stays up.
+priv fn restarted(name: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool {
+    // After several quick failures systemd refuses to start it.
+    let _ = run(vessel.exec.RunSpec { argv: ["systemctl", "reset-failed", name.clone()], timeout_ns: SHORT_NS })
+    if !run(vessel.exec.RunSpec { argv: ["systemctl", "restart", name.clone()], timeout_ns: LONG_NS }).ok { return false }
+    let _ = run(vessel.exec.RunSpec { argv: ["sleep", "5"], timeout_ns: SHORT_NS })
+    let r = run(vessel.exec.RunSpec { argv: ["systemctl", "show", name.clone(), "-p", "ActiveState", "-p", "NRestarts"], timeout_ns: SHORT_NS })
+    // One that systemd had to start again is not well, although it may be up at this moment.
+    r.ok && r.stdout.contains("ActiveState=active\n") && r.stdout.contains("NRestarts=0\n")
+}
+
+pub fn service_text(exe: str) -> str {
+    """
+    [Unit]
+    Description=Update Vessel
+    Wants=network-online.target
+    After=network-online.target
+    StartLimitIntervalSec=12h
+    StartLimitBurst=8
+
+    [Service]
+    Type=oneshot
+    ExecStart=${exe} update --restart
+    # Tries again when a deploy or a backup was running.
+    Restart=on-failure
+    RestartSec=15min
+    """
+}
+
+pub fn timer_text() -> str {
+    """
+    [Unit]
+    Description=Update Vessel every day
+
+    [Timer]
+    OnCalendar=daily
+    RandomizedDelaySec=4h
+    Persistent=true
+
+    [Install]
+    WantedBy=timers.target
+    """
+}
+
+/// `vessel update auto on|off|status`
+pub fn auto(word: str, exe: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.update.AutoReport fails { vessel.err.VError } {
+    let service: str = "${vessel.update.UNIT_DIR}/vessel-update.service"
+    let timer: str = "${vessel.update.UNIT_DIR}/vessel-update.timer"
+    if word == "status" {
+        let r = run(vessel.exec.RunSpec { argv: ["systemctl", "is-enabled", "vessel-update.timer"], timeout_ns: SHORT_NS })
+        return vessel.update.AutoReport { auto: if r.ok { "on" } else { "off" } }
+    }
+    if word != "on" && word != "off" { fail vessel.err.VError.BadRequest { message: "usage: vessel update auto on|off|status" } }
+    if run(vessel.exec.RunSpec { argv: ["id", "-u"], timeout_ns: SHORT_NS }).stdout.trim() != "0" { fail vessel.err.VError.Forbidden { message: "only root can change this; use sudo" } }
+    if word == "off" {
+        let _ = run(vessel.exec.RunSpec { argv: ["systemctl", "disable", "--now", "vessel-update.timer"], timeout_ns: SHORT_NS })
+        let _ = vessel.update.must(["rm", "-f", "--", service, timer], SHORT_NS, "cannot remove the timer", run)?
+        let _ = vessel.update.must(["systemctl", "daemon-reload"], SHORT_NS, "cannot reload systemd", run)?
+        return vessel.update.AutoReport { auto: "off" }
+    }
+    let cut: Vec<str> = exe.split("/")
+    let dir: str = vessel.settings.slice(exe, 0u64, exe.len() - cut[cut.len() - 1u64].len())
+    // root would run whatever the owner puts there.
+    let owners: str = vessel.update.must(["stat", "-c", "%u", exe.clone(), dir], SHORT_NS, "cannot check '${exe}'", run)?
+    if owners.trim() != "0\n0" { fail vessel.err.VError.Forbidden { message: "'${exe}' does not belong to root; install Vessel in /usr/local/bin first" } }
+    for f in [(service, vessel.update.service_text(exe)), (timer, vessel.update.timer_text())] {
+        let r = run(vessel.exec.RunSpec { argv: ["sh", "-c", r#"umask 022; cat > "$1""#, "sh", f.0.clone()], stdin: f.1.clone(), timeout_ns: SHORT_NS })
+        if !r.ok { fail vessel.update.failed("cannot write '${f.0}'") }
+    }
+    let _ = vessel.update.must(["systemctl", "daemon-reload"], SHORT_NS, "cannot reload systemd", run)?
+    let _ = vessel.update.must(["systemctl", "enable", "--now", "vessel-update.timer"], SHORT_NS, "cannot start the timer", run)?
+    vessel.update.AutoReport { auto: "on" }
+}
+
+/// See `update`. Leaves the schema of the database alone.
+pub fn look(db: str, copy: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Result<i64, str> needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        // Opening a database that is not there would make one.
+        if !std.sys.Fs.exists(db.clone())? { return Result.Err("it is not there") }
+        provide { sql.sqlite.Open(db.clone(), .{}) } {
+            let open: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM jobs WHERE state IN ('queued', 'running') AND principal <> ?", [sql.text(vessel.deploy.LOCAL_PRINCIPAL)])?
+            if copy.len() > 0u64 {
+                // Nobody can write meanwhile. `cp`, because closing the file here would drop the locks of this process.
+                let copied: bool = sql.tx_write({ mut _tx =>
+                    let one: bool = run(vessel.exec.RunSpec { argv: ["cp", db.clone(), copy.clone()], timeout_ns: SHORT_NS }).ok
+                    let wal: bool = try { std.sys.Fs.exists("${db}-wal")? } catch { _ => false }
+                    one && (!wal || run(vessel.exec.RunSpec { argv: ["cp", "${db}-wal", "${copy}-wal"], timeout_ns: SHORT_NS }).ok)
+                })?
+                if !copied { return Result.Err("cannot copy its files") }
+            }
+            if copy.len() > 0u64 {
+                // Makes it one file.
+                provide { sql.sqlite.Open(copy.clone(), .{}) } { let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)? }
+            }
+            Result.Ok(open)
+        }
+    } catch {
+        std.sys.IoError { .. } => Result.Err("no permission; run this as root"),
+        e => Result.Err(std.text.show(e)),
+    }
+}

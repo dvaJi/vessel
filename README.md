@@ -76,23 +76,25 @@ Vessel is a pre-alpha MVP for agents, CI and small teams. The others are finishe
 
 Memory: Vessel measured by us on a laptop, without `cloudflared`; the others are from [Gocker's benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md), which counts their built-in web servers and databases too. Full table with sources: [docs/comparison.md](docs/comparison.md).
 
-## Quick start
+## Install
 
-Prerequisites: **Blood 0.0.23** (pinned), Clang 16+ (`lld` on Linux, `lld-link`/MSVC tools on Windows), `curl`, Docker + Compose plugin for live deployments.
+On Linux, x86-64 or ARM64. The script downloads the newest release, checks its SHA-256 and installs one binary, which is the CLI, the daemon and the panel:
 
 ```sh
-# 1. Install the pinned Blood toolchain (Linux/macOS)
-curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.23
-export PATH="$HOME/.blood/bin:$PATH"
-
-# 2. Build and verify (Linux/macOS; Windows: see docs/development.md)
-blood pkg lock && blood pkg fetch      # relock per platform (see note below)
-blood check
-blood lint
-blood test                             # 177 tests
-blood build vessel.main -o ./vessel
+curl -fsSL https://vesselops.dev/install.sh | sudo sh     # to /usr/local/bin
+curl -fsSL https://vesselops.dev/install.sh | sh          # without root: to ~/.local/bin
 ```
+
+Or take it from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
+
+```sh
+sudo vessel update --restart      # install the newest release and restart the services
+sudo vessel update auto on        # do that every day
+```
+
+See [Upgrade](docs/deployment.md#upgrade) for what an update checks and what it leaves to you. There are no binaries for Windows and macOS yet: [build from source](docs/development.md).
+
+## Quick start
 
 First local workflow:
 
@@ -146,6 +148,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 
 | Path | Purpose |
 |---|---|
+| `update.blood` | `vessel version`, `vessel update` |
 | `main.blood`, `cli.blood` | Entry point, argument parser, per-command CLI handlers, JSON envelopes |
 | `panel*.blood` | `vessel panel`: people, sessions, servers over SSH, the page |
 | `lifecycle.blood` | stop, start and remove an app |
@@ -156,7 +159,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |
 | `build*.blood`, `github.blood` | builds from GitHub |
 | `store.blood`, `model.blood`, `policy.blood`, `errors.blood`, `fleet.blood` | SQLite store (schema versioning, durable pragma), schemas/validation, role matrix, errors, inventory/fleet |
-| `*_tests.blood` | 177 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
+| `*_tests.blood` | 185 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
 | `docs/` | Documentation set starting at [docs/index.md](docs/index.md) |
 | `.github/workflows/`, `Dockerfile`, `.dockerignore`, `Makefile`, `scripts/` | CI/release, container image, local tasks, Linux/sshd e2e scripts |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background design brief and technical evaluation |

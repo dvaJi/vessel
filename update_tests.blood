@@ -1,0 +1,171 @@
+// Tests for vessel.update: finding, checking and installing a release.
+namespace vessel.tests.update;
+
+const SUM: str = "1111111111111111111111111111111111111111111111111111111111111111"
+const UNITS: str = "ExecStart={ path=/usr/local/bin/vessel ; argv[]=/usr/local/bin/vessel --db /var/lib/vessel/vessel.db daemon --state-dir /s ; ignore_errors=no ; pid=7 }\nId=vessel.service\n\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd daemon ; pid=1 }\nId=ssh.service\n\nId=vessel-proxy.service\nExecStart={ path=/usr/local/bin/vessel ; argv[]=/usr/local/bin/vessel proxy run ; pid=8 }\n\nId=vessel-panel.service\nExecStart={ path=/usr/local/bin/vessel ; argv[]=/usr/local/bin/vessel panel run --dir /p ; pid=9 }\n"
+
+struct Box {
+    calls: Vec<str> = [],
+    newest: str = "v9.0.0",
+    sum: str = SUM,
+    says: str = "9.0.0",
+    schema: i64 = 6i64,
+    /// A command that has this in it fails.
+    broken: str = "",
+    /// The new daemon ends at once. The one from before does not.
+    crashes: bool = false,
+    restored: bool = false,
+    open: i64 = 0i64,
+}
+
+priv fn host(mut b: Box, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let line: str = std.text.join(spec.argv, " ")
+    b.calls.push(line.clone())
+    if b.broken.len() > 0u64 && line.contains(b.broken.clone()) { return vessel.exec.RunResult { exit_code: 1i64, stderr: "it broke\n" } }
+    let out: str = ""
+    if line.ends_with("/latest") { out = "https://github.com/dvaJi/vessel/releases/tag/${b.newest}" }
+    if line.ends_with("SHA256SUMS.txt") { out = "${SUM}  vessel-linux-arm64.tar.gz\n${SUM}  vessel-linux-x64.tar.gz\n" }
+    if line.starts_with("sha256sum") { out = "${b.sum}  file\n" }
+    if line.starts_with("mktemp") { out = "/usr/local/bin/.vessel-update.abc\n" }
+    if line.starts_with("systemctl show *") { out = UNITS.clone() }
+    if line.starts_with("systemctl show vessel") { out = if b.crashes && !b.restored { "ActiveState=active\nNRestarts=3\n" } else { "ActiveState=active\nNRestarts=0\n" } }
+    if line.ends_with("vessel-linux-x64 version") { out = std.json.encode(vessel.update.VersionInfo { version: b.says.clone(), schema_version: b.schema }) }
+    if line.starts_with("mv ") && line.contains("/back ") { b.restored = true }
+    if line == "id -u" { out = "0\n" }
+    if line.starts_with("stat ") { out = "0\n0\n" }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+priv fn ask(mut b: Box, to: str, check: bool, restart: bool) -> Result<vessel.update.Report, vessel.err.VError> {
+    let req = vessel.update.Request { exe: "/usr/local/bin/vessel", releases: vessel.update.RELEASES_URL, arch: "x64", to: to.clone(), check, restart }
+    let open: i64 = b.open
+    try { Result.Ok(vessel.update.update(req, { s => host(mut b, s) }, { _, _ => Result.Ok(open) })?) } catch { e => Result.Err(e) }
+}
+
+priv fn why(r: Result<vessel.update.Report, vessel.err.VError>) -> str {
+    match r { Result.Ok(_) => "no error", Result.Err(e) => vessel.err.detail(e.clone()).message }
+}
+
+priv fn swapped(b: Box) -> bool {
+    for c in b.calls { if c.starts_with("mv ") { return true } }
+    false
+}
+
+test "versions are three numbers and compare as numbers" {
+    let ten = vessel.update.parse("v0.10.0") ?? []
+    let nine = vessel.update.parse("0.9.12") ?? []
+    assert vessel.update.newer(ten.clone(), nine.clone())
+    assert !vessel.update.newer(nine, ten.clone())
+    assert !vessel.update.newer(ten.clone(), ten)
+    for bad in ["", "v1", "1.2", "1.2.3.4", "1.2.x", "1.2.3-rc1", "v1.2.3/../..", "1..3", "latest"] { assert vessel.update.parse(bad) is Option.None }
+    assert vessel.update.parse(vessel.update.VERSION) is Option.Some(_)
+}
+
+test "finds the services of this binary, and the database of the daemon" {
+    let found = vessel.update.units(UNITS, "/usr/local/bin/vessel")
+    assert found.len() == 3u64
+    assert found[0].name == "vessel.service" && found[0].kind == "daemon" && found[0].db == "/var/lib/vessel/vessel.db"
+    assert found[1].name == "vessel-proxy.service" && found[1].kind == "proxy"
+    assert found[2].name == "vessel-panel.service" && found[2].kind == "other"
+    assert vessel.update.units(UNITS, "/usr/local/bin/other").len() == 0u64
+}
+
+test "update: only looks with --check, and does nothing without a later release" {
+    let b = Box {}
+    let r = ask(mut b, "", true, true)
+    assert r is Result.Ok(_)
+    match r { Result.Ok(x) => { assert x.update_available && !x.updated && x.latest == "9.0.0" }, Result.Err(_) => () }
+    assert b.calls.len() == 1u64
+    b.newest = "v0.0.1"
+    match ask(mut b, "", false, true) { Result.Ok(x) => { assert !x.update_available && !x.updated }, Result.Err(_) => { assert false } }
+    assert b.calls.len() == 2u64
+    b.newest = "latest"
+    assert why(ask(mut b, "", false, true)).contains("has no version")
+    assert why(ask(mut b, "../x", false, true)).contains("--to needs a release")
+}
+
+test "update: replaces the binary, restarts all but the proxy" {
+    let b = Box {}
+    match ask(mut b, "", false, true) {
+        Result.Ok(x) => {
+            assert x.updated && x.previous == "/usr/local/bin/vessel.old"
+            assert x.backups == ["/var/lib/vessel/vessel.db.before-update"]
+            assert x.restarted == ["vessel.service", "vessel-panel.service"]
+            assert x.needs_restart == ["vessel-proxy.service"]
+        }
+        Result.Err(e) => { assert vessel.err.detail(e.clone()).message == "" }
+    }
+    let all: str = std.text.join(b.calls.clone(), "\n")
+    assert all.contains("--proto =https")
+    assert all.contains("vessel-linux-x64 --db /usr/local/bin/.vessel-update.abc/control-0.db status")
+    assert !all.contains("restart vessel-proxy")
+    assert b.calls[b.calls.len() - 1u64] == "rm -rf -- /usr/local/bin/.vessel-update.abc"
+    let quiet = Box {}
+    match ask(mut quiet, "", false, false) { Result.Ok(x) => { assert x.updated && x.restarted.len() == 0u64 && x.needs_restart.len() == 3u64 }, Result.Err(_) => { assert false } }
+}
+
+test "update: a release that fails a check changes nothing" {
+    let sum = Box { sum: "2222" }
+    assert why(ask(mut sum, "", false, true)).contains("published SHA-256")
+    assert !swapped(sum)
+    let other = Box { says: "8.0.0" }
+    assert why(ask(mut other, "", false, true)).contains("says that it is 8.0.0")
+    assert !swapped(other)
+    let old = Box { schema: 5i64 }
+    assert why(ask(mut old, "", false, true)).contains("cannot open the control database")
+    assert !swapped(old)
+    let refuses = Box { broken: "control-0.db status" }
+    assert why(ask(mut refuses, "", false, true)).contains("so nothing was changed")
+    assert !swapped(refuses)
+    let busy = Box { open: 2i64 }
+    assert why(ask(mut busy, "", false, true)).contains("2 unfinished job(s)")
+    assert !swapped(busy)
+    let denied = Box { broken: "mktemp" }
+    assert why(ask(mut denied, "", false, true)).contains("sudo")
+}
+
+test "update: puts the old binary back when the daemon does not stay up" {
+    let b = Box { crashes: true }
+    let said: str = why(ask(mut b, "", false, true))
+    assert said.contains("is back and runs")
+    assert b.restored
+    // An upgraded database would not open with the old one.
+    let newer = Box { crashes: true, schema: 7i64 }
+    assert why(ask(mut newer, "", false, true)).contains("was not put back")
+    assert !newer.restored
+}
+
+test "update auto: a timer, for a binary that only root can change" {
+    let b = Box {}
+    let on: str = try { vessel.update.auto("on", "/usr/local/bin/vessel", { s => host(mut b, s) })?.auto.clone() } catch { e => vessel.err.detail(e.clone()).message }
+    assert on == "on"
+    assert b.calls[b.calls.len() - 1u64] == "systemctl enable --now vessel-update.timer"
+    assert vessel.update.service_text("/usr/local/bin/vessel").contains("\nExecStart=/usr/local/bin/vessel update --restart\n")
+    let mine: str = try {
+        vessel.update.auto("on", "/home/ann/vessel", { s => if s.argv[0] == "stat" { vessel.exec.RunResult { ok: true, stdout: "1000\n1000\n" } } else { host(mut b, s) } })?.auto.clone()
+    } catch { e => vessel.err.detail(e.clone()).message }
+    assert mine.contains("does not belong to root")
+}
+
+/// `cp` without a process.
+priv fn cp(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    vessel.exec.RunResult { ok: try { let _ = std.sys.Fs.write(spec.argv[2].clone(), std.sys.Fs.read(spec.argv[1].clone())?)?; true } catch { _ => false } }
+}
+
+test "update: copies a database into one file, and counts its open jobs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vessel-update")?
+        defer { let _ = try { std.r#test.TempDir.close(move dir)?; true } catch { _ => false } }
+        let db: str = "${dir.path()}/control.db"
+        let copy: str = "${dir.path()}/copy.db"
+        provide { sql.sqlite.Open(db.clone(), .{}) } {
+            vessel.store.init_schema()?
+            let _ = sql.exec("INSERT INTO jobs(principal, role, kind, target, state) VALUES('ann', 'administrator', 'deploy', 't', 'running'), ('operator', 'administrator', 'deploy', 't', 'running')", [])?
+        }
+        assert vessel.update.look(db.clone(), copy.clone(), { s => cp(s) }) == Result.Ok(1i64)
+        // All of it is in the one file.
+        let _ = try { std.sys.Fs.remove("${copy}-wal")?; true } catch { _ => false }
+        assert vessel.update.look(copy.clone(), "", { s => cp(s) }) == Result.Ok(1i64)
+        assert vessel.update.look("${dir.path()}/none.db", "", { s => cp(s) }) is Result.Err(_)
+    }
+}

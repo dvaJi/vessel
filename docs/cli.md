@@ -57,6 +57,8 @@
 | `backup target add`, `remove` | Connect or forget a bucket | yes | administrator |
 | `restore` | Replace the data of a database, or of an app that uses SQLite, with a backup | yes | administrator |
 | `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
+| `version` | Version of this binary and of the database it uses | no | local only |
+| `update`, `update auto` | Replace this binary with a [release](deployment.md#upgrade), once or every day | no | local only |
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |
 | `mcp` | [MCP server](mcp.md) for assistants on stdin/stdout | no | role of the OS user, via the daemon |
@@ -387,6 +389,27 @@ Adds a person with the role `administrator`, `deployment_agent` or `observer` an
 
 Serves the Unix-socket RPC endpoint (Linux/macOS only; Windows fails with `unsupported`) using the `--db` control database. It removes a stale socket path before listening, dispatches requests as peer-uid identities (with a 10 s bounded read per connection and a 64 KiB request cap), runs deploys and rollbacks [in the background](daemon-rpc.md#jobs) and runs until killed. The provider selected at startup is used for `apply` requests. Under systemd, set a umask/group so the socket is reachable by the principal users (the socket is peer-uid authenticated, so access can be granted to the principal uids' group; see [Daemon and RPC](daemon-rpc.md) and [Deployment and releases](deployment.md)).
 
+### `vessel version` / `--version`
+
+`{"version":"0.2.0","schema_version":6}`. `schema_version` is that of the control database.
+
+### `vessel update [--check] [--to v0.2.0] [--restart]`
+
+Replaces this binary with the newest release, or with the one in `--to` (Linux). [Upgrade](deployment.md#upgrade) says what it checks first.
+
+- `--check` only looks: see `update_available`.
+- `--restart` also restarts the running systemd services of this binary, except the proxy. It answers `conflict` while the daemon has a job that is not finished.
+
+```json
+{"current":"0.2.0","latest":"0.3.0","update_available":true,"updated":true,"path":"/usr/local/bin/vessel","previous":"/usr/local/bin/vessel.old","backups":["/var/lib/vessel/vessel.db.before-update"],"restarted":["vessel.service"],"needs_restart":["vessel-proxy.service"]}
+```
+
+It needs to write to the directory of the binary, so use `sudo` for `/usr/local/bin`. `VESSEL_RELEASES_URL` names another place for the releases, with the paths of GitHub (`/latest`, `/download/TAG/FILE`).
+
+### `vessel update auto on|off|status`
+
+Adds or removes the systemd timer `vessel-update.timer`, which runs `vessel update --restart` once a day. Needs root, and a binary that belongs to root.
+
 ### `vessel help` / `--help` / `-h`
 
 Prints usage text (no database touched).
@@ -420,6 +443,8 @@ Prints usage text (no database touched).
 | `--cloudflare-config PATH` | `apply`, `daemon` | curl config holding the Cloudflare API token (default `/etc/vessel/cloudflare-curl.conf`) |
 | `--plan ID` | `apply` | plan id (required) |
 | `--to RELEASE_ID` | `rollback` | target release id (required) |
+| `--to TAG` | `update` | this release instead of the newest |
+| `--check`, `--restart` | `update` | only look; restart the services too |
 | `--to WORKLOAD` | `db connect` | app that gets the address (required) |
 | `--delete-data` | `remove` | also delete the volume and the app's own variables and secrets |
 | `--dry-run` | `rollback`, `secrets sync` | plan only / check sources without side effects |
