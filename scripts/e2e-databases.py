@@ -202,6 +202,7 @@ threading.Thread(target=watch_args, daemon=True).start()
 sh("docker", "volume", "create", "vessel-e2edb-s3")
 sh("docker", "run", "--rm", "-v", "vessel-e2edb-s3:/data", "--entrypoint", "mkdir", RCLONE, "-p", "/data/backups")
 sh("docker", "run", "-d", "--name", S3, "-v", "vessel-e2edb-s3:/data", "-e", f"RCLONE_AUTH_KEY=\"{KEY},{SECRET}\"", RCLONE, "serve", "s3", "--addr", ":8080", "/data")
+seen_args.clear()  # The S3 server above gets its key from this test, not from Vessel.
 ADDR = sh("docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", S3).stdout.strip()
 
 v = Vessel("one", "here", "e2edb")
