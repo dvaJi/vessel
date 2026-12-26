@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 - `vessel rpc` needs only stdio, `std.sys.Unix` and `std.sys.Net`; it opens **no database** (so it works as an unprivileged SSH forced command).
-- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 2`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
+- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 4`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
 - Local CLI mode is separate: it runs in-process against the local DB as principal `operator`/`administrator`. See [CLI reference](cli.md).
 
 ## Principals and identity
@@ -40,11 +40,11 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 
 | Role | Ops allowed (RPC) | Environment restriction |
 |---|---|---|
-| `observer` | `status`, `servers.list`, `routes.list`, `job.get`, `logs`, `history` | — |
-| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback` | not `production` (plan/deploy/rollback) |
+| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets` | — |
+| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `db.connect`, `backup.run`, `backup.plan` | none of these in `production` |
 | `production_ci` | those reads + `deploy`, `rollback` | no plan/apply; placements must already exist; production requires an image digest |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
-| `administrator` | everything | — |
+| `administrator` | everything; only this role may use `db.create`, `backup.target.set`, `backup.target.remove`, `restore` and `audit.list` | — |
 | `panel` | nothing of its own except `whoami`; acts for a person with the role in `actor_role` | that role's |
 
 Denied calls return `{"ok":false,...,"error_code":"forbidden","error_message":"role '<role>' cannot ..."}`. Ops that mutate policy/state check the matrix inside the operation as well (`plan.create`, `apply`, `deploy`, `rollback`), so a direct RPC call cannot bypass role checks. RPC dispatch checks the role **before** decoding payloads for those ops, so an unauthorized caller always receives `forbidden` rather than a payload validation error.

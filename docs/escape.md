@@ -83,7 +83,7 @@ restic snapshots
 restic restore SNAPSHOT_ID --target ./restored
 ```
 
-Load the file with the database's own tool: `pg_restore`, `mysql`, `mongorestore --archive`, or start Valkey with it as `dump.rdb`.
+The dump is `./restored/work/dump`. Load it with the database's own tool: `pg_restore`, `mysql`, `mongorestore --archive`, or start Valkey with it as `dump.rdb`.
 
 ## Control database backup and restore
 

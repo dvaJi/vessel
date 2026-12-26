@@ -19,8 +19,8 @@ As of 25 December 2026. **Choose one of the other three if you want a finished p
 | Variables per environment | yes | yes | yes | yes, with a separate set for previews |
 | Secrets that nobody can read back | yes, encrypted with `age` | yes, encrypted | not checked; can use an external secret manager | yes, a variable can be locked |
 | Ready-made apps | 6 templates | yes | yes | yes |
-| Managed databases | yes, PostgreSQL, MySQL, MongoDB and Valkey | yes | yes | yes |
-| Database backups to S3 | yes, encrypted, also to R2 | yes | yes | yes |
+| Managed databases | yes (PostgreSQL, MySQL, MongoDB, Valkey) | yes | yes | yes |
+| Database backups to S3 | yes (encrypted; S3 or R2) | yes | yes | yes |
 | Several servers | one panel over SSH, with a daemon on each | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
 | Who may do what | 5 fixed roles by OS user, 3 for people in the panel | people, roles, API keys | owner, admin, member; custom roles are Enterprise | teams with roles |
 | For assistants | JSON CLI and JSON RPC over SSH | MCP server, CLI, API | MCP server, CLI, API | MCP server, CLI, API |

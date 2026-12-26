@@ -100,7 +100,7 @@ Ask the human before running installers or changing a host if your harness requi
 
 ## Safe operating flow
 
-1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 3\`.
+1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 4\` on master.
 2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. For the Cloudflare provider, the inventory JSON also carries \`zones[].zone_id\` and \`servers[].tunnel_id\`.
 3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload. For n8n, Uptime Kuma, Umami, Grafana, Vaultwarden or Forgejo, \`vessel app new NAME --server ALIAS --host HOSTNAME --exposure public|access\` writes the manifest and prints the steps.
 4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states.
@@ -121,22 +121,22 @@ Request line (one per connection, maximum 64 KiB):
 Payloads are JSON-encoded strings. Response:
 
 \`\`\`json
-{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":3,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
+{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":4,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
 \`\`\`
 
-Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
+Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`db.list\`, \`db.create\`, \`db.connect\`, \`backup.list\`, \`backup.targets\`, \`backup.target.set\`, \`backup.target.remove\`, \`backup.plan\`, \`backup.run\`, \`restore\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
 
-On master, not in ${RELEASE_TAG}: the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
+On master, not in ${RELEASE_TAG}: the \`db.*\`, \`backup.*\` and \`restore\` ops create databases and back them up. Also, the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
 
 Roles and capabilities (checked before payload decode on mutating ops):
 
 | Role | Allowed ops | Environment rule |
 | --- | --- | --- |
-| observer | status, servers.list, routes.list, job.get, logs, history, settings.list | none |
-| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset | not production |
+| observer | status, servers.list, routes.list, job.get, logs, history, settings.list, db.list, backup.list, backup.targets | none |
+| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset, db.connect, backup.run, backup.plan | not production |
 | production_ci | reads + deploy, rollback | production requires digest; cannot plan/apply |
 | edge_operator | reads + plan.create, apply | none |
-| administrator | everything, including audit.list | none |
+| administrator | everything, including audit.list, db.create, backup.target.set, backup.target.remove and restore | none |
 | panel | only for the web panel: acts for the person it names, with that person's role | that role's |
 
 Identity comes from the Unix socket peer uid and the \`principals\` table. Payloads cannot choose a principal or role; only the web panel may name the person it asks for. A stalled connection is closed after a 10 second read deadline. Production images must contain \`@sha256:\`.
@@ -150,7 +150,7 @@ Identity comes from the Unix socket peer uid and the \`principals\` table. Paylo
 - Treat \`apply\` failures as expected compensation behavior: inspect route states (\`access_only\`, \`rolled_back\`) and the failure message before retrying.
 - Use \`--dry-run\` on rollback when you need to verify the plan before changing anything. Prefer idempotency keys for deploy/rollback retries.
 - Never print or export tokens. Use the 0600 curl config for Cloudflare; keys for SOPS/age remain on the host.
-- Escalate to a human for: removing principals, deleting databases or backups, changing firewall or SSH config, enabling billing, rotating tokens, or anything outside the explicit plan.
+- Escalate to a human for: removing principals, restoring a backup (it replaces live data), deleting databases or backups, changing firewall or SSH config, enabling billing, rotating tokens, or anything outside the explicit plan.
 
 ## Boundaries you must state honestly
 

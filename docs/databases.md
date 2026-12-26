@@ -17,13 +17,22 @@ You need Docker and `age` on the server, which must be in the [inventory](manife
 
 ## Create one
 
+Run every command on this page as the daemon's user, with its database and state directory:
+
 ```sh
-AT="--server hel-1 --project shop --env production"
-vessel db create postgres main-db $AT --memory 512m
-vessel db connect main-db --to api $AT       # stores DATABASE_URL as a secret of `api`
-vessel deploy api $AT --image ...            # the app gets it with its next deploy
+alias v='sudo -u vessel vessel --db /var/lib/vessel/vessel.db --state-dir /var/lib/vessel/state'
 ```
 
+**Without these options Vessel uses a separate database in the current directory.** The daemon and the panel would not see your databases, and a schedule stored there would never run.
+
+```sh
+AT="--server hel-1 --project shop --env production"
+v db create postgres main-db $AT --memory 512m
+v db connect main-db --to api $AT       # stores DATABASE_URL as a secret of `api`
+v deploy api $AT --image ...            # the app gets it with its next deploy
+```
+
+- `db create` reads the inventory from `vessel-inventory.json` in the current directory; `--inventory PATH` names another file.
 - The password is made on the server and stored as an encrypted [secret](deployment.md#variables-and-secrets). No command shows it.
 - The first secret of a server creates a key. **Copy that key to another place**; `new_key` in the output says where it is.
 - `--as NAME` stores the address under another name. `--replace` overwrites one that exists.
@@ -42,25 +51,27 @@ Create a bucket and a key that may read, write and delete objects in it. Use **a
 
 ```sh
 # Cloudflare R2
-vessel backup target add r2 --server hel-1 --account ACCOUNT_ID --bucket shop-backups --access-key KEY_ID < secret-key.txt
+v backup target add r2 --server hel-1 --account ACCOUNT_ID --bucket shop-backups --access-key KEY_ID < secret-key.txt
 # Amazon S3
-vessel backup target add s3 --server hel-1 --region eu-central-1 --bucket shop-backups --access-key KEY_ID < secret-key.txt
+v backup target add s3 --server hel-1 --region eu-central-1 --bucket shop-backups --access-key KEY_ID < secret-key.txt
 # any other S3 service
-vessel backup target add minio --server hel-1 --endpoint https://s3.example.com --bucket shop-backups --access-key KEY_ID < secret-key.txt
+v backup target add minio --server hel-1 --endpoint https://s3.example.com --bucket shop-backups --access-key KEY_ID < secret-key.txt
 ```
 
 The secret key comes from standard input. Vessel tries the bucket at once and says what is wrong. To correct something, run the command again with the same name.
 
-**The output has a `password`. Keep it somewhere other than this server.** The backups are encrypted with it, and it is shown only this once. Without it nobody can read them when the server is lost.
+**The output has a `password`. Keep it somewhere other than this server.** The backups are encrypted with it, and it is shown only once: by the first `backup target add`, **even if connecting failed**. A retry does not show it again. Without it nobody can read the backups when the server is lost.
+
+If you missed it and have no backups there yet, remove the target (`v backup target remove r2 --server hel-1`) and add it again with another `--path`.
 
 Backups are made with [Restic](https://restic.net), which runs in a container. They are encrypted before they leave the server, and only what changed is uploaded. They go to `vessel/SERVER` in the bucket; `--path` changes that.
 
 ## Back up
 
 ```sh
-vessel backup schedule main-db $AT --every daily --at 3
-vessel backup run main-db $AT                # one now
-vessel backup list --server hel-1
+v backup schedule main-db $AT --every daily --at 3
+v backup run main-db $AT                # one now
+v backup list --server hel-1
 ```
 
 | `--every` | When, in UTC |
@@ -70,7 +81,7 @@ vessel backup list --server hel-1
 | `weekly` | the same, on `--weekday` (0 is Sunday) |
 | `off` | ends the schedule; the backups stay |
 
-The [daemon](daemon-rpc.md) has to run for schedules. A backup that was missed while it was down is made up for once.
+The [daemon](daemon-rpc.md) has to run for schedules, with the same `--db` that the schedule was stored in. A backup that was missed while it was down is made up for once.
 
 | Backup | Kept |
 |---|---|
@@ -78,14 +89,14 @@ The [daemon](daemon-rpc.md) has to run for schedules. A backup that was missed w
 | manual | until you delete it with Restic |
 | made before a restore | 14 days |
 
-A dump is first written to the server's disk, so there has to be room for it. A failed backup shows up as a failed job in the panel and in `vessel logs main-db $AT`. Vessel does not send a message about it.
+A dump is first written to the server's disk, so there has to be room for it. A failed backup shows up as a failed job in the panel and in `v logs main-db --server hel-1 --project shop`. A scheduled backup that cannot even start, for example because its bucket is not connected, leaves no job, only a failed `backup` entry in the audit log (**Log** in the panel, or `v audit list`). Vessel does not send a message about either, so look at `v backup list` from time to time.
 
 **Not in these backups:** volumes of other apps, and Vessel's own database and key. Use the [runbook](deployment.md#restic-backups-and-restore-drill) for them.
 
 ## Restore
 
 ```sh
-vessel restore BACKUP_ID --into main-db $AT
+v restore BACKUP_ID --into main-db $AT
 ```
 
 **This replaces what the database holds now.** Stop the apps that write to it, or accept that they fail for a moment. Any database of the same kind can take the backup, so you can try it in a new one first.
@@ -108,7 +119,7 @@ For PostgreSQL, everything belongs to the database's own user afterwards. Rights
 3. Restore. Connect the app and deploy it.
 
 ```sh
-printf '%s\n%s\n' "$SECRET_KEY" "$PASSWORD" | vessel backup target add old --server hel-2 --path vessel/hel-1 --account ACCOUNT_ID --bucket shop-backups --access-key KEY_ID
+printf '%s\n%s\n' "$SECRET_KEY" "$PASSWORD" | v backup target add old --server hel-2 --path vessel/hel-1 --account ACCOUNT_ID --bucket shop-backups --access-key KEY_ID
 ```
 
 Try this once before you need it.
@@ -120,7 +131,7 @@ Add `"database": "postgres"` (or `mysql`, `mongodb`, `valkey`) to its workload i
 Vessel also needs the password. If it is a file in `/etc/vessel/secrets`, store the same value once:
 
 ```sh
-vessel secrets set POSTGRES_PASSWORD $AT --workload umami-db < /etc/vessel/secrets/umami/production/POSTGRES_PASSWORD
+v secrets set POSTGRES_PASSWORD $AT --workload umami-db < /etc/vessel/secrets/umami/production/POSTGRES_PASSWORD
 ```
 
 Umami's own Postgres works this way. New `umami` manifests have the field already.
@@ -140,4 +151,4 @@ Umami's own Postgres works this way. New `umami` manifests have the field alread
 - No deletion of databases from Vessel, no going back to a point in time between two backups, no replicas.
 - No upgrade to another major version.
 - Databases have no address outside the server's Docker network.
-- `scripts/e2e-databases.py` checks all four kinds in CI with real servers, Restic and an S3 server (rclone) on x86-64: restores that are killed half way, thinning out, and reading the backups from a second installation. It has not been run against Amazon S3 or R2 themselves, or on arm64.
+- `scripts/e2e-databases.py` checks all four kinds in CI with real database servers, Restic and rclone's S3 server on x86-64: restores that are killed half way, thinning out, and reading the backups from a second installation. It has not been run against Amazon S3 or R2 themselves, or on arm64.

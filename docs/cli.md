@@ -287,7 +287,7 @@ What they do and what to keep safe: [Databases and backups](databases.md).
 - `backup target add` reads the secret access key from the first line of standard input, and the password of an existing repository from the second.
 - `BACKUP_ID` is an id from `backup list`, or its first eight characters or more.
 - `--target` is only needed when the server has several buckets. Hours and weekdays are in UTC.
-- A schedule is carried out by the daemon that uses the same `--db`.
+- On a server with a daemon, use the daemon's `--db`, `--state-dir` and user, [like this](databases.md#create-one). A schedule in another database never runs.
 
 ### `vessel secrets sync --file MANIFEST.json --source DIR [--base DIR] [--dry-run]`
 
@@ -335,7 +335,7 @@ Prints usage text (no database touched).
 |---|---|---|
 | `--db PATH` | all DB commands, `daemon` | SQLite control DB path (default `.vessel/vessel.db`) |
 | `--inventory PATH` | `server`, `zone`, `fleet status`, `plan` | inventory JSON path (default `vessel-inventory.json`) |
-| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable`, `secrets` | root of the release Compose files and the key for secrets (default `.vessel/data`) |
+| `--state-dir DIR` | `deploy`, `rollback`, `daemon`, `proxy run`, `proxy enable`, `secrets`, `db`, `backup`, `restore` | root of the release Compose files and the key for secrets (default `.vessel/data`) |
 | `--workload NAME` | `vars`, `secrets` | only this workload instead of the whole environment |
 | `--server ALIAS` | `db`, `backup`, `restore`, `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | server alias / destination |
 | `--project NAME` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | project name / disambiguation / filter; required for `vars` and `secrets` |
