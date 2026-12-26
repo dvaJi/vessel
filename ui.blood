@@ -19,7 +19,7 @@ const R_HISTORY: u32 = 11u32
 const R_AUDIT: u32 = 12u32
 const R_AUDIT_BEFORE: u32 = 13u32
 
-const CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+const CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct Started {
@@ -126,8 +126,11 @@ priv fn ask_daemon(socket_path: str, op: str, payload: str) -> http.Response nee
     }
 }
 
-pub fn guarded(move r: http.Response) -> http.Response {
-    r.with_header("Content-Security-Policy", CSP)
+pub fn guarded(move r: http.Response) -> http.Response { vessel.ui.guarded_with(move r, "'none'") }
+
+/// `forms` is where forms of the page may be sent to.
+pub fn guarded_with(move r: http.Response, forms: str) -> http.Response {
+    r.with_header("Content-Security-Policy", "${CSP}; form-action ${forms}")
         .with_header("X-Content-Type-Options", "nosniff")
         .with_header("X-Frame-Options", "DENY")
         .with_header("Referrer-Policy", "no-referrer")
