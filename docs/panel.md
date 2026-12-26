@@ -130,7 +130,7 @@ The panel checks Cloudflare's signature on every request, so a second way into t
 
 Without `--access-team`, `--public-url` puts the password page on the internet. We advise against it: Blood's `http` package is pre-alpha.
 
-**Browsers may get `431`.** The panel's HTTP server takes at most 32 headers and 8 KiB of them per request, and Blood has no setting for that yet. By our count Chrome through Access sends 28 to 29. Leave Cloudflare's "Add visitor location headers" off for this hostname, and keep other cookies away from it.
+**Browsers may get `431`.** The panel's HTTP server takes at most 32 headers and 8 KiB of them per request, and Blood 0.0.23 has no setting for that. The next Blood version has one ([anomalyco/blood#314](https://github.com/anomalyco/blood/issues/314)). By our count Chrome through Access sends 28 to 29. Leave Cloudflare's "Add visitor location headers" off for this hostname, and keep other cookies away from it.
 
 We tested the signature check with tokens we signed ourselves, not against a real Cloudflare account.
 
