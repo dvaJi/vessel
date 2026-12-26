@@ -260,7 +260,7 @@ priv fn serving(rel: vessel.store.ReleaseRow) -> Option<vessel.store.ReleaseRow>
 }
 
 /// Owner name of the proxy lease. The daemon's start gives back what an earlier daemon still held.
-priv fn lease_owner(principal: str, job_id: i64) -> str {
+pub fn lease_owner(principal: str, job_id: i64) -> str {
     if principal == vessel.deploy.LOCAL_PRINCIPAL { "operator-${job_id}" } else { "daemon-${job_id}" }
 }
 
@@ -343,6 +343,7 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
         Option.Some(p) => p,
         Option.None => fail vessel.err.VError.NotFound { what: "placement for '${req.workload}' on '${req.server}'" },
     }
+    vessel.lifecycle.require_staying(placement.clone())?
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
     vessel.db.require_deployable(spec.clone(), placement.clone(), req.image.clone())?
 
@@ -441,7 +442,7 @@ priv fn up(rel: vessel.store.ReleaseRow, secrets: Vec<vessel.settings.NamedValue
 /// Brings back the release that served before. One with its own container may still be running, and then
 /// it stays exactly as it is. It gets the secrets it had, not today's: a wrong new one may be why the
 /// deploy failed.
-priv fn up_again(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db } {
+pub fn up_again(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db } {
     let keep: bool = rel.listen_port > 0i64
     let opened: Result<Vec<vessel.settings.NamedValue>, vessel.err.VError> = try { Result.Ok(vessel.settings.unlock(vessel.settings.started_with(rel.id)?, run)?) } catch { e => Result.Err(e) }
     let secrets: Vec<vessel.settings.NamedValue> = match opened {
@@ -696,6 +697,7 @@ pub fn prepare_rollback(req: vessel.deploy.RollbackRequest, principal: str, role
         Option.Some(p) => p,
         Option.None => fail vessel.err.VError.NotFound { what: "placement for '${req.workload}' on '${req.server}'" },
     }
+    vessel.lifecycle.require_staying(placement.clone())?
     let current_active: i64 = placement.active_release
     let target = match vessel.store.get_release(req.to_release)? {
         Option.Some(r) => r,
@@ -817,6 +819,10 @@ pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel
         vessel.backup.execute(work, run)?
         return
     }
+    if vessel.lifecycle.owns(work.kind.clone()) {
+        vessel.lifecycle.execute(work, run)?
+        return
+    }
     if work.kind == vessel.preview.REMOVE {
         vessel.preview.execute(work, run)?
         return
@@ -845,6 +851,9 @@ pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel
             vessel.store.set_job_progress(work.job_id, "failed", "internal", result_json, "", vessel.store.now_ns())?
         }
     }
+    // A release that took over has changed the status. Everything else puts back what was there before,
+    // and that was a stopped app.
+    if vessel.lifecycle.is_stopped(work.clone())? { vessel.lifecycle.stop_again(work, run)? }
 }
 
 /// Prepares and runs a deploy in the caller (local CLI and tests).
@@ -969,6 +978,8 @@ pub fn recover_interrupted(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) 
         // A restart changes no release, so there is nothing to put back.
         match if job.kind == "restart" { Option<vessel.store.ReleaseRow>.None } else { vessel.store.get_release(known.release)? } {
             Option.Some(rel) => {
+                let place = JobWork { job_id: job.id, kind: job.kind.clone(), server: rel.server.clone(), project: rel.project.clone(), environment: rel.environment.clone(), workload: rel.workload.clone(), release: rel.id, image: "", principal: job.principal.clone(), role: job.role.clone() }
+                let stopped: bool = vessel.lifecycle.is_stopped(place.clone())?
                 finished = job.state == "running" && vessel.deploy.is_active(rel.id)?
                 if finished {
                     vessel.deploy.sweep(rel.clone(), "daemon-${job.id}", run)
@@ -980,6 +991,7 @@ pub fn recover_interrupted(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) 
                             Option.None => (),
                         }
                     }
+                    if stopped && job.state == "running" { vessel.lifecycle.stop_again(place, run)? }
                 }
             }
             Option.None => (),

@@ -1,0 +1,247 @@
+// vessel.lifecycle - stopping, starting and removing an app or database.
+//
+// A stopped app keeps everything and stays stopped, also when the server restarts, until somebody starts or
+// deploys it. Removing first takes the addresses away, in the request itself, because only that has the edge
+// provider. The rest is a job in the queue for deploys. Every step of it can be done again, so a removal
+// that failed half way is finished by asking once more; until then the app can do nothing else.
+namespace vessel.lifecycle;
+
+pub const STOP: str = "stop"
+pub const START: str = "start"
+pub const REMOVE: str = "app-remove"
+
+/// Status of a placement.
+pub const STOPPED: str = "stopped"
+pub const REMOVING: str = "removing"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RemoveRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    /// Also the volume, and the app's own variables and secrets. Without it they stay for an app of the
+    /// same name: the files of a database only open with the password it had.
+    pub delete_data: bool = false,
+}
+
+@derive(std.Json)
+struct Detail { state_dir: str, delete_data: bool = false }
+
+pub fn owns(kind: str) -> bool { kind == STOP || kind == START || kind == REMOVE }
+
+/// Fails for an app that is on its way out.
+pub fn require_staying(p: vessel.store.PlacementRow) fails { vessel.err.VError } {
+    if p.status == REMOVING { fail vessel.err.VError.Conflict { message: "'${p.workload}' is being removed; if that failed, remove it again" } }
+}
+
+priv fn find(server: str, project: str, environment: str, workload: str) -> vessel.store.PlacementRow needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_placement(server.clone(), project.clone(), environment.clone(), workload.clone())? {
+        Option.Some(p) => p,
+        Option.None => fail vessel.err.VError.NotFound { what: "app '${workload}' in '${server}/${project}/${environment}'" },
+    }
+}
+
+priv fn target(p: vessel.store.PlacementRow) -> str { vessel.deploy.job_target(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone()) }
+
+priv fn require_idle(p: vessel.store.PlacementRow) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    match vessel.store.open_jobs(vessel.lifecycle.target(p.clone()), vessel.store.now_ns())?.get_cloned(0u64) {
+        Option.Some(kind) => fail vessel.err.VError.Conflict { message: "'${p.workload}' is busy with another job (${kind}); wait until it is done" },
+        Option.None => (),
+    }
+}
+
+priv fn queued(p: vessel.store.PlacementRow, kind: str, detail: str, principal: str, role: str) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    let id: i64 = vessel.store.insert_job(principal.clone(), role.clone(), kind.clone(), vessel.lifecycle.target(p.clone()), "", "", "", now)?
+    // No release in it: after a crash there is none to put back.
+    vessel.store.set_job_progress(id, "queued", "queued", std.json.encode(vessel.deploy.JobResult {}), "", now)?
+    let work = vessel.deploy.JobWork {
+        job_id: id, kind: kind.clone(), server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(),
+        release: 0i64, image: "", principal: principal.clone(), role: role.clone(), detail: detail.clone(),
+    }
+    vessel.deploy.Prepared { job: vessel.deploy.require_job(id)?, work: Option.Some(work) }
+}
+
+/// Records a `queued` stop or start. `kind` is STOP or START.
+pub fn prepare(q: vessel.lifecycle.AppRequest, kind: str, principal: str, role: str) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "app.${kind}") || !vessel.policy.env_allowed(role.clone(), "app.${kind}", q.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot ${kind} apps in '${q.environment}'" }
+    }
+    let p = vessel.lifecycle.find(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?
+    vessel.lifecycle.require_staying(p.clone())?
+    if p.active_release == 0i64 { fail vessel.err.VError.Conflict { message: "'${q.workload}' has no active release; deploy it first" } }
+    if kind == START && p.status != STOPPED { fail vessel.err.VError.Conflict { message: "'${q.workload}' is not stopped" } }
+    if kind == STOP && p.status == STOPPED { fail vessel.err.VError.Conflict { message: "'${q.workload}' is stopped already" } }
+    vessel.lifecycle.require_idle(p.clone())?
+    vessel.lifecycle.queued(p, kind, "", principal, role)?
+}
+
+// ---- addresses
+
+/// Takes one address away, with the zone and tunnel it was made with: the inventory may say something else
+/// by now. The Access application stays, because Vessel does not know whether it is its own.
+pub fn unroute(r: vessel.store.RouteRow, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) needs { sql.Db } fails { vessel.err.VError } {
+    // Made by the memory provider, or taken back already: there is nothing outside.
+    if r.dns_record_id.len() > 0u64 && !r.dns_record_id.starts_with("${vessel.edge.OP_ENSURE_DNS}:") {
+        let made: vessel.model.PlanRoute = match vessel.plan.made_with(r.server.clone(), r.host.clone())? {
+            Option.Some(m) => m,
+            Option.None => fail vessel.err.VError.Conflict { message: "Vessel no longer knows the zone of ${r.host}" },
+        }
+        let gone = edge(vessel.edge.EdgeOp {
+            kind: vessel.edge.OP_REMOVE_DNS, host: r.host.clone(), path: r.path.clone(), zone: made.zone.clone(), target: r.server.clone(), project: r.project.clone(), environment: r.environment.clone(),
+            account_id: made.account_id.clone(), zone_id: made.zone_id.clone(), tunnel_id: made.tunnel_id.clone(),
+        })
+        // A record that leads somewhere else now is not ours any more.
+        if !gone.ok && !gone.error.contains("not managed by Vessel") { fail vessel.err.VError.Execution { message: "cannot remove the address ${r.host}: ${gone.error}" } }
+        if gone.id == "${vessel.edge.OP_REMOVE_DNS}:${r.host}" { fail vessel.err.VError.Conflict { message: "${r.host} was made at Cloudflare, so this needs the provider cloudflare too: --provider cloudflare" } }
+    }
+    vessel.store.delete_route(r.host.clone())?
+}
+
+// ---- removing
+
+/// Takes the addresses away and records the `queued` removal of the rest.
+pub fn prepare_remove(q: vessel.lifecycle.RemoveRequest, principal: str, role: str, state_dir: str, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "app.remove") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot remove apps" } }
+    let p = vessel.lifecycle.find(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?
+    match vessel.preview.store.named(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())? {
+        Option.Some(v) => fail vessel.err.VError.BadRequest { message: "'${q.workload}' is a preview; remove it as one: vessel previews remove ${v.workload} ${v.pr}" },
+        Option.None => (),
+    }
+    vessel.lifecycle.require_idle(p.clone())?
+    for r in vessel.store.list_routes()? {
+        if r.server == p.server && r.project == p.project && r.environment == p.environment && r.workload == p.workload { vessel.lifecycle.unroute(r, edge)? }
+    }
+    vessel.store.set_placement_active(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone(), p.active_release, REMOVING.clone(), vessel.store.now_ns())?
+    vessel.lifecycle.queued(p, REMOVE.clone(), std.json.encode(Detail { state_dir: state_dir.clone(), delete_data: q.delete_data }), principal, role)?
+}
+
+/// Another app of the same project and environment that has this volume.
+priv fn shares_volume(work: vessel.deploy.JobWork, volume: str) -> Option<str> needs { sql.Db } fails { vessel.err.VError } {
+    for row in vessel.store.list_workloads(work.server.clone(), work.project.clone(), work.environment.clone())? {
+        if row.name == work.workload { continue }
+        let w: vessel.model.WorkloadSpec = match vessel.model.decode_json<vessel.model.WorkloadSpec>(row.spec.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+        if w.volume == volume { return Option.Some(row.name.clone()) }
+    }
+    Option.None
+}
+
+/// Deletes the volume of an app. Returns a line for the job. Docker refuses while a container uses it.
+priv fn drop_volume(work: vessel.deploy.JobWork, volume: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.lifecycle.shares_volume(work.clone(), volume.clone())? { Option.Some(other) => return "volume ${volume}: kept, because '${other}' uses it too\n", Option.None => () }
+    let name: str = "vessel-${work.project}-${work.environment}-${volume}"
+    let listed: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["docker", "volume", "ls", "-q", "--filter", "name=${name}"], timeout_ns: 30_000_000_000u64 })
+    if !listed.ok { fail vessel.err.VError.Execution { message: "cannot list the volumes: ${vessel.deploy.step_line(listed)}" } }
+    let there: bool = false
+    for line in listed.stdout.split("\n") { if line.trim() == name { there = true } }
+    if !there { return "volume ${name}: there is none\n" }
+    let gone: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["docker", "volume", "rm", name.clone()], timeout_ns: 120_000_000_000u64 })
+    if !gone.ok { fail vessel.err.VError.Execution { message: "cannot delete the volume ${name}: ${vessel.deploy.step_line(gone)}" } }
+    "volume ${name}: deleted\n"
+}
+
+priv fn execute_remove(work: vessel.deploy.JobWork, mut log: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let d: Detail = match vessel.model.decode_json<Detail>(work.detail.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let releases: Vec<vessel.store.ReleaseRow> = vessel.store.list_releases(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let proxied: bool = false
+    for r in releases { if r.listen_port > 0i64 { proxied = true } }
+    // First out of the way of the traffic, then gone.
+    vessel.store.set_placement_active(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone(), 0i64, REMOVING.clone(), vessel.store.now_ns())?
+    if proxied {
+        let owner: str = vessel.deploy.lease_owner(work.principal.clone(), work.job_id)
+        defer vessel.proxy.unlock(owner.clone())
+        vessel.proxy.lock(owner.clone())?
+        let res: vessel.exec.RunResult = vessel.proxy.load(Option.None, run)?
+        // The routes are written also when no proxy runs to read them.
+        log = "${log}proxy: ${vessel.deploy.step_line(res)}\n"
+    }
+    let res: vessel.exec.RunResult = vessel.preview.drop_containers(work.clone(), run)
+    if !res.ok { fail vessel.err.VError.Execution { message: "cannot remove the containers: ${vessel.deploy.step_line(res)}" } }
+    log = "${log}containers: removed\n"
+    if spec.volume.len() > 0u64 {
+        let line: str = if d.delete_data { vessel.lifecycle.drop_volume(work.clone(), spec.volume.clone(), run)? } else { "volume vessel-${work.project}-${work.environment}-${spec.volume}: kept\n" }
+        log = "${log}${line}"
+    }
+    vessel.build.forget_all(vessel.build.AppName { server: work.server.clone(), project: work.project.clone(), environment: work.environment.clone(), workload: work.workload.clone() }, d.state_dir.clone(), run)?
+    for r in releases { if r.compose_path.ends_with("/compose.yaml") { vessel.build.drop_dir("${d.state_dir}/releases/${r.id}", run) } }
+    let settings: Vec<str> = []
+    if d.delete_data {
+        settings.push(work.environment.clone())
+        if spec.git.previews.host.len() > 0u64 { settings.push(vessel.preview.store.ENVIRONMENT.clone()) }
+    }
+    vessel.store.forget_app(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone(), settings)?
+    log = "${log}variables and secrets of its own: ${if d.delete_data { "deleted" } else { "kept" }}\n"
+}
+
+// ---- the jobs
+
+/// Stops every container of a workload. They stay, with what is in them.
+priv fn stop_containers(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
+    run(vessel.exec.RunSpec {
+        argv: ["sh", "-c", r#"ids=$(docker ps -q --filter "label=vessel.server=$1" --filter "label=vessel.project=$2" --filter "label=vessel.environment=$3" --filter "label=vessel.workload=$4") || exit 1; [ -z "$ids" ] || docker stop -t 30 $ids"#, "sh", work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone()],
+        timeout_ns: 180_000_000_000u64,
+    })
+}
+
+priv fn mark(work: vessel.deploy.JobWork, status: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let p = vessel.lifecycle.find(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    vessel.store.set_placement_active(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone(), p.active_release, status.clone(), vessel.store.now_ns())?
+}
+
+/// Whether the app of a job was stopped before it. A deploy or rollback that fails then has to leave it so.
+pub fn is_stopped(work: vessel.deploy.JobWork) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_placement(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())? { Option.Some(p) => p.status == STOPPED, Option.None => false }
+}
+
+/// Stops what a failed deploy of a stopped app started again.
+pub fn stop_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let _ = vessel.lifecycle.stop_containers(work.clone(), run)
+    vessel.lifecycle.mark(work, STOPPED.clone())?
+}
+
+priv fn execute_start(work: vessel.deploy.JobWork, mut log: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let p = vessel.lifecycle.find(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let rel: vessel.store.ReleaseRow = match vessel.store.get_release(p.active_release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.Conflict { message: "'${p.workload}' has no active release; deploy it" } }
+    let up: vessel.exec.RunResult = vessel.deploy.up_again(rel.clone(), run)
+    log = "${log}start: ${vessel.deploy.step_line(up.clone())}\n"
+    if !up.ok { fail vessel.err.VError.Execution { message: "it does not start: ${vessel.deploy.step_line(up)}" } }
+    // It runs from here on, also when it does not answer.
+    vessel.lifecycle.mark(work.clone(), "deployed")?
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let (problem, line) = vessel.deploy.check_started(rel, spec, run)
+    log = "${log}${line}"
+    if problem.len() > 0u64 { fail vessel.err.VError.Execution { message: problem } }
+}
+
+/// Runs a prepared job to its end.
+pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.store.set_job_progress(work.job_id, "running", work.kind.clone(), std.json.encode(vessel.deploy.JobResult {}), "", vessel.store.now_ns())?
+    let log: str = ""
+    let why: str = try {
+        if work.kind == STOP {
+            let res: vessel.exec.RunResult = vessel.lifecycle.stop_containers(work.clone(), run)
+            log = "stop: ${vessel.deploy.step_line(res.clone())}\n"
+            if !res.ok { fail vessel.err.VError.Execution { message: "it does not stop: ${vessel.deploy.step_line(res)}" } }
+            vessel.lifecycle.mark(work.clone(), STOPPED.clone())?
+        } else if work.kind == START {
+            vessel.lifecycle.execute_start(work.clone(), mut log, run)?
+        } else {
+            vessel.lifecycle.execute_remove(work.clone(), mut log, run)?
+        }
+        ""
+    } catch { e => vessel.build.text_of(e) }
+    let ok: bool = why.len() == 0u64
+    let at: i64 = vessel.store.now_ns()
+    vessel.store.set_job_progress(work.job_id, if ok { "done" } else { "failed" }, if ok { "done" } else { work.kind.clone() }, std.json.encode(vessel.deploy.JobResult { error: why.clone() }), log, at)?
+    vessel.store.insert_event(at, work.principal.clone(), work.role.clone(), work.kind.clone(), vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone()), if ok { "ok" } else { "failed" }, why)?
+}

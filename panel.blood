@@ -92,7 +92,7 @@ struct Page { before_id: i64 = 0i64 }
 @derive(std.Json)
 struct Events { events: Vec<vessel.panel.store.EventRow> }
 
-priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore build build.list build.log build.auto builder.get builder.set github.status github.app github.token github.disconnect github.repos github.branches preview.list preview.approve preview.remove "
+priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart app.stop app.start app.remove audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore build build.list build.log build.auto builder.get builder.set github.status github.app github.token github.disconnect github.repos github.branches preview.list preview.approve preview.remove "
 
 /// The host part of the public address, or "".
 pub fn public_host(cfg: vessel.panel.Config) -> str { cfg.public_url.replace("https://", "") }
@@ -243,7 +243,7 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
     if action == "call" {
         let c = vessel.panel.decoded<Call>(body)?
         if c.op.contains(" ") || !OPS.contains(" ${c.op} ") { fail vessel.err.VError.BadRequest { message: "the panel does not pass on '${c.op}'" } }
-        if c.op == "deploy" || c.op == "rollback" || c.op == "app.restart" || c.op == "build" || c.op == "build.auto" {
+        if c.op == "deploy" || c.op == "rollback" || c.op == "app.restart" || c.op == "app.stop" || c.op == "app.start" || c.op == "build" || c.op == "build.auto" {
             let scope = vessel.panel.decoded<Scope>(c.payload.clone())?
             if scope.environment == "production" && !(c.op == "rollback" && scope.dry_run) && !(c.op == "build.auto" && !scope.auto) && (scope.workload.len() == 0u64 || c.confirm != scope.workload) {
                 fail vessel.err.VError.BadRequest { message: "this changes production: type the name of the app to confirm" }
@@ -253,6 +253,10 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
         if c.op == "restore" {
             let scope = vessel.panel.decoded<Scope>(c.payload.clone())?
             if scope.workload.len() == 0u64 || c.confirm != scope.workload { fail vessel.err.VError.BadRequest { message: "this replaces the data: type the name of the database to confirm" } }
+        }
+        if c.op == "app.remove" {
+            let scope = vessel.panel.decoded<Scope>(c.payload.clone())?
+            if scope.workload.len() == 0u64 || c.confirm != scope.workload { fail vessel.err.VError.BadRequest { message: "this removes the app: type its name to confirm" } }
         }
         return vessel.panel.ask(cfg, vessel.panel.require_server(c.server.clone())?, me, c.op.clone(), c.payload.clone(), run)?
     }

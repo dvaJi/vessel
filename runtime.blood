@@ -152,6 +152,8 @@ pub fn prepare_restart(req: vessel.runtime.RestartRequest, principal: str, role:
         fail vessel.err.VError.Forbidden { message: "role '${role}' cannot restart apps in '${req.environment}'" }
     }
     let placement = vessel.runtime.require_placement(vessel.runtime.AppQuery { server: req.server.clone(), project: req.project.clone(), environment: req.environment.clone(), workload: req.workload.clone() })?
+    vessel.lifecycle.require_staying(placement.clone())?
+    if placement.status == vessel.lifecycle.STOPPED { fail vessel.err.VError.Conflict { message: "'${req.workload}' is stopped; start it instead" } }
     let rel: vessel.store.ReleaseRow = match vessel.store.get_release(placement.active_release)? {
         Option.Some(r) => r,
         Option.None => fail vessel.err.VError.Conflict { message: "'${req.workload}' has no active release to restart; deploy it first" },

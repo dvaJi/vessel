@@ -200,8 +200,27 @@ def main():
             expect(steps["dry_run"] and steps["steps"], f"rollback preview: {steps}")
             j = job(dan, server, call(dan, server, "rollback", {**where, "workload": "web", "to_release": old})["job_id"])
             expect(j["state"] == "done", f"rollback: {j}")
+
+            app = {**where, "workload": "web"}
+            call(eve, server, "app.stop", app, want=403)
+            j = job(dan, server, call(dan, server, "app.stop", app)["id"])
+            expect(j["state"] == "done", f"stop: {j}")
+            info = call(eve, server, "app.get", app)
+            expect(info["placement"]["status"] == "stopped" and all(c["state"] != "running" for c in info["containers"]), f"stopped: {info}")
+            expect("stopped" in call(dan, server, "app.restart", app, want=409)["message"], "a stopped app is not restarted")
+            j = job(dan, server, call(dan, server, "app.start", app)["id"])
+            expect(j["state"] == "done", f"start: {j}")
+            urllib.request.urlopen(f"http://127.0.0.1:{ports[server]}/health", timeout=5)
+
+            call(dan, server, "app.remove", app, confirm="web", want=403)
+            call(alice, server, "app.remove", app, want=400)
+            j = job(alice, server, call(alice, server, "app.remove", {**app, "delete_data": True}, confirm="web")["id"])
+            expect(j["state"] == "done", f"remove: {j}")
+            expect(not call(eve, server, "placements.list")["placements"], "a removed app is not listed")
+            expect(not call(eve, server, "routes.list")["routes"], "a removed app has no address")
+            call(eve, server, "app.get", app, want=404)
             remove_containers()
-    ok("deploy, secrets, logs, restart and rollback work here; deploy works over SSH")
+    ok("deploy, secrets, logs, restart, rollback, stop, start and remove work here; deploy works over SSH")
 
     # Production.
     remove_containers()

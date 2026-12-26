@@ -45,6 +45,10 @@ v deploy api $AT --image ...            # the app gets it with its next deploy
 
 Deploy a newer image of the same series, for example PostgreSQL 18.7 to 18.8 or MySQL 8.4.13 to 8.4.14. The database is away for a moment. Vessel refuses another major version, another image, and a change between Alpine and Debian images, because the data would not fit. To move to a new major version, dump and load the data yourself.
 
+### Stop or remove
+
+`vessel stop db …` and `vessel remove db …`, or the buttons on its page in the panel. A stopped database is not backed up. Removing one keeps its volume and password unless you add `--delete-data`, and never touches the backups in your bucket. To get it back, create one with the same name, project and environment. See [Stop and remove](panel.md#stop-and-remove).
+
 ## An app that uses SQLite
 
 SQLite is not a server but a file in the volume of an app, so there is nothing to create or connect. Name the file in the app's [manifest](manifest.md#workload-fields), as a path **in the volume**:

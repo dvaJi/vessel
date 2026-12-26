@@ -74,6 +74,7 @@ pub struct Args {
     pub build: bool = false,
     pub replace: bool = false,
     pub skip_safety: bool = false,
+    pub delete_data: bool = false,
     pub dry_run: bool = false,
     pub json: bool = false,
     pub read_only: bool = false,
@@ -131,6 +132,10 @@ Commands:
   github status | github disconnect | github repos | github branches OWNER/NAME
   rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME]
            [--dry-run] [--idempotency-key KEY]
+  stop WORKLOAD --server ALIAS [--env ENV] [--project NAME]    (until it is started or deployed)
+  start WORKLOAD --server ALIAS [--env ENV] [--project NAME]
+  remove WORKLOAD --server ALIAS [--env ENV] [--project NAME] [--delete-data]
+         [--provider memory|cloudflare] [--cloudflare-config PATH]   (keeps its volume without --delete-data)
   job get JOB_ID
   logs WORKLOAD --server ALIAS [--env ENV] [--project NAME]
   history WORKLOAD --server ALIAS [--env ENV] [--project NAME]
@@ -273,6 +278,9 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--minutes" { args.minutes = v }
             else if t == "--cache" { args.cache = v }
             i = i + 2u64
+        } else if t == "--delete-data" {
+            args.delete_data = true
+            i = i + 1u64
         } else if t == "--dry-run" {
             args.dry_run = true
             i = i + 1u64
@@ -500,6 +508,30 @@ priv fn handle_deploy(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock
     let _ = vessel.cli.output(job.clone())
     if job.state == "failed" { return 1u8 }
     0u8
+}
+
+priv fn handle_lifecycle(args: vessel.cli.Args, cmd: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { vessel.err.VError } {
+    let base: Vec<str> = vessel.exec.base_env()
+    let workload: str = args.words.get_cloned(1u64) ?? ""
+    if workload.len() == 0u64 || args.server.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "usage: vessel ${cmd} WORKLOAD --server S [--env E] [--project P]" } }
+    let environment: str = vessel.cli.env_or_production(args.clone())
+    let project: str = vessel.deploy.resolve_project(args.server.clone(), environment.clone(), workload.clone(), args.project.clone())?
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    if args.provider.len() > 0u64 && args.provider != "memory" && args.provider != "cloudflare" { fail vessel.err.VError.BadRequest { message: "unknown provider '${args.provider}' (use memory or cloudflare)" } }
+    let cloudflare: bool = args.provider == "cloudflare"
+    let config: str = if args.cloudflare_config.len() > 0u64 { args.cloudflare_config.clone() } else { vessel.cli.DEFAULT_CLOUDFLARE_CONFIG.clone() }
+    let prepared = if cmd == "remove" {
+        vessel.lifecycle.prepare_remove(
+            vessel.lifecycle.RemoveRequest { server: args.server.clone(), project, environment, workload, delete_data: args.delete_data }, who, "administrator", vessel.cli.state_dir_of(args.clone()),
+            { op => if cloudflare { vessel.edge.cloudflare_op(op, config.clone(), { spec => vessel.exec.live_run_in(base, spec) }) } else { vessel.edge.memory_provider(op) } },
+        )?
+    } else {
+        vessel.lifecycle.prepare(vessel.lifecycle.AppRequest { server: args.server.clone(), project, environment, workload }, cmd, who, "administrator")?
+    }
+    match prepared.work.clone() { Option.Some(work) => vessel.deploy.execute(work, { spec => vessel.exec.live_run_in(base, spec) })?, Option.None => () }
+    let job = vessel.deploy.require_job(prepared.job.id)?
+    let _ = vessel.cli.output(job.clone())
+    if job.state == "failed" { 1u8 } else { 0u8 }
 }
 
 priv fn handle_rollback(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { vessel.err.VError } {
@@ -948,6 +980,8 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_github(args)?
     } else if cmd == "rollback" {
         return vessel.cli.handle_rollback(args)?
+    } else if cmd == "stop" || cmd == "start" || cmd == "remove" {
+        return vessel.cli.handle_lifecycle(args, cmd)?
     } else if cmd == "proxy" {
         return vessel.cli.handle_proxy(args)?
     } else if cmd == "job" {

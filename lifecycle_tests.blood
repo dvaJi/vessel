@@ -1,0 +1,214 @@
+// Tests for vessel.lifecycle: stopping, starting and removing apps.
+namespace vessel.tests.lifecycle;
+
+const IMG: str = "ghcr.io/owner/web@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+
+struct Hub {
+    calls: Vec<str> = [],
+    /// A command that has this in it fails.
+    broken: str = "",
+    volumes: Vec<str> = [],
+}
+
+priv fn docker(mut h: Hub, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let line: str = std.text.join(spec.argv, " ")
+    h.calls.push(line.clone())
+    if h.broken.len() > 0u64 && line.contains(h.broken.clone()) { return vessel.exec.RunResult { exit_code: 1i64, stderr: "it broke\n" } }
+    let out: str = ""
+    if line.contains(" ps -a -q") { out = "c1\n" }
+    if line.starts_with("docker inspect") { out = "running 0 1\n" }
+    if line.starts_with("docker volume ls") { out = std.text.join(h.volumes.clone(), "\n") }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+/// Cloudflare that writes down what it is asked, or does not answer.
+priv fn cloud(mut seen: Vec<str>, down: bool, op: vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome {
+    seen.push("${op.kind} ${op.host} ${op.zone_id} ${op.tunnel_id}")
+    if down { return vessel.edge.failure("no answer") }
+    vessel.edge.EdgeOutcome { ok: true, id: "cf-${op.host}" }
+}
+
+priv fn web() -> vessel.model.WorkloadSpec {
+    vessel.model.WorkloadSpec { name: "web", image: IMG, port: 8080u64, volume: "web-data", routes: [vessel.model.RouteSpec { host: "shop.example.com", exposure: "public" }] }
+}
+
+priv fn planned(workloads: Vec<vessel.model.WorkloadSpec>, zone: str) -> i64 needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let m = vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: workloads.clone() }
+    let inventory = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "hel", tunnel_id: "t-${zone}" }], zones: [vessel.model.ZoneSpec { name: "example.com", account: "a", zone_id: zone.clone() }] }
+    vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory }, "ann", "administrator")?.plan_id
+}
+
+priv fn deploy(name: str, image: str, mut h: Hub) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.deploy.deploy(vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: name.clone(), image: image.clone() }, "ann", "administrator", "/state", { s => docker(mut h, s) })?.state.clone()
+}
+
+/// `web` with an address made at Cloudflare in zone z1, and running.
+priv fn setup(mut h: Hub, mut seen: Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    let id: i64 = planned([web()], "z1")?
+    let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, false, op) })?
+    assert deploy("web", IMG, mut h)? == "done"
+    vessel.store.put_settings("hel-1", "shop", "production", [
+        vessel.store.SettingRow { workload: "web", name: "A", secret: 0i64, value: "1", deleted: 0i64, updated_at: 1i64, updated_by: "ann" },
+        vessel.store.SettingRow { workload: "build:web", name: "B", secret: 0i64, value: "1", deleted: 0i64, updated_at: 1i64, updated_by: "ann" },
+        vessel.store.SettingRow { workload: "", name: "C", secret: 0i64, value: "1", deleted: 0i64, updated_at: 1i64, updated_by: "ann" },
+    ])?
+    h.calls.clear()
+    seen.clear()
+}
+
+priv fn app() -> vessel.lifecycle.AppRequest { vessel.lifecycle.AppRequest { server: "hel-1", project: "shop", workload: "web" } }
+
+/// Runs a stop or start to its end.
+priv fn ask(kind: str, mut h: Hub) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let p = vessel.lifecycle.prepare(app(), kind, "ann", "administrator")?
+    match p.work.clone() { Option.Some(w) => vessel.deploy.execute(w, { s => docker(mut h, s) })?, Option.None => () }
+    vessel.deploy.require_job(p.job.id)?.state.clone()
+}
+
+priv fn remove(data: bool, down: bool, mut h: Hub, mut seen: Vec<str>) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    try {
+        let q = vessel.lifecycle.RemoveRequest { server: "hel-1", project: "shop", workload: "web", delete_data: data }
+        let p = vessel.lifecycle.prepare_remove(q, "ann", "administrator", "/state", { op => cloud(mut seen, down, op) })?
+        match p.work.clone() { Option.Some(w) => vessel.deploy.execute(w, { s => docker(mut h, s) })?, Option.None => () }
+        vessel.deploy.require_job(p.job.id)?.state.clone()
+    } catch { e => vessel.err.detail(e.clone()).message }
+}
+
+priv fn status() -> str needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.store.get_placement("hel-1", "shop", "production", "web")? { Option.Some(p) => p.status.clone(), Option.None => "gone" }
+}
+
+priv fn said<T>(outcome: Result<T, vessel.err.VError>) -> str { match outcome { Result.Ok(_) => "ok", Result.Err(e) => vessel.err.detail(e.clone()).message } }
+
+priv fn count(calls: Vec<str>, what: str) -> u64 { let n: u64 = 0u64; for c in calls { if c.contains(what) { n = n + 1u64 } }; n }
+
+test "a stopped app stays stopped until it is started" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub {}
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        assert said(try { Result.Ok(ask("start", mut h)?) } catch { e => Result.Err(e) }).contains("is not stopped")
+        assert ask("stop", mut h)? == "done" && status()? == "stopped" && count(h.calls.clone(), "docker stop") == 1u64
+        // It keeps its release and its address.
+        assert vessel.store.get_route("shop.example.com")? is Option.Some(_) && seen.len() == 0u64
+        assert said(try { Result.Ok(ask("stop", mut h)?) } catch { e => Result.Err(e) }).contains("stopped already")
+        let again = vessel.runtime.RestartRequest { server: "hel-1", project: "shop", workload: "web" }
+        assert said(try { Result.Ok(vessel.runtime.prepare_restart(again, "ann", "administrator")?) } catch { e => Result.Err(e) }).contains("start it instead")
+        // A deploy that fails brings the old release back, and then it has to stop again.
+        h.broken = "releases/2/"
+        h.calls.clear()
+        assert deploy("web", "${IMG}", mut h)? == "failed" && status()? == "stopped"
+        assert h.calls[h.calls.len() - 1u64].contains("docker stop")
+        h.broken = ""
+        assert ask("start", mut h)? == "done" && status()? == "deployed"
+        // One that works starts it.
+        assert ask("stop", mut h)? == "done"
+        assert deploy("web", IMG, mut h)? == "done" && status()? == "deployed"
+        // Docker that does not stop it says so, and the app counts as running.
+        h.broken = "docker stop"
+        assert ask("stop", mut h)? == "failed" && status()? == "deployed"
+    }
+}
+
+test "removing takes the address down where it was made, and keeps the data" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { volumes: ["vessel-shop-production-web-data"] }
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        // A plan from before, with another zone in the inventory by now.
+        let old: i64 = planned([web()], "z2")?
+        // Cloudflare is away: nothing else is touched.
+        assert remove(false, true, mut h, mut seen).contains("cannot remove the address")
+        assert status()? == "deployed" && h.calls.len() == 0u64
+        seen.clear()
+        assert remove(false, false, mut h, mut seen) == "done"
+        assert seen == ["remove_dns shop.example.com z1 t-z1"]
+        assert status()? == "gone" && vessel.store.get_route("shop.example.com")? is Option.None && vessel.store.list_releases("hel-1", "shop", "production", "web")?.len() == 0u64
+        assert count(h.calls.clone(), "docker rm -f") == 1u64 && count(h.calls.clone(), "docker volume rm") == 0u64
+        assert vessel.store.list_settings("hel-1", "shop", "production")?.len() == 3u64
+        assert said(try { Result.Ok(vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: old }, "ann", "administrator", { op => cloud(mut seen, false, op) })?) } catch { e => Result.Err(e) }).contains("stale plan")
+        // The same name again, as if it were new.
+        let id: i64 = planned([web()], "z2")?
+        let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, false, op) })?
+        assert deploy("web", IMG, mut h)? == "done"
+        seen.clear()
+        assert remove(true, false, mut h, mut seen) == "done" && seen == ["remove_dns shop.example.com z2 t-z2"]
+        assert count(h.calls.clone(), "docker volume rm vessel-shop-production-web-data") == 1u64
+        // What belongs to all apps stays.
+        let left = vessel.store.list_settings("hel-1", "shop", "production")?
+        assert left.len() == 1u64 && left[0].name == "C"
+    }
+}
+
+test "an address made at Cloudflare is not forgotten by a daemon without it" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub {}
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        let q = vessel.lifecycle.RemoveRequest { server: "hel-1", project: "shop", workload: "web" }
+        assert said(try { Result.Ok(vessel.lifecycle.prepare_remove(q, "ann", "administrator", "/state", { op => vessel.edge.memory_provider(op) })?) } catch { e => Result.Err(e) }).contains("--provider cloudflare")
+        assert status()? == "deployed" && vessel.store.get_route("shop.example.com")? is Option.Some(_)
+    }
+}
+
+test "a volume that another app uses is never deleted" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { volumes: ["vessel-shop-production-web-data"] }
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        let id: i64 = planned([vessel.model.WorkloadSpec { name: "worker", image: IMG, volume: "web-data" }], "z1")?
+        let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: id }, "ann", "administrator", { op => cloud(mut seen, false, op) })?
+        assert remove(true, false, mut h, mut seen) == "done" && count(h.calls.clone(), "docker volume rm") == 0u64
+    }
+}
+
+test "a removal that ends half way is finished by asking again" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { broken: "docker rm -f" }
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        assert remove(false, false, mut h, mut seen) == "failed" && status()? == "removing"
+        // Until then nothing brings it back.
+        assert said(try { Result.Ok(deploy("web", IMG, mut h)?) } catch { e => Result.Err(e) }).contains("is being removed")
+        assert said(try { Result.Ok(planned([web()], "z1")?) } catch { e => Result.Err(e) }).contains("is being removed")
+        assert said(try { Result.Ok(ask("start", mut h)?) } catch { e => Result.Err(e) }).contains("is being removed")
+        // The daemon dies during the next try.
+        h.broken = ""
+        let q = vessel.lifecycle.RemoveRequest { server: "hel-1", project: "shop", workload: "web" }
+        let p = vessel.lifecycle.prepare_remove(q, "ann", "administrator", "/state", { op => cloud(mut seen, false, op) })?
+        assert remove(false, false, mut h, mut seen).contains("busy with another job")
+        vessel.store.set_job_progress(p.job.id, "running", "app-remove", p.job.result.clone(), "", vessel.store.now_ns())?
+        h.calls.clear()
+        assert vessel.deploy.recover_interrupted({ s => docker(mut h, s) })? == 1u64
+        assert status()? == "removing" && count(h.calls.clone(), " up ") == 0u64
+        assert remove(false, false, mut h, mut seen) == "done" && status()? == "gone"
+    }
+}
+
+test "a daemon that dies while it stops or deploys a stopped app" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub {}
+        let seen: Vec<str> = []
+        setup(mut h, mut seen)?
+        let p = vessel.lifecycle.prepare(app(), "stop", "ann", "administrator")?
+        vessel.store.set_job_progress(p.job.id, "running", "stop", p.job.result.clone(), "", vessel.store.now_ns())?
+        let _ = vessel.deploy.recover_interrupted({ s => docker(mut h, s) })?
+        assert vessel.deploy.require_job(p.job.id)?.state == "failed" && status()? == "deployed"
+        assert ask("stop", mut h)? == "done"
+        let d = vessel.deploy.prepare_deploy(vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: "web", image: IMG }, "ann", "administrator", "/state")?
+        vessel.store.set_job_progress(d.job.id, "running", "up", d.job.result.clone(), "", vessel.store.now_ns())?
+        h.calls.clear()
+        let _ = vessel.deploy.recover_interrupted({ s => docker(mut h, s) })?
+        assert status()? == "stopped" && h.calls[h.calls.len() - 1u64].contains("docker stop")
+    }
+}
+
+test "who may stop, start and remove" {
+    for op in ["app.stop", "app.start"] {
+        assert vessel.policy.allowed("deployment_agent", op.clone()) && vessel.policy.env_allowed("deployment_agent", op.clone(), "staging") && !vessel.policy.env_allowed("deployment_agent", op.clone(), "production")
+        for role in ["observer", "production_ci", "edge_operator", "panel"] { assert !vessel.policy.allowed(role, op.clone()) }
+    }
+    for role in ["observer", "deployment_agent", "production_ci", "edge_operator", "panel"] { assert !vessel.policy.allowed(role, "app.remove") }
+    assert vessel.policy.allowed("administrator", "app.remove")
+}

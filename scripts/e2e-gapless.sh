@@ -192,7 +192,11 @@ serves vessel-e2egap-staging-web-r8 "crash before the switch"
 case "$("${V[@]}" job get "$JOB")" in *interrupted*) ;; *) fail "the cut job is not marked" ;; esac
 kill "$DAEMON_PID"; wait "$DAEMON_PID" 2>/dev/null || true; DAEMON_PID=""
 
-# 7. Docker restarts: ports and routing come back without the daemon.
+# 7. Docker restarts: ports and routing come back without the daemon. A stopped app stays stopped.
+answers() { curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$1/health" 2>/dev/null; }
+AT=(--server here --project e2egap --env staging)
+"${V[@]}" stop other "${AT[@]}" >/dev/null || fail "stop"
+if answers "$OTHER"; then fail "a stopped app answers"; fi
 if [ -n "${RESTART_DOCKER:-}" ]; then
   $RESTART_DOCKER
   BACK=""
@@ -200,6 +204,20 @@ if [ -n "${RESTART_DOCKER:-}" ]; then
   [ -n "$BACK" ] || fail "the app did not come back after a Docker restart"
   ok "back after a Docker restart, without the daemon"
 fi
+if answers "$OTHER"; then fail "a stopped app came back by itself"; fi
+"${V[@]}" start other "${AT[@]}" >/dev/null || fail "start"
+answers "$OTHER" || fail "a started app does not answer"
+ok "stop and start behind the proxy"
+load_start
+"${V[@]}" remove other "${AT[@]}" > "$TMP/remove.json" || fail "remove: $(cat "$TMP/remove.json")"
+no_gap "removing the app next to it"
+if answers "$OTHER"; then fail "a removed app answers"; fi
+[ -z "$(docker ps -aq --filter label=vessel.project=e2egap --filter label=vessel.workload=other)" ] || fail "a removed app has containers"
+PLAN="$("${V[@]}" --inventory "$TMP/inv.json" plan --file "$TMP/manifest.json" | sed -n 's/.*"plan_id":\([0-9]*\).*/\1/p')"
+"${V[@]}" apply --plan "$PLAN" >/dev/null || fail "apply after a removal"
+"${V[@]}" deploy other "${AT[@]}" --image "$V1" >/dev/null || fail "an app that was removed can be made again"
+answers "$OTHER" || fail "the app that was made again does not answer"
+ok "a removed app is gone, and can be made again"
 
 # 8. Off again.
 "${V[@]}" proxy disable >/dev/null || fail "proxy disable"
@@ -210,4 +228,11 @@ case "$("${V[@]}" proxy status)" in *'"apps":[]'*) ;; *) fail "the proxy still h
 kill "$PROXY_PID"; wait "$PROXY_PID" 2>/dev/null || true; PROXY_PID=""
 curl -fsS -o /dev/null "http://127.0.0.1:$PORT/health" || fail "the app does not answer without the proxy"
 ok "proxy disabled and stopped"
+"${V[@]}" stop web "${AT[@]}" >/dev/null || fail "stop without the proxy"
+if answers "$PORT"; then fail "a stopped app answers without the proxy"; fi
+"${V[@]}" start web "${AT[@]}" >/dev/null || fail "start without the proxy"
+answers "$PORT" || fail "a started app does not answer without the proxy"
+"${V[@]}" remove web "${AT[@]}" >/dev/null || fail "remove without the proxy"
+[ -z "$(containers)" ] || fail "a removed app has containers: $(containers)"
+ok "stop, start and remove without the proxy"
 echo "e2e-gapless: ALL OK"

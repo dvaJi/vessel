@@ -41,10 +41,10 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 | Role | Ops allowed (RPC) | Environment restriction |
 |---|---|---|
 | `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets`, `build.list`, `builder.get`, `github.status` | — |
-| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `db.connect`, `backup.run`, `backup.plan`, `build`, `build.log`, `build.auto` | none of these in `production` |
+| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `app.stop`, `app.start`, `db.connect`, `backup.run`, `backup.plan`, `build`, `build.log`, `build.auto` | none of these in `production` |
 | `production_ci` | those reads + `deploy`, `rollback`, `build` | no plan/apply; placements must already exist; production requires an image digest, or a build made on this server |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
-| `administrator` | everything; only this role may use `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*` ops | — |
+| `administrator` | everything; only this role may use `app.remove`, `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*` ops | — |
 | `panel` | nothing of its own except `whoami`; acts for a person with the role in `actor_role` | that role's |
 
 Denied calls return `{"ok":false,...,"error_code":"forbidden","error_message":"role '<role>' cannot ..."}`. Ops that mutate policy/state check the matrix inside the operation as well (`plan.create`, `apply`, `deploy`, `rollback`), so a direct RPC call cannot bypass role checks. RPC dispatch checks the role **before** decoding payloads for those ops, so an unauthorized caller always receives `forbidden` rather than a payload validation error.
@@ -113,6 +113,8 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
 | `app.logs` | `AppQuery` with `lines=200` | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
 | `app.restart` | `RestartRequest {server, project, environment="production", workload, idempotency_key=""}` | `JobRow` | same as `app.logs`; a job like `deploy` |
+| `app.stop`, `app.start` | `AppRequest {server, project, environment="production", workload}` | `JobRow` | same as `app.logs`; a job like `deploy`. `conflict` while the app has another job |
+| `app.remove` | `RemoveRequest {server, project, environment="production", workload, delete_data=false}` | `JobRow` | administrator; DNS records go before the answer, the rest in the job. Call it again if the job failed. Not for previews |
 | `db.list` | `{server=""}` | `{"databases":[{server, project, environment, workload, kind, image, active_release, status}...]}`; `kind` is `sqlite` for an app with a SQLite file | observer+ |
 | `db.create` | `{kind, name, server, project, environment="production", memory="", inventory}` | `{job, new_key}` | administrator; a job like `deploy` |
 | `db.connect` | `{server, project, environment="production", database, workload, name="DATABASE_URL", replace=false}` | `ChangeResult` | deployment_agent (non-production), administrator; the address is not in the reply |
@@ -187,7 +189,7 @@ The design intent (see also [Deployment and releases](deployment.md)):
 
 - The socket transport is local-only and trusts filesystem permissions for access; identity is the peer uid. There is no TLS or caller-pid timestamping on the socket.
 - The daemon defaults to the deterministic `memory` edge provider; `--provider cloudflare --cloudflare-config PATH` switches RPC `apply` to the fixed-argv `curl` adapter (Access apps/policies + proxied DNS records; tunnel ingress mappings are pre-provisioned). The adapter is covered by fake-runner unit tests only; no live Cloudflare API flow has been exercised ([Deployment and releases](deployment.md#cloudflare-edge-provider)).
-- One worker runs the deploys, rollbacks and restarts of a host in order; a second one runs backups and restores, so that a long backup holds up no deploy. Each has its own database connection. A deploy from the local CLI does not go through that queue, so avoid deploying the same workload from both at once.
+- One worker runs the deploys, rollbacks, restarts, stops, starts and removals of a host in order; a second one runs backups and restores, so that a long backup holds up no deploy. Each has its own database connection. A deploy from the local CLI does not go through that queue, so avoid deploying the same workload from both at once.
 
 Assistants that speak the Model Context Protocol can use [`vessel mcp`](mcp.md), which offers these operations as tools.
 

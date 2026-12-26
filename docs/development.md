@@ -20,6 +20,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `daemon.blood` | Unix-socket daemon loop, timeout-bounded frame reads, peer-uid identity, provider selection, `vessel rpc` stdio bridge |
 | `rpc.blood` | Request/response envelope, role-checked (before payload decode) op dispatch |
 | `panel.blood`, `panel_auth.blood`, `panel_store.blood`, `panel_ssh.blood`, `panel_assets.blood` | `vessel panel`: requests, sign-in, its database, servers over SSH, and the page as raw strings |
+| `lifecycle.blood` | stop, start and remove an app or database |
 | `runtime.blood` | live state, output and restart of a workload |
 | `mcp.blood` | `vessel mcp`: tool list, both protocol generations, argument checks; `answer` is pure and takes the daemon as a function |
 | `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only page as a client of the daemon socket; its HTML, CSS and JS as raw strings |
@@ -64,7 +65,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 165 tests; inner loop: blood test -k 'name'
+blood test                          # 172 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -121,6 +122,7 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `db_tests.blood` (17) | creating, connecting and updating databases, buckets, schedules, backups, restores and what is left after a crash; no secret in argv or rows |
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
 | `panel_tests.blood` (13) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
+| `lifecycle_tests.blood` (7) | stop, start and remove: rights, what stays, failures, DNS |
 | `runtime_tests.blood` (6) | live state, output without secrets, restart, role `panel` |
 | `daemon_tests.blood` (4, Linux/macOS only) | socketpair frame reads + read timeout (`connection read timed out`), `handle_conn` peer-uid admin status over a real socketpair, malformed-frame `bad_request` |
 

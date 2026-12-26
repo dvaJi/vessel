@@ -48,7 +48,7 @@ test "only the panel acts for people, and it can do nothing without naming one" 
             assert ask(who(role), "status", "", "", "administrator").error_code == "forbidden"
         }
         let panel = who("panel")
-        for op in ["status", "servers.list", "placements.list", "jobs.list", "routes.list", "deploy", "rollback", "apply", "plan.create", "settings.list", "settings.set", "audit.list", "app.logs", "app.get", "app.restart"] {
+        for op in ["status", "servers.list", "placements.list", "jobs.list", "routes.list", "deploy", "rollback", "apply", "plan.create", "settings.list", "settings.set", "audit.list", "app.logs", "app.get", "app.restart", "app.stop", "app.start", "app.remove"] {
             assert !ask(panel, op, "{}", "", "").ok
         }
         assert ask(panel, "whoami", "", "", "").result.contains("\"role\":\"panel\"")

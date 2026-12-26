@@ -66,6 +66,7 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
         let wport: u64 = w.port
         let whost_port: u64 = w.host_port
         actions.push(vessel.model.PlanAction { kind: "placement", target: wname.clone(), detail: "place on ${target}" })
+        match vessel.store.get_placement(target.clone(), m.project.clone(), m.environment.clone(), wname.clone())? { Option.Some(p) => vessel.lifecycle.require_staying(p)?, Option.None => () }
         if vessel.preview.store.named(target.clone(), m.project.clone(), m.environment.clone(), wname.clone())? is Option.Some(_) { fail vessel.err.VError.Conflict { message: "'${wname}' is the name of a preview" } }
         if w.git.repo.len() > 0u64 && w.git.previews.host.len() > 0u64 {
             let v: vessel.model.PreviewSpec = w.git.previews.clone()
@@ -140,6 +141,17 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
     let plan_id: i64 = vessel.store.insert_plan(target.clone(), generation, hash.clone(), payload_json, created_at, expires_at)?
     vessel.store.insert_event(created_at, principal.clone(), role.clone(), "plan.create", target.clone(), "ok", hash.clone())?
     vessel.plan.CreatePlanResult { plan_id, hash, generation, expires_at, actions }
+}
+
+/// What the address `host` was made with. An address that exists is in no later plan, so the newest plan that
+/// has it is the one that made it.
+pub fn made_with(server: str, host: str) -> Option<vessel.model.PlanRoute> needs { sql.Db } fails { vessel.err.VError } {
+    for text in vessel.store.applied_plans(server)? {
+        if !text.contains(host) { continue }
+        let p: vessel.model.PlanPayload = match vessel.model.decode_json<vessel.model.PlanPayload>(text) { Result.Ok(v) => v, Result.Err(e) => fail e }
+        for r in p.routes { if r.host == host { return Option.Some(r.clone()) } }
+    }
+    Option.None
 }
 
 pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> ApplyResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {

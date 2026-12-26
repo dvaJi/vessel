@@ -1039,6 +1039,42 @@ pub fn clear_route_dns(host: str, updated_at: i64) needs { sql.Db } fails { vess
     }
 }
 
+pub fn delete_route(host: str) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec("DELETE FROM routes WHERE host = ?", [sql.text(host)])?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Payloads of the plans that were applied to a server, newest first.
+pub fn applied_plans(server: str) -> Vec<str> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<SpecRow>("SELECT payload AS spec FROM plans WHERE server = ? AND state = 'applied' ORDER BY id DESC", [sql.text(server)])?.map({ r => r.spec.clone() })
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
+/// Forgets an app in one commit. Its jobs and events stay as history, and so do its backups. The generation
+/// of the server goes up, so that a plan from before cannot bring the app back. `settings` names the
+/// environments in which its own variables and secrets go too.
+pub fn forget_app(server: str, project: str, environment: str, workload: str, settings: Vec<str>) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.tx_write({ mut tx =>
+            for (table, column) in [("placements", "workload"), ("releases", "workload"), ("workloads", "name"), ("routes", "workload"), ("backup_plans", "workload"), ("builds", "workload"), ("git_watch", "workload")] {
+                let _ = tx.exec(vessel.store.bound("DELETE FROM ${table} WHERE server = ? AND project = ? AND environment = ? AND ${column} = ?", [sql.text(server.clone()), sql.text(project.clone()), sql.text(environment.clone()), sql.text(workload.clone())]))?
+            }
+            for e in settings {
+                let _ = tx.exec(vessel.store.bound("DELETE FROM settings WHERE server = ? AND project = ? AND environment = ? AND workload IN (?, ?)", [sql.text(server.clone()), sql.text(project.clone()), sql.text(e.clone()), sql.text(workload.clone()), sql.text("build:${workload}")]))?
+            }
+            let _ = tx.exec(vessel.store.bound("UPDATE servers SET generation = generation + 1 WHERE alias = ?", [sql.text(server.clone())]))?
+        })?
+    } catch {
+        e => fail vessel.store.storage_error(e),
+    }
+}
+
 pub fn upsert_principal(name: str, role: str, uid: i64) needs { sql.Db } fails { vessel.err.VError } {
     try {
         let _ = sql.exec(

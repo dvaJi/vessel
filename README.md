@@ -90,7 +90,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood pkg lock && blood pkg fetch      # relock per platform (see note below)
 blood check
 blood lint
-blood test                             # 165 tests
+blood test                             # 172 tests
 blood build vessel.main -o ./vessel
 ```
 
@@ -148,6 +148,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 |---|---|
 | `main.blood`, `cli.blood` | Entry point, argument parser, per-command CLI handlers, JSON envelopes |
 | `panel*.blood` | `vessel panel`: people, sessions, servers over SSH, the page |
+| `lifecycle.blood` | stop, start and remove an app |
 | `runtime.blood` | live state, output and restart of an app |
 | `mcp.blood` | `vessel mcp`: Model Context Protocol server as a client of the daemon socket |
 | `ui.blood`, `ui_assets.blood` | `vessel ui`: read-only web page as a client of the daemon socket |
@@ -155,7 +156,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |
 | `build*.blood`, `github.blood` | builds from GitHub |
 | `store.blood`, `model.blood`, `policy.blood`, `errors.blood`, `fleet.blood` | SQLite store (schema versioning, durable pragma), schemas/validation, role matrix, errors, inventory/fleet |
-| `*_tests.blood` | 165 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
+| `*_tests.blood` | 172 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
 | `docs/` | Documentation set starting at [docs/index.md](docs/index.md) |
 | `.github/workflows/`, `Dockerfile`, `.dockerignore`, `Makefile`, `scripts/` | CI/release, container image, local tasks, Linux/sshd e2e scripts |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background design brief and technical evaluation |

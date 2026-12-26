@@ -12,8 +12,8 @@
 - **Flags:** `--flag value` pairs may appear before, between or after positional words. Unknown flags fail with `bad_request`. `--dry-run`, `--json`, `--help`/`-h` take no value.
 - **Defaults:** `--db .vessel/vessel.db`, `--inventory vessel-inventory.json`, `--state-dir .vessel/data`, `--socket /run/vessel/daemon.sock`, `--provider memory`, `--cloudflare-config /etc/vessel/cloudflare-curl.conf`.
 - **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 6`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
-- **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
-- **Project resolution:** `deploy`, `rollback`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
+- **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `stop`, `start`, `remove`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
+- **Project resolution:** `deploy`, `rollback`, `stop`, `start`, `remove`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
 
 ## Commands
 
@@ -38,6 +38,8 @@
 | `github connect`, `disconnect`, `repos`, `branches` | The server's connection to GitHub | yes | administrator |
 | `github status` | Whether it is connected | yes | observer+ |
 | `rollback` | Restore a prior release (dry-run or real) | yes | same as `deploy` |
+| `stop`, `start` | Stop an app until it is started or deployed; start it again | yes | job JSON; exit `1` if it failed |
+| `remove` | Remove an app or database, by default without its volume | yes | same as `stop` |
 | `proxy run` | The proxy process, for updates without a gap | no | local only |
 | `proxy enable`, `disable`, `status` | Let deploys use the proxy, or show what it serves | yes | local only |
 | `job get` | Show one job with stage/result/output | yes | observer+ |
@@ -234,6 +236,21 @@ Validates the target release and either returns a dry-run plan (`dry_run: true`,
 - A failed rollback prints `state: "failed"`, `stage: "readiness"`/`"compose-up"` and exits `1`; the active release stays unchanged (compensation runs the current active Compose file).
 - `--dry-run` does not write the DB or run Docker.
 
+### `vessel stop`, `vessel start` and `vessel remove`
+
+```sh
+vessel stop web --server hel-1 --project shop --env staging
+vessel start web --server hel-1 --project shop --env staging
+vessel remove web --server hel-1 --project shop --env staging --provider cloudflare
+```
+
+They work for apps and databases, and print the job. [Stop and remove](panel.md#stop-and-remove) says what goes and what stays.
+
+- `--delete-data` on `remove` also deletes the volume and the app's own variables and secrets.
+- An address that was made at Cloudflare needs `--provider cloudflare`, and `--cloudflare-config` if the file is not in its usual place. Without it `remove` refuses and changes nothing.
+- A preview is removed with `vessel previews remove`.
+- If `remove` failed, run it again.
+
 ### `vessel proxy run [--state-dir DIR]`
 
 The proxy process for updates without a gap. Runs until it is stopped, opens no database, prints `{"ok":true,"message":"proxy ready",...}` when it listens, and exits 2 when it cannot start. Run it as a service; see [Updates without a gap](deployment.md#updates-without-a-gap).
@@ -384,9 +401,9 @@ Prints usage text (no database touched).
 | `--build` | `vars`, `secrets` (`set`, `import`, `unset`) | for [building](builds.md#variables-and-secrets-for-the-build) the workload instead of running it |
 | `--commit SHA`, `--no-cache` | `build` | another commit of the branch; run every step again |
 | `--app-id ID`, `--api URL` | `github connect` | an App instead of a token; GitHub Enterprise Server |
-| `--server ALIAS` | `db`, `backup`, `restore`, `app new`, `plan`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | server alias / destination |
-| `--project NAME` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `logs`, `history`, `routes list`, `vars`, `secrets` | project name / disambiguation / filter; required for `vars` and `secrets` |
-| `--env ENV` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `logs`, `history`, `vars`, `secrets` | environment (default `production`) |
+| `--server ALIAS` | `db`, `backup`, `restore`, `app new`, `plan`, `deploy`, `rollback`, `stop`, `start`, `remove`, `logs`, `history`, `routes list`, `vars`, `secrets` | server alias / destination |
+| `--project NAME` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `stop`, `start`, `remove`, `logs`, `history`, `routes list`, `vars`, `secrets` | project name / disambiguation / filter; required for `vars` and `secrets` |
+| `--env ENV` | `db`, `backup`, `restore`, `app new`, `deploy`, `rollback`, `stop`, `start`, `remove`, `logs`, `history`, `vars`, `secrets` | environment (default `production`) |
 | `--image IMAGE` | `deploy` | image reference (`name@sha256:...` required for production) |
 | `--ssh HOST` | `server add` | SSH destination hostname |
 | `--arch amd64\|arm64` | `server add` | server architecture (default `amd64`) |
@@ -403,6 +420,7 @@ Prints usage text (no database touched).
 | `--plan ID` | `apply` | plan id (required) |
 | `--to RELEASE_ID` | `rollback` | target release id (required) |
 | `--to WORKLOAD` | `db connect` | app that gets the address (required) |
+| `--delete-data` | `remove` | also delete the volume and the app's own variables and secrets |
 | `--dry-run` | `rollback`, `secrets sync` | plan only / check sources without side effects |
 | `--idempotency-key KEY` | `deploy`, `rollback` | replay-safe key bound to payload hash |
 | `--request-id ID` | `deploy`, `rollback` | stored with the job for correlation |

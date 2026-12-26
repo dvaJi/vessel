@@ -77,6 +77,7 @@ pub fn remember(server: str, project: str, environment: str, routes: Vec<vessel.
 priv fn source(a: vessel.build.AppName) -> Option<vessel.model.WorkloadSpec> needs { sql.Db } fails { vessel.err.VError } {
     match vessel.store.get_workload(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? {
         Option.Some(_) => {
+            match vessel.store.get_placement(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? { Option.Some(p) => { if p.status == vessel.lifecycle.REMOVING { return Option.None } }, Option.None => () }
             let w = vessel.deploy.load_spec(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?
             if w.git.repo.len() > 0u64 && w.git.previews.host.len() > 0u64 { Option.Some(w) } else { Option.None }
         }
@@ -367,8 +368,8 @@ pub fn tick(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult,
 
 // ---- the removal, as a job after all deploys that were asked for before
 
-/// Removes every container of the preview, by its labels: files of a release may be gone.
-priv fn drop_containers(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
+/// Removes every container of an app, by its labels: files of a release may be gone.
+pub fn drop_containers(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
     run(vessel.exec.RunSpec {
         argv: ["sh", "-c", r#"ids=$(docker ps -aq --filter "label=vessel.server=$1" --filter "label=vessel.project=$2" --filter "label=vessel.environment=$3" --filter "label=vessel.workload=$4") || exit 1; [ -z "$ids" ] || docker rm -f -v $ids"#, "sh", work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone()],
         timeout_ns: 120_000_000_000u64,
