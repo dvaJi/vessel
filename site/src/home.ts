@@ -30,7 +30,7 @@ function hero(): string {
   <div class="shell hero-copy">
     <h1 class="lockup">${lockup(52)}<span class="visually-hidden">: self-hosted deploy control for agents</span></h1>
     <p class="hero-lead">Let agents deploy to servers you own. <br/>They submit ${stamp("checked plans", "#how")} with a ${stamp("verified identity", "#trust")}. <br/>Every release can be ${stamp("rolled back", "#deploy")}. It idles at ${stamp(`${idleMemory()[0].mb} MB`, "#footprint")}.</p>
-    <p class="hero-note"><strong>Early release.</strong> ${RELEASE_TAG} has been proven on one live host. Blood itself is pre-alpha.</p>
+    <p class="hero-note"><strong>Early release.</strong> v0.0.1 has been proven on one live host, ${RELEASE_TAG} only in CI. Blood itself is pre-alpha.</p>
     <div class="install-box">
       ${tabs("Start with an agent or a terminal", [
         { id: "start-agent", text: "Agent", panel: "start-agent-panel" },
@@ -278,11 +278,11 @@ function proof(): string {
       <table class="proof-table">
         <thead><tr><th scope="col">Check</th><th scope="col">Where</th><th scope="col">Result</th></tr></thead>
         <tbody>
-          <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
-          <tr><th scope="row">Tests, master</th><td>Linux x64</td><td>${stamp("177/177")} with background jobs, the panel, the proxy, secrets, databases, backups, builds and previews</td></tr>
+          <tr><th scope="row">Tests, v0.0.1</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
+          <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Linux x64, Linux arm64</td><td>${stamp("177/177")} with background jobs, the panel, the proxy, secrets, databases, backups, builds and previews</td></tr>
           <tr><th scope="row">CI end to end</th><td>GitHub Actions, Ubuntu 24.04</td><td>${stamp("pass")} daemon socket, RPC, audit, secrets sync, sshd forced command, Docker build</td></tr>
           <tr><th scope="row">Release</th><td>GitHub and GHCR</td><td>${stamp("shipped")} x86-64 and ARM64 binaries, multi-arch image</td></tr>
-          <tr><th scope="row">Real host, ${RELEASE_TAG}</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>
+          <tr><th scope="row">Real host, v0.0.1</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>
           <tr><th scope="row">Cloudflare edge</th><td>Test account, vesselops.dev</td><td>${stamp("pass")} DNS create, conflict refusal, compensation, tunnel, HTTPS 200</td></tr>
           <tr><th scope="row">Backups</th><td>Restic drill, Ubuntu container</td><td>${stamp("pass")} backup, restore, SQLite integrity check</td></tr>
         </tbody>

@@ -155,6 +155,9 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [build-linux, image]
     steps:
+      - name: Check out the release notes
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -172,4 +175,4 @@ jobs:
           gh release create "${TAG}" artifacts/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Vessel ${TAG}" \
-            --notes "Vessel MVP ${TAG}. Linux x86-64 and ARM64 binaries plus the GHCR container image. See README.md and docs/index.md."
+            --notes-file "docs/releases/${TAG}.md"
