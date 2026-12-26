@@ -1,6 +1,6 @@
 # Builds from GitHub
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel can build an app from its GitHub repository, on the server that runs it, and deploy the result. It uses the repository's Dockerfile, or [Railpack](https://railpack.com) when there is none. No registry is involved. Everything here also works in the [panel](panel.md).
 
@@ -14,7 +14,7 @@ You need on the server: Docker with the Buildx plugin, `openssl`, `curl` and `ag
 
 Each server has its own connection. GitHub never has to reach the server: Vessel asks, so no port and no webhook is needed.
 
-**In the panel:** Servers → GitHub → **Connect**. GitHub then makes an App that belongs to you alone, and you choose the repositories it may read. This is the better way: Vessel gets tokens that last an hour, and only for reading code.
+**In the panel:** Servers → GitHub → **Connect**. GitHub then makes an App that belongs to you alone, and you choose the repositories it may read. This is the better way: Vessel gets tokens that last an hour, and only for reading code and pull requests.
 
 **On the command line,** as the daemon's user and with its database, [as for databases](databases.md#create-one):
 
@@ -26,8 +26,8 @@ v github connect --app-id 123456 < private-key.pem # or an App that you made you
 v github status
 ```
 
-- For a token, take a [fine-grained one](https://github.com/settings/personal-access-tokens/new) with only **Contents: read**. It reaches what its owner may read, until it expires.
-- An App that you make yourself needs the permissions **Contents: read** and **Metadata: read**, and no webhook.
+- For a token, take a [fine-grained one](https://github.com/settings/personal-access-tokens/new) with only **Contents: read**, and **Pull requests: read** for [previews](previews.md). It reaches what its owner may read, until it expires.
+- An App that you make yourself needs the permissions **Contents: read** and **Metadata: read**, for [previews](previews.md) also **Pull requests: read**, and no webhook.
 - For GitHub Enterprise Server, add `--api https://github.example.com/api/v3`. We have not tested that.
 - The key or token is stored encrypted, like [every secret](deployment.md#variables-and-secrets).
 
@@ -69,6 +69,10 @@ v builds auto web on --server hel-1 --project shop
 The daemon looks for new commits once a minute, builds the newest one and deploys it. It starts after you have built the app once by hand, so that its variables can be there first. `"auto": true` in the manifest does the same; the next `apply` puts back what the manifest says.
 
 After a rollback, or a build of an older commit, the app stays there until the next commit arrives. Commits that arrive during a build are built together afterwards. A commit that does not build is not tried again. Every such build appears in the log as `github`.
+
+### Build pull requests
+
+Each open pull request can have an address of its own. See [Previews](previews.md).
 
 ## Variables and secrets for the build
 
@@ -115,11 +119,10 @@ CI builds [two small apps](https://github.com/dvaJi/vessel/tree/master/scripts/f
 
 ## What it does not do yet
 
-- [Previews for pull requests](comparison.md)
 - Submodules and files in Git LFS
 - GitLab, Bitbucket and other hosts
 - Building on another machine than the one that runs the app
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

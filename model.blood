@@ -30,6 +30,20 @@ pub struct EnvVar {
     pub value: str = "",
 }
 
+/// Previews of an app: one for each open pull request of its repository. None without `host`.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PreviewSpec {
+    /// Address with `{pr}` where the number goes, for example pr-{pr}-shop.example.com.
+    pub host: str = "",
+    pub exposure: str = "access",
+    /// Port of the proxy that the tunnel sends these addresses to. All previews of a server can share it.
+    pub port: u64 = 8099,
+    /// Most previews that run at once.
+    pub limit: u64 = 5,
+    /// Memory of each; "" takes what the app has, or 512m.
+    pub memory: str = "",
+}
+
 /// Where an app is built from. `repo` "" means that it is not built here and runs `image`.
 @derive(std.Json, std.Eq, std.Show)
 pub struct GitSource {
@@ -44,6 +58,7 @@ pub struct GitSource {
     pub builder: str = "",
     /// Builds and deploys each new commit of the branch, after the first build was asked for.
     pub auto: bool = false,
+    pub previews: PreviewSpec = PreviewSpec {},
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -144,6 +159,8 @@ pub struct PlanPayload {
     pub workloads: Vec<WorkloadSpec>,
     pub routes: Vec<PlanRoute>,
     pub actions: Vec<PlanAction>,
+    /// For each app with previews, what an address of theirs needs. `host` has `{pr}` in it.
+    pub previews: Vec<PlanRoute> = [],
 }
 
 pub fn valid_exposure(s: str) -> bool {
@@ -250,8 +267,21 @@ priv fn git_issues(w: WorkloadSpec) -> Vec<str> {
     if !vessel.model.valid_repo_path(w.git.dockerfile.clone()) { issues.push("git.dockerfile must be a file below git.path, without a leading / or ..") }
     if w.git.builder != "" && w.git.builder != vessel.model.BUILDER_DOCKERFILE && w.git.builder != vessel.model.BUILDER_RAILPACK { issues.push("git.builder must be dockerfile, railpack or left out") }
     if w.git.builder == vessel.model.BUILDER_RAILPACK && w.git.dockerfile.len() > 0u64 { issues.push("git.dockerfile makes no sense with the builder railpack") }
+    if w.git.previews.host.len() > 0u64 {
+        let v: PreviewSpec = w.git.previews.clone()
+        let shown: str = v.host.replace("{pr}", "1234567")
+        if v.host.split("{pr}").len() != 2u64 || shown != vessel.model.ascii_lower(shown) || !vessel.model.valid_hostname(shown.clone()) { issues.push("git.previews.host must be an address in small letters with {pr} in it once, for example pr-{pr}-${w.name}.example.com") }
+        if v.exposure != EXPOSURE_ACCESS && v.exposure != EXPOSURE_PUBLIC { issues.push("git.previews.exposure must be access or public") }
+        if v.port == 0u64 || v.port > 65535u64 || v.port == vessel.compose.host_port(w.clone()) { issues.push("git.previews.port must be 1..65535 and not the port of the app") }
+        if v.limit == 0u64 || v.limit > 20u64 { issues.push("git.previews.limit must be 1..20") }
+        if w.port == 0u64 { issues.push("needs a port to have previews") }
+        if w.name.len() > 48u64 { issues.push("has a name that is too long for previews; at most 48 characters") }
+    }
     issues
 }
+
+/// Address of the preview for one pull request.
+pub fn preview_host(v: PreviewSpec, pr: i64) -> str { v.host.replace("{pr}", "${pr}") }
 
 pub fn valid_hostname(h: str) -> bool {
     let n: u64 = h.len()
@@ -386,6 +416,10 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
         }
         if w.git.repo.len() > 0u64 {
             for issue in vessel.model.git_issues(w.clone()) { issues.push("workload '${wname}' ${issue}") }
+            if w.git.previews.host.len() > 0u64 {
+                if m.environment == vessel.preview.store.ENVIRONMENT { issues.push("workload '${wname}' is in the environment 'preview', which belongs to previews; it cannot have some itself") }
+                if zone_for_host(inv.clone(), preview_host(w.git.previews.clone(), 1i64)) is Option.None { issues.push("the address of previews '${w.git.previews.host}' is not owned by any zone in the inventory") }
+            }
         } else if wimage.len() == 0u64 { issues.push("workload '${wname}' needs an image, or \"git\" to be built from") }
         if w.update != "" && w.update != UPDATE_RECREATE {
             issues.push("workload '${wname}' update must be 'recreate' or left out")

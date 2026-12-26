@@ -222,21 +222,30 @@ priv fn own_jwt(c: vessel.github.Connection, run: (vessel.exec.RunSpec) -> vesse
     vessel.github.jwt(c.app_id.clone(), vessel.github.unseal(c, run)?, vessel.store.now_ns(), run)?
 }
 
-/// A token for one installation that can only read code.
-priv fn installation_token(c: vessel.github.Connection, id: i64, jwt: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
-    let r = vessel.github.request(c.api.clone(), "POST", "/app/installations/${id}/access_tokens", jwt, [], "{\"permissions\":{\"contents\":\"read\",\"metadata\":\"read\"}}", run)
+const CODE: str = r#"{"contents":"read","metadata":"read"}"#
+const PULLS: str = r#"{"pull_requests":"read","metadata":"read"}"#
+
+/// A token for one installation that can do no more than `may`.
+priv fn installation_token(c: vessel.github.Connection, id: i64, jwt: str, may: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let r = vessel.github.request(c.api.clone(), "POST", "/app/installations/${id}/access_tokens", jwt, [], "{\"permissions\":${may}}", run)
+    // Asked for apart from the right to read code, so that an App without it still builds.
+    if r.status == 422i64 && may == PULLS { fail vessel.err.VError.Conflict { message: "the App may not read pull requests; add the permission \"Pull requests: read\" in its settings on GitHub, and accept it where the App is installed" } }
     let token: str = vessel.github.parsed<Access>(r, "a token for the App")?.token.clone()
     if !vessel.github.plain_token(token.clone()) { fail vessel.err.VError.Execution { message: "GitHub sent a token that cannot be used" } }
     token
 }
 
-priv fn access_key(repo: str) -> str { "${vessel.github.ACCESS}${vessel.model.ascii_lower(repo.split("/").get_cloned(0u64) ?? "")}" }
+priv fn access_key(repo: str, may: str) -> str { "${vessel.github.ACCESS}${if may == PULLS { "pulls." } else { "" }}${vessel.model.ascii_lower(repo.split("/").get_cloned(0u64) ?? "")}" }
 
 /// A token that can read `repo`. One of an App is kept for the account for most of its hour.
 pub fn token_for(repo: str, fresh: bool, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.github.token_that(repo, CODE, fresh, run)?
+}
+
+priv fn token_that(repo: str, may: str, fresh: bool, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let c: vessel.github.Connection = vessel.github.require_connection()?
     if c.kind == vessel.github.KIND_TOKEN { return vessel.github.unseal(c, run)? }
-    let key: str = vessel.github.access_key(repo.clone())
+    let key: str = vessel.github.access_key(repo.clone(), may.clone())
     let now: i64 = vessel.store.now_ns()
     let kept: Vec<str> = vessel.store.get_meta(key.clone())?.split("|")
     let until: i64 = try { std.num.parse_i64(kept.get_cloned(0u64) ?? "")? } catch { _ => 0i64 }
@@ -247,7 +256,7 @@ pub fn token_for(repo: str, fresh: bool, run: (vessel.exec.RunSpec) -> vessel.ex
     let r = vessel.github.request(c.api.clone(), "GET", "/repos/${repo}/installation", jwt.clone(), [], "", run)
     if r.status == 404i64 { fail vessel.err.VError.NotFound { what: "'${repo}' among the repositories of the App; give it access at ${vessel.github.web(c.api.clone())}/apps/${c.slug}/installations/new" } }
     let id: i64 = vessel.github.parsed<Installation>(r, repo)?.id
-    let token: str = vessel.github.installation_token(c, id, jwt, run)?
+    let token: str = vessel.github.installation_token(c, id, jwt, may, run)?
     let sealed: str = vessel.settings.encrypt(vessel.store.get_meta(vessel.settings.RECIPIENT.clone())?, token.clone(), run)?
     vessel.store.set_meta(key, "${now + vessel.github.ACCESS_NS}|${sealed}")?
     token
@@ -256,10 +265,14 @@ pub fn token_for(repo: str, fresh: bool, run: (vessel.exec.RunSpec) -> vessel.ex
 /// Asks about a repository. A kept token may be older than the App's access to it, so a refusal is asked
 /// again with a new one.
 priv fn ask(repo: str, path: str, headers: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Reply needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.github.ask_with(repo, CODE, path, headers, run)?
+}
+
+priv fn ask_with(repo: str, may: str, path: str, headers: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Reply needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let c: vessel.github.Connection = vessel.github.require_connection()?
-    let r = vessel.github.request(c.api.clone(), "GET", path.clone(), vessel.github.token_for(repo.clone(), false, run)?, headers.clone(), "", run)
+    let r = vessel.github.request(c.api.clone(), "GET", path.clone(), vessel.github.token_that(repo.clone(), may.clone(), false, run)?, headers.clone(), "", run)
     if c.kind == vessel.github.KIND_APP && (r.status == 401i64 || r.status == 404i64) {
-        return vessel.github.request(c.api.clone(), "GET", path, vessel.github.token_for(repo, true, run)?, headers, "", run)
+        return vessel.github.request(c.api.clone(), "GET", path, vessel.github.token_that(repo, may, true, run)?, headers, "", run)
     }
     r
 }
@@ -301,6 +314,51 @@ pub fn contains(repo: str, head: str, id: str, run: (vessel.exec.RunSpec) -> ves
     status == "ahead" || status == "identical"
 }
 
+@derive(std.Json, std.Eq, std.Show)
+pub struct Pull {
+    pub number: i64,
+    pub title: str,
+    pub author: str,
+    pub open: bool,
+    pub head: str,
+    /// The code comes from another repository, or from one that is gone.
+    pub fork: bool,
+}
+
+@derive(std.Json)
+struct PullRepo { full_name: str = "" }
+@derive(std.Json)
+struct PullHead { sha: str, repo: Option<PullRepo> = Option.None }
+@derive(std.Json)
+struct PullInfo { number: i64, state: str, title: str = "", user: Option<Account> = Option.None, head: PullHead }
+
+priv fn pull_of(repo: str, p: PullInfo) -> vessel.github.Pull fails { vessel.err.VError } {
+    if !vessel.github.is_commit(p.head.sha.clone()) || p.number < 1i64 { fail vessel.err.VError.Execution { message: "GitHub sent something unexpected for the pull requests of '${repo}'" } }
+    let from: str = match p.head.repo.clone() { Option.Some(r) => r.full_name.clone(), Option.None => "" }
+    Pull {
+        number: p.number, title: vessel.deploy.clip(p.title.clone(), 200u64), author: match p.user.clone() { Option.Some(u) => u.login.clone(), Option.None => "" },
+        open: p.state == "open", head: p.head.sha.clone(), fork: vessel.model.ascii_lower(from) != vessel.model.ascii_lower(repo),
+    }
+}
+
+/// Open pull requests, newest first. One that is missing here is not certainly closed: ask with `pull`.
+pub fn pulls(repo: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<vessel.github.Pull> needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let out: Vec<vessel.github.Pull> = []
+    for page in 1u64..(vessel.github.MAX_PAGES + 1u64) {
+        let r = vessel.github.ask_with(repo.clone(), PULLS, "/repos/${repo}/pulls?state=open&per_page=100&page=${page}", [], run)?
+        if r.status == 403i64 || r.status == 404i64 { fail vessel.err.VError.Forbidden { message: "the connection may not read the pull requests of '${repo}'; it needs the permission \"Pull requests: read\"" } }
+        let some: Vec<PullInfo> = vessel.github.parsed<Vec<PullInfo>>(r, "the pull requests of '${repo}'")?
+        for p in some { out.push(vessel.github.pull_of(repo.clone(), p.clone())?) }
+        if some.len() < 100u64 { break }
+    }
+    out
+}
+
+pub fn pull(repo: str, number: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.github.Pull needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let r = vessel.github.ask_with(repo.clone(), PULLS, "/repos/${repo}/pulls/${number}", [], run)?
+    vessel.github.pull_of(repo.clone(), vessel.github.parsed<PullInfo>(r, "pull request ${number} of '${repo}'")?)?
+}
+
 priv fn require_admin(role: str) fails { vessel.err.VError } {
     if !vessel.policy.allowed(role.clone(), "github.connect") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot manage the connection to GitHub" } }
 }
@@ -322,7 +380,7 @@ pub fn repos(role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> 
     }
     let jwt: str = vessel.github.own_jwt(c.clone(), run)?
     for i in vessel.github.parsed<Vec<Installation>>(vessel.github.request(c.api.clone(), "GET", "/app/installations?per_page=100", jwt.clone(), [], "", run), "the App's installations")? {
-        let token: str = vessel.github.installation_token(c.clone(), i.id, jwt.clone(), run)?
+        let token: str = vessel.github.installation_token(c.clone(), i.id, jwt.clone(), CODE, run)?
         for page in 1u64..(vessel.github.MAX_PAGES + 1u64) {
             let r = vessel.github.request(c.api.clone(), "GET", "/installation/repositories?per_page=100&page=${page}", token.clone(), [], "", run)
             let some: Vec<vessel.github.Repo> = vessel.github.parsed<Repositories>(r, "the repositories")?.repositories.clone()

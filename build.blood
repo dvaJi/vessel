@@ -117,7 +117,7 @@ struct Site {
 
 pub fn is_local(image: str) -> bool { image.starts_with(IMAGES) }
 
-priv fn text_of(e: vessel.err.VError) -> str {
+pub fn text_of(e: vessel.err.VError) -> str {
     let info = vessel.err.detail(e)
     if info.code == "not_found" { "not found: ${info.message}" } else { info.message.clone() }
 }
@@ -182,7 +182,9 @@ pub fn prepare(req: vessel.build.BuildRequest, principal: str, role: str, state_
     let w: vessel.model.WorkloadSpec = vessel.build.load(app.clone())?
     if req.commit.len() > 0u64 && (req.commit.len() < 7u64 || req.commit.len() > 40u64 || !vessel.build.hex(req.commit.clone())) { fail vessel.err.VError.BadRequest { message: "a commit is 7 to 40 hexadecimal digits" } }
     let target: str = vessel.build.place(app)
-    let hash: str = "build|${target}|${req.commit}|${req.no_cache}"
+    // Decided now: what a fork pushes later is not what somebody allowed.
+    let commit: str = match vessel.preview.store.named(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())? { Option.Some(p) => vessel.preview.commit_for(p, req.commit.clone())?, Option.None => req.commit.clone() }
+    let hash: str = "build|${target}|${commit}|${req.no_cache}"
     if req.idempotency_key.len() > 0u64 {
         match vessel.store.find_job_by_idempotency(req.idempotency_key.clone())? {
             Option.Some(job) => {
@@ -199,11 +201,11 @@ pub fn prepare(req: vessel.build.BuildRequest, principal: str, role: str, state_
     vessel.store.set_job_progress(id, "queued", "queued", std.json.encode(vessel.deploy.JobResult {}), "", now)?
     vessel.build.store.put(vessel.build.store.BuildRow {
         job: id, server: req.server.clone(), project: project.clone(), environment: req.environment.clone(), workload: req.workload.clone(),
-        repo: w.git.repo.clone(), branch: w.git.branch.clone(), commit_id: req.commit.clone(), message: "", author: "", builder: "", image: "", image_id: "", deploy_job: 0i64, created_at: now,
+        repo: w.git.repo.clone(), branch: w.git.branch.clone(), commit_id: commit.clone(), message: "", author: "", builder: "", image: "", image_id: "", deploy_job: 0i64, created_at: now,
     })?
     let work = vessel.deploy.JobWork {
         job_id: id, kind: JOB.clone(), server: req.server.clone(), project, environment: req.environment.clone(), workload: req.workload.clone(), release: 0i64, image: "",
-        principal: principal.clone(), role: role.clone(), detail: std.json.encode(Detail { state_dir: state_dir.clone(), commit: req.commit.clone(), no_cache: req.no_cache }),
+        principal: principal.clone(), role: role.clone(), detail: std.json.encode(Detail { state_dir: state_dir.clone(), commit: commit.clone(), no_cache: req.no_cache }),
     }
     vessel.deploy.Prepared { job: vessel.deploy.require_job(id)?, work: Option.Some(work) }
 }
@@ -266,9 +268,12 @@ priv fn ready_builder(s: Site, run: (vessel.exec.RunSpec) -> vessel.exec.RunResu
 
 /// Which commit, and that it belongs to the branch.
 priv fn choose_commit(mut s: Site, wanted: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
-    let head: str = vessel.github.head(s.git.repo.clone(), s.git.branch.clone(), "", run)?
+    // The commit of a preview was chosen when the build was asked for; its branch may be in another repository.
+    let preview: bool = vessel.preview.store.named(s.work.server.clone(), s.work.project.clone(), s.work.environment.clone(), s.work.workload.clone())? is Option.Some(_)
+    let head: str = if preview { wanted.clone() } else { vessel.github.head(s.git.repo.clone(), s.git.branch.clone(), "", run)? }
     let c: vessel.github.Commit = vessel.github.commit(s.git.repo.clone(), if wanted.len() > 0u64 { wanted } else { head.clone() }, run)?
-    if !vessel.github.contains(s.git.repo.clone(), head, c.id.clone(), run)? {
+    if preview && c.id != head { fail vessel.err.VError.Execution { message: "GitHub sent another commit than the one asked for" } }
+    if !preview && !vessel.github.contains(s.git.repo.clone(), head, c.id.clone(), run)? {
         fail vessel.err.VError.Conflict { message: "the commit ${vessel.deploy.clip(c.id, 12u64)} is not part of the branch '${s.git.branch}'" }
     }
     s.row.commit_id = c.id.clone()
@@ -460,7 +465,7 @@ pub fn explain(log: str, code: i64, memory: str) -> str {
 }
 
 /// Removes the working files of a build. Directories of the repository may forbid that at first.
-priv fn drop_dir(dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) {
+pub fn drop_dir(dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) {
     let _ = run(vessel.exec.RunSpec { argv: ["sh", "-c", r#"[ ! -d "$1" ] || { chmod -R u+rwX "$1"; rm -rf "$1"; }"#, "sh", dir.clone()], timeout_ns: SHORT_NS * 5u64 })
 }
 
@@ -502,7 +507,7 @@ pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel
         dir = try { std.sys.Fs.resolve(dir.clone())? } catch { _ => dir.clone() }
         let sealed: Vec<vessel.settings.NamedValue> = []
         let shown: Vec<vessel.settings.NamedValue> = []
-        for r in vessel.settings.for_build(vessel.store.list_settings(work.server.clone(), work.project.clone(), work.environment.clone())?, work.workload.clone()) {
+        for r in vessel.settings.for_build(vessel.store.list_settings(work.server.clone(), work.project.clone(), work.environment.clone())?, vessel.preview.store.settings_name(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?) {
             let v = vessel.settings.NamedValue { name: r.name.clone(), value: r.value.clone() }
             if r.secret == 1i64 { sealed.push(v) } else { shown.push(v) }
         }
@@ -548,6 +553,8 @@ priv fn tidy(a: vessel.build.AppName, state_dir: str, run: (vessel.exec.RunSpec)
     let active: i64 = match vessel.store.get_placement(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? { Option.Some(p) => p.active_release, Option.None => 0i64 }
     let before: i64 = match vessel.store.get_release(active)? { Option.Some(r) => r.prev_release, Option.None => 0i64 }
     for r in vessel.store.list_releases(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())? { if r.id == active || r.id == before || r.state == "pending" { needed.push(r.image.clone()) } }
+    // A preview only ever looks forward.
+    let keep: u64 = if a.environment == vessel.preview.store.ENVIRONMENT { 1u64 } else { KEEP_IMAGES }
     let have: u64 = 0u64
     let seen: i64 = 0i64
     for b in vessel.build.store.list(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone(), 500i64)? {
@@ -555,8 +562,18 @@ priv fn tidy(a: vessel.build.AppName, state_dir: str, run: (vessel.exec.RunSpec)
         if seen > KEEP_LOGS { let _ = try { std.sys.Fs.remove(vessel.build.log_file(state_dir.clone(), b.job))?; true } catch { _ => false } }
         if b.image_id.len() == 0u64 { continue }
         have = have + 1u64
-        if have <= KEEP_IMAGES || needed.contains(b.image.clone()) { continue }
+        if have <= keep || needed.contains(b.image.clone()) { continue }
         if run(vessel.exec.RunSpec { argv: ["docker", "image", "rm", b.image.clone()], timeout_ns: SHORT_NS }).ok { vessel.build.store.forget_image(b.job)? }
+    }
+}
+
+/// Removes the images and logs of all builds of an app that goes away. Its rows stay, as history.
+pub fn forget_all(a: vessel.build.AppName, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    for b in vessel.build.store.list(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone(), 500i64)? {
+        let _ = try { std.sys.Fs.remove(vessel.build.log_file(state_dir.clone(), b.job))?; true } catch { _ => false }
+        if b.image_id.len() == 0u64 { continue }
+        let _ = run(vessel.exec.RunSpec { argv: ["docker", "image", "rm", b.image.clone()], timeout_ns: SHORT_NS })
+        vessel.build.store.forget_image(b.job)?
     }
 }
 
@@ -615,7 +632,7 @@ pub fn log(q: vessel.build.LogRequest, role: str, state_dir: str, run: (vessel.e
     let job: vessel.store.JobRow = vessel.deploy.require_job(q.job)?
     if job.state != "running" { return BuildLog { job: q.job, text: vessel.build.read_end(vessel.build.log_file(state_dir, q.job)) ?? "" } }
     let sealed: Vec<vessel.settings.NamedValue> = []
-    for r in vessel.settings.for_build(vessel.store.list_settings(b.server.clone(), b.project.clone(), b.environment.clone())?, b.workload.clone()) {
+    for r in vessel.settings.for_build(vessel.store.list_settings(b.server.clone(), b.project.clone(), b.environment.clone())?, vessel.preview.store.settings_name(b.server.clone(), b.project.clone(), b.environment.clone(), b.workload.clone())?) {
         if r.secret == 1i64 { sealed.push(vessel.settings.NamedValue { name: r.name.clone(), value: r.value.clone() }) }
     }
     let secrets: Vec<str> = vessel.build.words(vessel.settings.unlock(sealed, run)?)
@@ -631,6 +648,7 @@ pub fn set_auto(q: vessel.build.AutoRequest, principal: str, role: str) -> vesse
     }
     let a = AppName { server: q.server.clone(), project: q.project.clone(), environment: q.environment.clone(), workload: q.workload.clone() }
     let w: vessel.model.WorkloadSpec = vessel.build.load(a.clone())?
+    if vessel.preview.store.named(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())? is Option.Some(_) { fail vessel.err.VError.BadRequest { message: "a preview follows its pull request by itself" } }
     if w.git.auto != q.auto {
         w.git.auto = q.auto
         let row = match vessel.store.get_workload(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "'${q.workload}'" } }

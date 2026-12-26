@@ -1,6 +1,6 @@
 # Manifests, inventory and generated Compose
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel uses two JSON documents plus a generated Compose file per release:
 
@@ -126,8 +126,23 @@ With `git`, leave `image` out. Nothing is built by `apply`; that takes [`vessel 
 | `dockerfile` | no | `""` | file below `path`; empty means `Dockerfile` |
 | `builder` | no | `""` | `dockerfile` or `railpack`; empty takes the Dockerfile if there is one |
 | `auto` | no | `false` | [builds and deploys every new commit](builds.md#build-every-commit), after a first build by hand |
+| `previews` | no | `{}` | an address for every open pull request, see below |
 
 A database cannot have `git`.
+
+#### Previews
+
+`git.previews` turns on [previews of pull requests](previews.md). Not in the environment `preview`, which belongs to them.
+
+| Field in `previews` | Required | Default | Notes |
+|---|---|---|---|
+| `host` | yes | — | address with `{pr}` in it once, such as `pr-{pr}-shop.example.com`; its zone must be in the inventory |
+| `exposure` | no | `"access"` | `access` or `public` |
+| `port` | no | `8099` | port of the proxy on the server; all previews can share it, but not with an app |
+| `limit` | no | `5` | most previews at once, 1 to 20 |
+| `memory` | no | `""` | for each preview; empty takes the app's `memory`, or `512m` |
+
+The app needs a `port` and a name of at most 48 characters.
 
 ### Route fields
 

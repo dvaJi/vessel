@@ -1,0 +1,100 @@
+// vessel.preview.store - one row for each pull request that has, wants or had a preview.
+namespace vessel.preview.store;
+
+/// Environment that all previews of a project run in. Its variables and secrets are theirs alone.
+pub const ENVIRONMENT: str = "preview"
+
+/// Follows its pull request.
+pub const OPEN: str = "open"
+/// The pull request ended: everything goes, this row last.
+pub const CLOSING: str = "closing"
+/// Somebody took it down: everything goes, and the row stays until the next commit.
+pub const STOPPING: str = "stopping"
+pub const STOPPED: str = "stopped"
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct PreviewRow {
+    pub server: str,
+    pub project: str,
+    /// Environment and name of the app that this is a preview of.
+    pub environment: str,
+    pub workload: str,
+    pub pr: i64,
+    /// Name of the preview itself, in the environment `preview`.
+    pub name: str,
+    pub host: str,
+    pub exposure: str,
+    pub repo: str,
+    pub title: str,
+    pub author: str,
+    /// 1 when its code comes from another repository.
+    pub fork: i64,
+    /// Newest commit of the pull request.
+    pub head: str,
+    /// Commit of a fork that somebody allowed to be built.
+    pub approved: str,
+    pub approved_by: str,
+    /// Commit that was last given to the builder.
+    pub built: str,
+    pub state: str,
+    /// Why it does not go on, or "".
+    pub error: str,
+    /// Zone, account and tunnel that its address was made with, as JSON: the app may have others by now.
+    pub edge: str,
+    pub updated_at: i64,
+}
+
+const ALL: str = "SELECT server, project, environment, workload, pr, name, host, exposure, repo, title, author, fork, head, approved, approved_by, built, state, error, edge, updated_at FROM previews"
+
+priv fn failed(e: sql.Error) -> vessel.err.VError { vessel.err.VError.Storage { message: std.text.show(e) } }
+
+pub fn put(p: PreviewRow) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO previews(server, project, environment, workload, pr, name, host, exposure, repo, title, author, fork, head, approved, approved_by, built, state, error, edge, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [sql.text(p.server.clone()), sql.text(p.project.clone()), sql.text(p.environment.clone()), sql.text(p.workload.clone()), sql.int(p.pr), sql.text(p.name.clone()), sql.text(p.host.clone()), sql.text(p.exposure.clone()), sql.text(p.repo.clone()), sql.text(p.title.clone()), sql.text(p.author.clone()), sql.int(p.fork), sql.text(p.head.clone()), sql.text(p.approved.clone()), sql.text(p.approved_by.clone()), sql.text(p.built.clone()), sql.text(p.state.clone()), sql.text(p.error.clone()), sql.text(p.edge.clone()), sql.int(p.updated_at)],
+        )?
+    } catch { e => fail vessel.preview.store.failed(e) }
+}
+
+pub fn all() -> Vec<PreviewRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<PreviewRow>("${ALL} ORDER BY server, project, environment, workload, pr", [])? } catch { e => fail vessel.preview.store.failed(e) }
+}
+
+/// Newest pull request first.
+pub fn of_app(server: str, project: str, environment: str, workload: str) -> Vec<PreviewRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<PreviewRow>("${ALL} WHERE server = ? AND project = ? AND environment = ? AND workload = ? ORDER BY pr DESC", [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)])?
+    } catch { e => fail vessel.preview.store.failed(e) }
+}
+
+/// The preview that a workload is, or None for every other workload.
+pub fn named(server: str, project: str, environment: str, name: str) -> Option<PreviewRow> needs { sql.Db } fails { vessel.err.VError } {
+    if environment != ENVIRONMENT { return Option.None }
+    try {
+        sql.query_opt<PreviewRow>("${ALL} WHERE server = ? AND project = ? AND name = ? ORDER BY built DESC, environment LIMIT 1", [sql.text(server), sql.text(project), sql.text(name)])?
+    } catch { e => fail vessel.preview.store.failed(e) }
+}
+
+/// Whose variables and secrets a workload gets. All previews of an app share those of the app's name in the
+/// environment `preview`; everything else has its own.
+pub fn settings_name(server: str, project: str, environment: str, workload: str) -> str needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.preview.store.named(server, project, environment, workload.clone())? { Option.Some(p) => p.workload.clone(), Option.None => workload.clone() }
+}
+
+/// Forgets everything that made the preview an app, in one commit. The row of the preview is next.
+pub fn forget_app(p: PreviewRow) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.tx_write({ mut tx =>
+            for (table, column) in [("placements", "workload"), ("releases", "workload"), ("workloads", "name"), ("routes", "workload")] {
+                let _ = tx.exec(vessel.store.bound("DELETE FROM ${table} WHERE server = ? AND project = ? AND environment = ? AND ${column} = ?", [sql.text(p.server.clone()), sql.text(p.project.clone()), sql.text(ENVIRONMENT.clone()), sql.text(p.name.clone())]))?
+            }
+        })?
+    } catch { e => fail vessel.preview.store.failed(e) }
+}
+
+pub fn drop(p: PreviewRow) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let _ = sql.exec("DELETE FROM previews WHERE server = ? AND project = ? AND environment = ? AND workload = ? AND pr = ?", [sql.text(p.server.clone()), sql.text(p.project.clone()), sql.text(p.environment.clone()), sql.text(p.workload.clone()), sql.int(p.pr)])?
+    } catch { e => fail vessel.preview.store.failed(e) }
+}

@@ -1,6 +1,6 @@
 # Architecture
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is a lightweight, agent-native deployment platform written in Blood. One native binary provides a local CLI, a bridge mode (`vessel rpc`) and a per-host daemon mode (`vessel daemon`); each daemon owns its local state in SQLite and executes deployments with fixed-argv Docker Compose calls. The proposal background is [Vessel-Architecture.md](../Vessel-Architecture.md); the evidence and trade-offs behind these choices are in [Vessel-Design-Review.md](../Vessel-Design-Review.md).
 
@@ -30,6 +30,7 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.mcp` (`mcp.blood`) | Model Context Protocol server on stdio; a client of the daemon socket. See [MCP server](mcp.md). | `serve`, `answer`, `tools`, `check_args` |
 | `vessel.ui` (`ui.blood`, `ui_assets.blood`) | Optional read-only page on `127.0.0.1`; a client of the daemon socket. See [Web page](ui.md). | `serve`, `Page`, `host_allowed` |
 | `vessel.build` (`build.blood`, `build_store.blood`) | [Builds](builds.md): gets the source, builds it in a limited BuildKit container, hands the image to a deploy, follows branches, removes old images. | `prepare`, `execute`, `tick`, `problem_with` |
+| `vessel.preview` (`preview.blood`, `preview_store.blood`) | [Previews](previews.md): follows the pull requests of an app and makes, builds and removes a workload with its own address for each. | `tick`, `execute`, `list`, `approve`, `commit_for` |
 | `vessel.github` (`github.blood`) | The connection to GitHub, as an App or with a token, and what Vessel asks there. | `connect_app`, `token_for`, `head`, `contains` |
 | `vessel.panel` (`panel.blood`, `panel_auth.blood`, `panel_store.blood`, `panel_ssh.blood`, `panel_assets.blood`) | Optional [panel](panel.md): its own process and `panel.db`; signs people in and asks the daemons over their socket or SSH. No Docker, no control database. | `Config`, `respond`, `serve` |
 | `vessel.runtime` (`runtime.blood`) | What Docker says about a workload now, its output, and restart. | `info`, `logs`, `prepare_restart` |
@@ -103,7 +104,7 @@ Rules enforced by the code today:
 
 ## Control-plane data model
 
-The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 5`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
+The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 6`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
 
 | Table | Key fields | Notes |
 |---|---|---|
@@ -115,13 +116,14 @@ The SQLite schema is created idempotently by `vessel.store.init_schema()`, which
 | `routes` | `id` PK, `host` UNIQUE, `path`, `exposure`, owner columns, `zone`, `access_app_id`, `dns_record_id`, `state`, `updated_at` | States: `active`, `access_only`, `rolled_back` |
 | `plans` | `id` PK, `server`, `generation`, `manifest_hash`, `payload` (JSON), `state`, `created_at`, `expires_at` | States: `pending`, `applied`, `failed`, `expired` |
 | `jobs` | `id` PK, `principal`, `role`, `kind` (`deploy`, `rollback`, `restart`, `build`, `backup`, `restore`, `backup-setup`), `target`, `request_id`, `idempotency_key` UNIQUE, `payload_hash`, `state`, `stage`, `result`, `output`, timestamps | States: `queued`, `running`, `done`, `failed`; stage is the current/last step (`secrets`, `pull`, `up`, `readiness`, `proxy`, `switch`, `drain`, `compose-up`, `done`) |
+| `previews` | app columns and `pr` PK, `name`, `host`, `repo`, `fork`, `head`, `approved`, `built`, `state`, `edge` | One row per open pull request. `approved` is the one commit of a fork that may run, `edge` the zone, account and tunnel its address was made with |
 | `builds` | `job` PK, placement columns, `repo`, `branch`, `commit_id`, `message`, `author`, `builder`, `image`, `image_id`, `deploy_job`, `created_at` | What was built. An image without `image_id` was removed or never finished |
 | `git_watch` | placement PK, `source`, `head`, `checked_at`, `error` | Branches that are followed |
 | `backup_targets` | `(server, name)` PK, `kind`, `endpoint`, `region`, `bucket`, `path`, `access_key`, `secret_key`, `password`, `state`, `error` | Buckets; both keys and the password as `age` text. States: `setup`, `ready`, `failed` |
 | `backup_plans` | placement PK, `target`, `every`, `hour`, `weekday`, `keep_*`, `next_run` | Schedules, in UTC |
 | `backups` | `server`, `target`, `snapshot`, placement columns, `engine`, `db`, `kind`, `at`, `size` | Copy of the bucket's list; the bucket is the truth |
 | `events` | `id` PK, `at`, `principal`, `role`, `action`, `target`, `outcome`, `detail` | Audit trail for plan.create, apply, deploy, rollback, settings.set, settings.unset (names, never values); exported via `vessel audit list` / RPC `audit.list` (administrator only) |
-| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `5`; also the path and public half of the key for secrets |
+| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `6`; also the path and public half of the key for secrets |
 | `principals` | `name` PK, `role`, `uid` | Daemon identity map (uid → principal + role) |
 
 `jobs.idempotency_key` is nullable with a UNIQUE index; empty keys are stored as SQL `NULL`, so non-idempotent jobs do not collide.
@@ -203,7 +205,7 @@ flowchart TD
 | Decision | Choice in this MVP | Rationale (details in [Design Review](../Vessel-Design-Review.md)) |
 |---|---|---|
 | Multi-server model | Independent per-host daemons; no always-on central controller | Servers keep serving accepted jobs when the laptop/CI/other servers are offline; bounded blast radius |
-| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 5`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
+| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 6`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
 | Edge provider | Deterministic `memory_provider` default plus a fixed-argv `curl` Cloudflare provider (Access apps/policies + proxied DNS CNAMEs) | Blood TLS/crypto is unaudited so API calls go through external `curl`; keeps token out of argv; fake-runner tests cover request logic; live Cloudflare flow still to be exercised |
 | Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; an optional proxy, a separate `vessel` process, takes over the same port | Direct cloudflared→loopback is the smallest design and stays the default. With the proxy an update is one atomic reload, tunnel and DNS never change, and apps stay reachable while the daemon restarts |
 | Transport | Fixed-argv `std.sys.Process` + `curl` + `ssh`; `vessel rpc` over Unix socket; no Docker socket in apps | Keeps privileged operations in a narrow executor; no shell interpolation |
@@ -214,7 +216,7 @@ flowchart TD
 
 - **Cloudflare API:** the `curl` provider implements Access apps/policies and proxied DNS records; cloudflared tunnel ingress mappings are expected to be pre-provisioned, and Cloudflare account/tunnel setup stays external. The deterministic `memory_provider` remains the default. No live Cloudflare API calls were made in development (fake-runner tests only).
 - **Fleet SSH transport** builds a fixed `ssh … vessel status` argv; it was verified live against a Hetzner host (`vessel fleet status` reported `online` with live DB counters), and unreachable-host `unknown`/`partial: true` behavior is unit-tested.
-- **Updates without a gap** need the optional proxy and an app without a volume; see [Deployment](deployment.md#updates-without-a-gap). Load-balanced replicas, and preview domains are absent. There is no central controller: the [panel](panel.md) asks each daemon and holds no state of the apps.
+- **Updates without a gap** need the optional proxy and an app without a volume; see [Deployment](deployment.md#updates-without-a-gap). Load-balanced replicas are absent. There is no central controller: the [panel](panel.md) asks each daemon and holds no state of the apps.
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (SOPS/age keys and decryption stay on the host); Vessel only references these files. `vessel secrets set` is the built-in way, where Vessel stores the value encrypted. Restic backups stay external; the runbook in [Deployment and releases](deployment.md#secrets-backups-and-restore) was validated with a backup → check → restore drill including SQLite `integrity_check`.
 - **Platform coverage:** Linux x86-64 (GitHub Actions CI + container, all 45 tests + both e2e scripts + Docker build), Linux ARM64 (GitHub Actions `ubuntu-24.04-arm`: 45 tests, `e2e-linux.sh`, release binary), Windows local CLI (tested with Blood 0.0.22; daemon socket mode is Linux/macOS-only and socket tests return early), macOS untested. A real Hetzner Ubuntu 24.04 host validated systemd daemon, forced-command principals, plan/apply, deploy/rollback, fleet status and audit export.
 
