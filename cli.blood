@@ -46,6 +46,11 @@ pub struct Args {
     pub host: str = "",
     pub exposure: str = "",
     pub workload: str = "",
+    pub dir: str = "",
+    pub email: str = "",
+    pub public_url: str = "",
+    pub access_team: str = "",
+    pub access_aud: str = "",
     pub dry_run: bool = false,
     pub json: bool = false,
     pub help: bool = false,
@@ -108,11 +113,15 @@ Commands:
   audit list [--json]
   rpc [--socket PATH]
   ui [--port N] [--socket PATH]   (read-only web page on 127.0.0.1)
+  panel run [--dir DIR] [--port N] [--socket PATH] [--public-url URL]
+            [--access-team TEAM --access-aud AUD]      (the web panel, for several servers)
+  panel user add NAME --role administrator|deployment_agent|observer [--email ADDRESS] [--dir DIR]
+  panel user reset NAME | panel user remove NAME | panel user list
   daemon [--socket PATH] [--state-dir DIR] [--provider memory|cloudflare] [--cloudflare-config PATH]
 
 Defaults: --db .vessel/vessel.db, --inventory vessel-inventory.json,
           --state-dir .vessel/data, --socket /run/vessel/daemon.sock, --provider memory,
-          --port 7780.
+          --port 7780 (ui) or 7781 (panel), --dir .vessel/panel.
 
 All local commands print JSON on stdout. Errors print {"ok":false,"error":{...}} and exit 2.
 A failed deploy/rollback prints its job JSON and exits 1.
@@ -157,7 +166,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" {
+        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -190,6 +199,11 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--host" { args.host = v }
             else if t == "--exposure" { args.exposure = v }
             else if t == "--workload" { args.workload = v }
+            else if t == "--dir" { args.dir = v }
+            else if t == "--email" { args.email = v }
+            else if t == "--public-url" { args.public_url = v }
+            else if t == "--access-team" { args.access_team = v }
+            else if t == "--access-aud" { args.access_aud = v }
             i = i + 2u64
         } else if t == "--dry-run" {
             args.dry_run = true
@@ -495,6 +509,9 @@ priv fn handle_principal(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.St
         if name == vessel.deploy.LOCAL_PRINCIPAL {
             fail vessel.err.VError.BadRequest { message: "principal name '${name}' is reserved for the local CLI" }
         }
+        if name.starts_with("panel/") {
+            fail vessel.err.VError.BadRequest { message: "principal names cannot start with 'panel/'; those are the people of the web panel" }
+        }
         if !vessel.policy.valid_role(args.role.clone()) {
             fail vessel.err.VError.BadRequest { message: "unknown role '${args.role}'" }
         }
@@ -741,6 +758,93 @@ pub fn run_ui(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys
         let sock: str = if args.socket.len() > 0u64 { args.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }
         let port: i64 = if args.port.len() > 0u64 { vessel.cli.parse_i64_arg(args.port.clone(), "--port")? } else { vessel.ui.DEFAULT_PORT }
         Result.Ok(vessel.ui.serve(sock, port)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
+}
+
+@derive(std.Json)
+struct PersonLine { name: str, role: str, email: str, has_password: bool }
+@derive(std.Json)
+struct PeopleList { people: Vec<PersonLine> }
+@derive(std.Json)
+struct PersonLink { name: str, link: str, note: str }
+
+priv fn handle_panel_user(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(2u64) ?? ""
+    let name: str = args.words.get_cloned(3u64) ?? ""
+    if sub == "list" {
+        let people: Vec<PersonLine> = []
+        for p in vessel.panel.store.people()? { people.push(PersonLine { name: p.name.clone(), role: p.role.clone(), email: p.email.clone(), has_password: p.password.len() > 0u64 }) }
+        let _ = vessel.cli.output(PeopleList { people })
+        return 0u8
+    }
+    if name.len() == 0u64 || !(sub == "add" || sub == "reset" || sub == "remove") {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel panel user add NAME --role ROLE [--email ADDRESS] | reset NAME | remove NAME | list" }
+    }
+    let now: i64 = vessel.store.now_ns()
+    if sub == "remove" {
+        vessel.panel.auth.remove_person(name.clone())?
+        vessel.panel.store.note(now, "command line", "person.remove", name.clone(), "ok")?
+        let _ = vessel.cli.output(PersonLink { name, link: "", note: "removed" })
+        return 0u8
+    }
+    if sub == "add" { vessel.panel.auth.add_person(name.clone(), args.role.clone(), args.email.clone())? }
+    let secret: str = vessel.panel.auth.invite(name.clone())?
+    vessel.panel.store.note(now, "command line", if sub == "add" { "person.add" } else { "person.link" }, name.clone(), "ok")?
+    let known: str = vessel.panel.store.get_meta("url")?
+    let base: str = if known.len() > 0u64 { known } else { "http://127.0.0.1:${vessel.panel.DEFAULT_PORT}" }
+    let _ = vessel.cli.output(PersonLink { name, link: vessel.panel.link_url(base, secret), note: "open it within a day to set the password; it works once" })
+    0u8
+}
+
+/// Opens the panel's database for `panel user ...`, or to get it ready for `panel run`.
+priv fn open_panel(cfg: vessel.panel.Config, args: vessel.cli.Args) -> Result<u8, vessel.err.VError> needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let opened: Option<Result<u8, vessel.err.VError>> = try {
+        provide { sql.sqlite.Open("${cfg.dir}/panel.db", .{}) } {
+            Option.Some(try {
+                vessel.panel.store.init()?
+                if args.words.get_cloned(1u64) == Option.Some("user") {
+                    Result.Ok(vessel.cli.handle_panel_user(args)?)
+                } else {
+                    // Links that the command line makes later need the address.
+                    vessel.panel.store.set_meta("url", if cfg.public_url.len() > 0u64 { cfg.public_url.clone() } else { "http://127.0.0.1:${cfg.port}" })?
+                    for s in vessel.panel.store.servers()? { vessel.panel.ssh.pin(cfg.dir.clone(), s.clone())? }
+                    Result.Ok(0u8)
+                }
+            } catch { e => Result.Err(e) })
+        }
+    } catch { _ => Option.None }
+    match opened {
+        Option.Some(done) => done.clone(),
+        Option.None => Result.Err(vessel.err.VError.Storage { message: "cannot open '${cfg.dir}/panel.db'" }),
+    }
+}
+
+/// `vessel panel`: its own directory and database, never those of the daemon.
+pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let outcome: Result<u8, vessel.err.VError> = try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(e) => fail e }
+        let sub: str = args.words.get_cloned(1u64) ?? ""
+        if sub != "run" && sub != "user" { fail vessel.err.VError.BadRequest { message: "usage: vessel panel run | vessel panel user add|reset|remove|list" } }
+        let port: i64 = if args.port.len() > 0u64 { vessel.cli.parse_i64_arg(args.port.clone(), "--port")? } else { vessel.panel.DEFAULT_PORT }
+        let cfg = vessel.panel.Config {
+            dir: if args.dir.len() > 0u64 { args.dir.clone() } else { vessel.panel.DEFAULT_DIR.clone() },
+            socket: if args.socket.len() > 0u64 { args.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() },
+            port,
+            public_url: args.public_url.clone(),
+            access: vessel.panel.auth.Access { team: args.access_team.clone(), aud: args.access_aud.clone() },
+        }
+        let _ = vessel.panel.ssh.prepare(cfg.dir.clone(), { spec => vessel.exec.live_run(spec) })?
+        match vessel.cli.open_panel(cfg.clone(), args) { Result.Ok(_) => (), Result.Err(e) => fail e }
+        if sub == "user" { Result.Ok(0u8) } else { Result.Ok(vessel.panel.serve(cfg)?) }
     } catch {
         e => Result.Err(e),
     }

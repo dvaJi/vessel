@@ -230,7 +230,7 @@ priv fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadS
     ("", "${line}running: ok\n")
 }
 
-priv fn service_of(rel: vessel.store.ReleaseRow) -> str {
+pub fn service_of(rel: vessel.store.ReleaseRow) -> str {
     vessel.compose.service_name(rel.workload.clone(), rel.id, rel.listen_port > 0i64)
 }
 
@@ -294,14 +294,14 @@ pub fn rollback_payload_hash(req: vessel.deploy.RollbackRequest, project: str) -
     "${h}"
 }
 
-priv fn require_job(id: i64) -> vessel.store.JobRow needs { sql.Db } fails { vessel.err.VError } {
+pub fn require_job(id: i64) -> vessel.store.JobRow needs { sql.Db } fails { vessel.err.VError } {
     match vessel.store.get_job(id)? {
         Option.Some(j) => j.clone(),
         Option.None => fail vessel.err.VError.Storage { message: "job ${id} disappeared" },
     }
 }
 
-priv fn load_spec(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db } fails { vessel.err.VError } {
+pub fn load_spec(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db } fails { vessel.err.VError } {
     let row = match vessel.store.get_workload(server.clone(), project.clone(), environment.clone(), workload.clone())? {
         Option.Some(w) => w,
         Option.None => fail vessel.err.VError.NotFound { what: "workload spec for '${workload}'" },
@@ -746,12 +746,42 @@ priv fn execute_rollback(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec)
     vessel.deploy.finish(work, spec, done)?
 }
 
+/// Restarts the containers of the active release and checks them like a new one. The release stays
+/// active whatever happens: there is nothing to go back to.
+priv fn execute_restart(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let rel: vessel.store.ReleaseRow = vessel.deploy.require_release(work.release)?
+    if !vessel.deploy.is_active(rel.id)? {
+        fail vessel.err.VError.Conflict { message: "release ${rel.id} is not active any more; restart again" }
+    }
+    let pending: str = std.json.encode(vessel.deploy.JobResult { release: rel.id, image: rel.image.clone(), error: "" })
+    vessel.store.set_job_progress(work.job_id, "running", "restart", pending, "", vessel.store.now_ns())?
+    let ids: Vec<str> = []
+    for line in run(vessel.exec.compose_ids(rel.compose_path.clone(), vessel.deploy.service_of(rel.clone()))).stdout.split("\n") {
+        if line.trim().len() > 0u64 { ids.push(line.trim().clone()) }
+    }
+    if ids.len() == 0u64 {
+        vessel.deploy.finish(work, spec, Rollout { stage: "restart", message: "release ${rel.id} has no container; deploy again" })?
+        return
+    }
+    let res: vessel.exec.RunResult = run(vessel.runtime.restart_spec(ids))
+    let log: str = "restart: ${vessel.deploy.step_line(res.clone())}\n"
+    if !res.ok {
+        vessel.deploy.finish(work, spec, Rollout { stage: "restart", message: "restart failed: ${vessel.deploy.step_error(res)}", log })?
+        return
+    }
+    let (problem, line) = vessel.deploy.check_started(rel, spec.clone(), run)
+    vessel.deploy.finish(work, spec, Rollout { stage: if problem.len() > 0u64 { "readiness" } else { "" }, message: problem, log: "${log}${line}" })?
+}
+
 /// Runs a prepared job to its end. A failure outside the pipeline (storage, missing rows) ends the
 /// job as `failed` too, so it never stays `running`.
 pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     let outcome: Result<(), vessel.err.VError> = try {
         if work.kind == "rollback" {
             vessel.deploy.execute_rollback(work.clone(), run)?
+        } else if work.kind == "restart" {
+            vessel.deploy.execute_restart(work.clone(), run)?
         } else {
             vessel.deploy.execute_deploy(work.clone(), run)?
         }
@@ -764,8 +794,7 @@ pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel
         Result.Err(e) => {
             let info = vessel.err.detail(e.clone())
             let result_json: str = std.json.encode(vessel.deploy.JobResult { release: work.release, image: work.image.clone(), error: info.message.clone() })
-            let active: bool = vessel.deploy.is_active(work.release)?
-            if !active {
+            if work.kind != "restart" && !vessel.deploy.is_active(work.release)? {
                 if work.kind != "rollback" { vessel.store.set_release_state(work.release, "failed")? }
                 let _ = vessel.deploy.put_back(work.release, vessel.deploy.lease_owner(work.principal.clone(), work.job_id), run)
             }
@@ -884,7 +913,8 @@ pub fn recover_interrupted(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) 
             Result.Err(_) => vessel.deploy.JobResult {},
         }
         let finished: bool = false
-        match vessel.store.get_release(known.release)? {
+        // A restart changes no release, so there is nothing to put back.
+        match if job.kind == "restart" { Option<vessel.store.ReleaseRow>.None } else { vessel.store.get_release(known.release)? } {
             Option.Some(rel) => {
                 finished = job.state == "running" && vessel.deploy.is_active(rel.id)?
                 if finished {

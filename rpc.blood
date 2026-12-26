@@ -12,6 +12,10 @@ pub struct Request {
     pub id: str = "",
     pub op: str,
     pub payload: str = "",
+    /// Person the web panel asks for, and that person's role. Only a principal with the role `panel`
+    /// may fill these in, and it has to.
+    pub actor: str = "",
+    pub actor_role: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -138,12 +142,42 @@ priv fn respond(id: str, outcome: Result<str, vessel.err.VError>) -> vessel.rpc.
     }
 }
 
+/// 1 to 32 lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit.
+pub fn valid_person(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 32u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let word: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !word && (i == 0u64 || !(c == '.' || c == '_' || c == '-')) { return false }
+    }
+    true
+}
+
+/// Who a request counts as: the peer itself, or the person that the panel names. The prefix keeps people
+/// apart from principals, above all from the reserved `operator`.
+pub fn acting(peer: vessel.rpc.Identity, req: vessel.rpc.Request) -> Result<vessel.rpc.Identity, vessel.err.VError> {
+    let named: bool = req.actor.len() > 0u64 || req.actor_role.len() > 0u64
+    if peer.role != vessel.policy.ROLE_PANEL {
+        if named { return Result.Err(vessel.err.VError.Forbidden { message: "role '${peer.role}' cannot act for somebody else" }) }
+        return Result.Ok(peer.clone())
+    }
+    if !named { return Result.Ok(peer.clone()) }
+    if !vessel.rpc.valid_person(req.actor.clone()) || !vessel.policy.person_role(req.actor_role.clone()) {
+        return Result.Err(vessel.err.VError.Forbidden { message: "the panel named no valid person and role" })
+    }
+    Result.Ok(vessel.rpc.Identity { name: "panel/${req.actor}", role: req.actor_role.clone() })
+}
+
 /// Answers one request. Deploys and rollbacks are recorded here and handed to `submit`, which may run
 /// them right away or queue them; the reply carries the job as it is after `submit` returns.
-pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
     let req_id: str = req.id.clone()
     if req.v != 1u64 {
         return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.BadRequest { message: "unsupported protocol version ${req.v}" }))
+    }
+    let identity: vessel.rpc.Identity = match vessel.rpc.acting(peer, req.clone()) {
+        Result.Ok(who) => who,
+        Result.Err(e) => return vessel.rpc.respond(req_id.clone(), Result.Err(e)),
     }
     if !vessel.policy.valid_role(identity.role.clone()) {
         return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "unknown role '${identity.role}'" }))
@@ -363,6 +397,30 @@ pub fn handle(identity: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir:
             } else {
                 let q = match vessel.model.decode_json<vessel.settings.UnsetRequest>(req.payload.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
                 Result.Ok(std.json.encode(vessel.settings.unset(q, identity.name.clone(), identity.role.clone())?))
+            }
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "app.get" || req.op == "app.logs" || req.op == "app.restart" {
+        let outcome: Result<str, vessel.err.VError> = try {
+            if req.op == "app.restart" {
+                let q = match vessel.model.decode_json<vessel.runtime.RestartRequest>(req.payload.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+                let prepared = vessel.runtime.prepare_restart(q, identity.name.clone(), identity.role.clone())?
+                match prepared.work.clone() {
+                    Option.Some(work) => submit(work),
+                    Option.None => (),
+                }
+                Result.Ok(std.json.encode(vessel.deploy.require_job(prepared.job.id)?))
+            } else {
+                let q = match vessel.model.decode_json<vessel.runtime.AppQuery>(req.payload.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+                if req.op == "app.get" {
+                    Result.Ok(std.json.encode(vessel.runtime.info(q, identity.role.clone(), run)?))
+                } else {
+                    Result.Ok(std.json.encode(vessel.runtime.logs(q, identity.role.clone(), run)?))
+                }
             }
         } catch {
             e => Result.Err(e),

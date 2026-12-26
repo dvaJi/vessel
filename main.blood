@@ -18,6 +18,8 @@ pub fn main() -> u8 {
             vessel.cli.run_proxy(argv.clone())
         } else if cmd_name == "ui" {
             vessel.cli.run_ui(argv.clone())
+        } else if cmd_name == "panel" {
+            provide { std.tasks.PoolTasks } { vessel.cli.run_panel(argv.clone()) }
         } else if cmd_name == "app" {
             vessel.cli.run_app(argv.clone())
         } else {

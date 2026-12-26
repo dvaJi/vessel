@@ -6,9 +6,17 @@ pub const ROLE_DEPLOYMENT_AGENT: str = "deployment_agent"
 pub const ROLE_PRODUCTION_CI: str = "production_ci"
 pub const ROLE_EDGE_OPERATOR: str = "edge_operator"
 pub const ROLE_ADMINISTRATOR: str = "administrator"
+/// The web panel's own role. It may do nothing by itself: every request has to name the person it is for
+/// and that person's role, which then decides.
+pub const ROLE_PANEL: str = "panel"
 
 pub fn valid_role(role: str) -> bool {
-    role == ROLE_OBSERVER || role == ROLE_DEPLOYMENT_AGENT || role == ROLE_PRODUCTION_CI || role == ROLE_EDGE_OPERATOR || role == ROLE_ADMINISTRATOR
+    role == ROLE_OBSERVER || role == ROLE_DEPLOYMENT_AGENT || role == ROLE_PRODUCTION_CI || role == ROLE_EDGE_OPERATOR || role == ROLE_ADMINISTRATOR || role == ROLE_PANEL
+}
+
+/// Roles that a person can have in the panel.
+pub fn person_role(role: str) -> bool {
+    role == ROLE_OBSERVER || role == ROLE_DEPLOYMENT_AGENT || role == ROLE_ADMINISTRATOR
 }
 
 priv fn can_read(role: str, op: str) -> bool {
@@ -21,11 +29,11 @@ priv fn can_read(role: str, op: str) -> bool {
 
 pub fn allowed(role: str, op: str) -> bool {
     if role == ROLE_ADMINISTRATOR { return true }
-    if op == "whoami" || op == "placements.list" || op == "jobs.list" || op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" || op == "settings.list" {
+    if op == "whoami" || op == "placements.list" || op == "jobs.list" || op == "status" || op == "routes.list" || op == "job.get" || op == "logs" || op == "history" || op == "fleet.status" || op == "server.list" || op == "settings.list" || op == "app.get" {
         return can_read(role, op)
     }
     if role == ROLE_DEPLOYMENT_AGENT {
-        return op == "plan.create" || op == "deploy" || op == "rollback" || op == "settings.set"
+        return op == "plan.create" || op == "deploy" || op == "rollback" || op == "settings.set" || op == "app.logs" || op == "app.restart"
     }
     if role == ROLE_PRODUCTION_CI {
         return op == "deploy" || op == "rollback"
@@ -37,7 +45,7 @@ pub fn allowed(role: str, op: str) -> bool {
 }
 
 pub fn env_allowed(role: str, op: str, environment: str) -> bool {
-    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create" || op == "settings.set") {
+    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create" || op == "settings.set" || op == "app.logs" || op == "app.restart") {
         return environment != "production"
     }
     true

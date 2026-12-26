@@ -1,0 +1,291 @@
+// vessel.panel.auth - who is at the panel: passwords, one-time links, sessions, and Cloudflare Access.
+namespace vessel.panel.auth;
+
+pub const MIN_PASSWORD: u64 = 12u64
+pub const MAX_PASSWORD: u64 = 256u64
+/// Argon2id with 19 MiB and 2 passes, the OWASP minimum. About 40 ms.
+pub const ARGON_KIB: u32 = 19456u32
+pub const ARGON_PASSES: u32 = 2u32
+
+const SECOND: i64 = 1_000_000_000i64
+/// A session ends this long after its last request, and at the latest after `SESSION_MAX`.
+pub const SESSION_IDLE: i64 = 43_200i64 * SECOND
+pub const SESSION_MAX: i64 = 604_800i64 * SECOND
+pub const INVITE_TTL: i64 = 86_400i64 * SECOND
+/// Failed sign-ins of one name, and of all names, within `FAILURE_WINDOW`.
+pub const MAX_FAILURES: i64 = 10i64
+pub const MAX_ALL_FAILURES: i64 = 200i64
+pub const FAILURE_WINDOW: i64 = 900i64 * SECOND
+/// Cloudflare changes its keys every six weeks and keeps the old one for a week.
+pub const KEYS_TTL: i64 = 3_600i64 * SECOND
+pub const KEYS_RETRY: i64 = 30i64 * SECOND
+/// Clocks of two machines may differ this much.
+pub const LEEWAY_S: i64 = 60i64
+
+const BAD_LOGIN: str = "the name or the password is wrong"
+
+/// Optional Cloudflare Access in front of the public address.
+@derive(std.Eq)
+pub struct Access {
+    /// The part before `.cloudflareaccess.com`; "" turns Access off.
+    pub team: str = "",
+    pub aud: str = "",
+}
+
+pub fn on(a: vessel.panel.auth.Access) -> bool { a.team.len() > 0u64 }
+
+/// 32 random bytes as hex.
+pub fn token() -> str needs { std.sys.Random } fails { vessel.err.VError } { vessel.ui.new_token()? }
+
+pub fn hashed(secret: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(secret))) }
+
+priv fn argon(password: str, salt: Vec<u8>, kib: u32, passes: u32) -> Vec<u8> fails { vessel.err.VError } {
+    try { std.crypto.argon2id(std.bytes.of_str(password), salt, kib, passes, 1u32, 32u64)? } catch { _ => fail vessel.err.VError.Execution { message: "cannot hash the password" } }
+}
+
+priv fn hex(bytes: Vec<u8>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for b in bytes { out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower) }
+    out.to_str() ?? ""
+}
+
+/// `argon2id$KIB$PASSES$SALT$HASH`, so that the cost can be raised later.
+pub fn seal_password(password: str) -> str needs { std.sys.Random } fails { vessel.err.VError } {
+    if password.len() < vessel.panel.auth.MIN_PASSWORD || password.len() > vessel.panel.auth.MAX_PASSWORD {
+        fail vessel.err.VError.BadRequest { message: "a password needs ${vessel.panel.auth.MIN_PASSWORD} to ${vessel.panel.auth.MAX_PASSWORD} characters" }
+    }
+    let salt: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch { _ => fail vessel.err.VError.Execution { message: "no randomness from the operating system" } }
+    let key: Vec<u8> = vessel.panel.auth.argon(password, salt.clone(), vessel.panel.auth.ARGON_KIB, vessel.panel.auth.ARGON_PASSES)?
+    "argon2id$$${vessel.panel.auth.ARGON_KIB}$$${vessel.panel.auth.ARGON_PASSES}$$${vessel.panel.auth.hex(salt)}$$${vessel.panel.auth.hex(key)}"
+}
+
+/// Takes as long for a person without a password as for a wrong one, so the time tells nothing.
+pub fn password_ok(password: str, sealed: str) -> bool {
+    if password.len() > vessel.panel.auth.MAX_PASSWORD { return false }
+    let parts: Vec<str> = sealed.split("$")
+    let real: bool = parts.len() == 5u64 && (parts.get_cloned(0u64) ?? "") == "argon2id"
+    let kib: u64 = if real { std.num.parse_u64(parts.get_cloned(1u64) ?? "") ?? 0u64 } else { vessel.panel.auth.ARGON_KIB.to_u64() }
+    let passes: u64 = if real { std.num.parse_u64(parts.get_cloned(2u64) ?? "") ?? 0u64 } else { vessel.panel.auth.ARGON_PASSES.to_u64() }
+    if kib < 8u64 || kib > 262144u64 || passes == 0u64 || passes > 16u64 { return false }
+    let salt: Vec<u8> = if real { std.enc.hex_decode_vec(parts.get_cloned(3u64) ?? "") ?? [] } else { std.bytes.of_str("0123456789abcdef") }
+    let want: Vec<u8> = std.enc.hex_decode_vec(parts.get_cloned(4u64) ?? "") ?? []
+    let got: Vec<u8> = try { vessel.panel.auth.argon(password, salt, kib.to_u32(), passes.to_u32())? } catch { _ => return false }
+    real && want.len() == 32u64 && std.crypto.ct_eq(got, want)
+}
+
+/// Starts a session and returns its token, which is stored nowhere.
+pub fn start_session(person: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    let secret: str = vessel.panel.auth.token()?
+    let _ = vessel.panel.store.change("DELETE FROM sessions WHERE seen_at < ? OR created_at < ?", [sql.int(now - vessel.panel.auth.SESSION_IDLE), sql.int(now - vessel.panel.auth.SESSION_MAX)])?
+    let _ = vessel.panel.store.change("INSERT INTO sessions(hash, person, created_at, seen_at) VALUES(?, ?, ?, ?)", [sql.text(vessel.panel.auth.hashed(secret.clone())), sql.text(person), sql.int(now), sql.int(now)])?
+    secret
+}
+
+/// The person behind a session token. The role is read again every time, so a change counts at once.
+pub fn person_of(secret: str) -> Option<vessel.panel.store.PersonRow> needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if secret.len() != 64u64 { return Option.None }
+    let hash: str = vessel.panel.auth.hashed(secret)
+    let now: i64 = vessel.store.now_ns()
+    let s: vessel.panel.store.SessionRow = match vessel.panel.store.session(hash.clone())? { Option.Some(s) => s, Option.None => return Option.None }
+    if now - s.seen_at > vessel.panel.auth.SESSION_IDLE || now - s.created_at > vessel.panel.auth.SESSION_MAX { return Option.None }
+    // Once a minute is enough, and spares the disk while a page refreshes itself.
+    if now - s.seen_at > 60i64 * SECOND {
+        let _ = vessel.panel.store.change("UPDATE sessions SET seen_at = ? WHERE hash = ?", [sql.int(now), sql.text(hash)])?
+    }
+    vessel.panel.store.person(s.person.clone())?
+}
+
+pub fn end_session(secret: str) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.panel.store.change("DELETE FROM sessions WHERE hash = ?", [sql.text(vessel.panel.auth.hashed(secret))])?
+}
+
+/// Signs in with name and password and returns a session token.
+pub fn login(name: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    // An invalid name is not stored: it could be anything, for example a password in the wrong field.
+    let who: str = if vessel.rpc.valid_person(name.clone()) { name.clone() } else { "" }
+    let since: i64 = now - vessel.panel.auth.FAILURE_WINDOW
+    let mine: i64 = vessel.panel.store.number("SELECT count(*) FROM failures WHERE name = ? AND at > ?", [sql.text(who.clone()), sql.int(since)])?
+    let all: i64 = vessel.panel.store.number("SELECT count(*) FROM failures WHERE at > ?", [sql.int(since)])?
+    if mine >= vessel.panel.auth.MAX_FAILURES || all >= vessel.panel.auth.MAX_ALL_FAILURES {
+        fail vessel.err.VError.Conflict { message: "too many failed sign-ins; wait 15 minutes, or run `vessel panel user reset NAME` on the panel's machine" }
+    }
+    let sealed: str = match vessel.panel.store.person(who.clone())? { Option.Some(p) => p.password.clone(), Option.None => "" }
+    // Counted before the slow part, so that many tries at once cannot slip under the limit.
+    let _ = vessel.panel.store.change("DELETE FROM failures WHERE at <= ?", [sql.int(since)])?
+    let _ = vessel.panel.store.change("INSERT INTO failures(name, at) VALUES(?, ?)", [sql.text(who.clone()), sql.int(now)])?
+    if !vessel.panel.auth.password_ok(password, sealed) {
+        vessel.panel.store.note(now, who, "sign-in", "password", "denied")?
+        fail vessel.err.VError.Forbidden { message: BAD_LOGIN }
+    }
+    let _ = vessel.panel.store.change("DELETE FROM failures WHERE name = ?", [sql.text(who.clone())])?
+    vessel.panel.store.note(now, who.clone(), "sign-in", "password", "ok")?
+    vessel.panel.auth.start_session(who)?
+}
+
+/// Makes the one-time link of a person: the way to set the first password, and a forgotten one.
+pub fn invite(name: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vessel.err.VError } {
+    let secret: str = vessel.panel.auth.token()?
+    let until: i64 = vessel.store.now_ns() + vessel.panel.auth.INVITE_TTL
+    if vessel.panel.store.change("UPDATE people SET invite = ?, invite_until = ? WHERE name = ?", [sql.text(vessel.panel.auth.hashed(secret.clone())), sql.int(until), sql.text(name.clone())])? == 0u64 {
+        fail vessel.err.VError.NotFound { what: "person '${name}'" }
+    }
+    let _ = vessel.panel.store.change("DELETE FROM failures WHERE name = ?", [sql.text(name)])?
+    secret
+}
+
+/// Uses a one-time link up, sets the password and signs in. Other sessions of the person end.
+pub fn accept(secret: str, password: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    let hash: str = vessel.panel.auth.hashed(secret)
+    let p: vessel.panel.store.PersonRow = match vessel.panel.store.person_by_invite(hash.clone())? {
+        Option.Some(p) => p,
+        Option.None => fail vessel.err.VError.Forbidden { message: "this link was used already or never existed; ask for a new one" },
+    }
+    if now > p.invite_until { fail vessel.err.VError.Forbidden { message: "this link is older than a day; ask for a new one" } }
+    let sealed: str = vessel.panel.auth.seal_password(password)?
+    // The hash is in the condition, so of two uses at the same moment only one wins.
+    if vessel.panel.store.change("UPDATE people SET password = ?, invite = '', invite_until = 0 WHERE name = ? AND invite = ?", [sql.text(sealed), sql.text(p.name.clone()), sql.text(hash)])? == 0u64 {
+        fail vessel.err.VError.Forbidden { message: "this link was used already" }
+    }
+    let _ = vessel.panel.store.change("DELETE FROM sessions WHERE person = ?", [sql.text(p.name.clone())])?
+    vessel.panel.store.note(now, p.name.clone(), "password.set", p.name.clone(), "ok")?
+    vessel.panel.auth.start_session(p.name.clone())?
+}
+
+pub fn valid_email(s: str) -> bool {
+    let at: u64 = 0u64
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c <= ' ' || c == '"' || c == '<' || c == '>' || c == ',' || c >= 127u8 || (c >= 'A' && c <= 'Z') { return false }
+        if c == '@' {
+            if i == 0u64 || i + 1u64 == s.len() { return false }
+            at = at + 1u64
+        }
+    }
+    at == 1u64 && s.len() <= 254u64
+}
+
+pub fn add_person(name: str, role: str, email: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.rpc.valid_person(name.clone()) { fail vessel.err.VError.BadRequest { message: "a name needs 1 to 32 lowercase letters, digits, '.', '_' or '-'" } }
+    if !vessel.policy.person_role(role.clone()) { fail vessel.err.VError.BadRequest { message: "the role must be administrator, deployment_agent or observer" } }
+    if email.len() > 0u64 && !vessel.panel.auth.valid_email(email.clone()) { fail vessel.err.VError.BadRequest { message: "'${email}' is not a lowercase email address" } }
+    if vessel.panel.store.person(name.clone())?.is_some() { fail vessel.err.VError.Conflict { message: "'${name}' exists already" } }
+    if vessel.panel.store.person_by_email(email.clone())?.is_some() { fail vessel.err.VError.Conflict { message: "somebody else has the address '${email}'" } }
+    let _ = vessel.panel.store.change("INSERT INTO people(name, role, email, created_at) VALUES(?, ?, ?, ?)", [sql.text(name), sql.text(role), sql.text(email), sql.int(vessel.store.now_ns())])?
+}
+
+priv const NOT_LAST: str = "(role <> 'administrator' OR (SELECT count(*) FROM people WHERE role = 'administrator') > 1)"
+
+/// The last administrator stays: nobody else could let anyone in again from the page.
+pub fn set_role(name: str, role: str) needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.person_role(role.clone()) { fail vessel.err.VError.BadRequest { message: "the role must be administrator, deployment_agent or observer" } }
+    if vessel.panel.store.person(name.clone())?.is_none() { fail vessel.err.VError.NotFound { what: "person '${name}'" } }
+    if vessel.panel.store.change("UPDATE people SET role = ? WHERE name = ? AND (? = 'administrator' OR ${NOT_LAST})", [sql.text(role.clone()), sql.text(name), sql.text(role)])? == 0u64 {
+        fail vessel.err.VError.Conflict { message: "this is the last administrator" }
+    }
+}
+
+pub fn remove_person(name: str) needs { sql.Db } fails { vessel.err.VError } {
+    if vessel.panel.store.person(name.clone())?.is_none() { fail vessel.err.VError.NotFound { what: "person '${name}'" } }
+    if vessel.panel.store.change("DELETE FROM people WHERE name = ? AND ${NOT_LAST}", [sql.text(name.clone())])? == 0u64 {
+        fail vessel.err.VError.Conflict { message: "this is the last administrator" }
+    }
+    let _ = vessel.panel.store.change("DELETE FROM sessions WHERE person = ?", [sql.text(name)])?
+}
+
+@derive(std.Json)
+struct Key { kid: str = "", kty: str = "", n: str = "", e: str = "" }
+@derive(std.Json)
+struct Keys { keys: Vec<Key> = [] }
+@derive(std.Json)
+struct JwtHead { alg: str = "", kid: str = "" }
+@derive(std.Json)
+struct Claims { aud: Vec<str> = [], email: str = "", exp: i64 = 0i64, nbf: i64 = 0i64, iss: str = "" }
+
+priv fn unbase64(s: str) -> Vec<u8> fails { vessel.err.VError } {
+    try { std.enc.base64_decode_vec_with(std.bytes.of_str(s), std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)? } catch { _ => fail vessel.err.VError.Forbidden { message: "Cloudflare Access sent no valid token" } }
+}
+
+priv fn part<T: std.Json>(s: str) -> T fails { vessel.err.VError } {
+    let text: str = std.text.from_utf8(vessel.panel.auth.unbase64(s)?) ?? ""
+    match vessel.model.decode_json<T>(text) { Result.Ok(v) => v, Result.Err(_) => fail vessel.err.VError.Forbidden { message: "Cloudflare Access sent no valid token" } }
+}
+
+/// Checks a token of Cloudflare Access against its keys and returns the email address in it. Only RS256
+/// counts, whatever the token says about itself.
+pub fn check_token(jwt: str, keys_json: str, access: vessel.panel.auth.Access, now_s: i64) -> str fails { vessel.err.VError } {
+    let parts: Vec<str> = jwt.split(".")
+    if parts.len() != 3u64 { fail vessel.err.VError.Forbidden { message: "Cloudflare Access sent no valid token" } }
+    let head: JwtHead = vessel.panel.auth.part<JwtHead>(parts[0].clone())?
+    if head.alg != "RS256" { fail vessel.err.VError.Forbidden { message: "the token of Cloudflare Access is not signed with RS256" } }
+    let known: Keys = match vessel.model.decode_json<Keys>(keys_json) { Result.Ok(k) => k, Result.Err(_) => Keys {} }
+    let key: Option<Key> = Option.None
+    for k in known.keys { if k.kid == head.kid && k.kty == "RSA" && head.kid.len() > 0u64 { key = Option.Some(Key { kid: k.kid.clone(), kty: k.kty.clone(), n: k.n.clone(), e: k.e.clone() }) } }
+    let k: Key = match key { Option.Some(k) => k, Option.None => fail vessel.err.VError.NotFound { what: "key" } }
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str("${parts[0]}.${parts[1]}"))
+    let genuine: bool = try {
+        tls.rsa_pkcs1_verify(vessel.panel.auth.unbase64(k.n.clone())?, vessel.panel.auth.unbase64(k.e.clone())?, tls.HashAlg.Sha256, digest, vessel.panel.auth.unbase64(parts[2].clone())?)?
+        true
+    } catch { _ => false }
+    if !genuine { fail vessel.err.VError.Forbidden { message: "the token of Cloudflare Access has a wrong signature" } }
+    let c: Claims = vessel.panel.auth.part<Claims>(parts[1].clone())?
+    if c.iss != "https://${access.team}.cloudflareaccess.com" || !c.aud.contains(access.aud.clone()) {
+        fail vessel.err.VError.Forbidden { message: "the token of Cloudflare Access is for another application" }
+    }
+    if c.exp + vessel.panel.auth.LEEWAY_S < now_s || c.nbf - vessel.panel.auth.LEEWAY_S > now_s {
+        fail vessel.err.VError.Forbidden { message: "the token of Cloudflare Access is not valid at this time; reload the page" }
+    }
+    if c.email.len() == 0u64 { fail vessel.err.VError.Forbidden { message: "the token of Cloudflare Access names no person" } }
+    let lower: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.email.len())
+    for b in std.bytes.of_str(c.email) { lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }) }
+    lower.to_str() ?? ""
+}
+
+pub fn keys_spec(team: str) -> vessel.exec.RunSpec {
+    vessel.exec.RunSpec {
+        argv: ["curl", "-fsS", "--proto", "=https", "--max-time", "10", "--max-filesize", "1000000", "https://${team}.cloudflareaccess.com/cdn-cgi/access/certs"],
+        timeout_ns: 12_000_000_000u64,
+    }
+}
+
+/// Cloudflare's public keys: from the database while they are fresh enough, else fetched.
+priv fn keys(access: vessel.panel.auth.Access, max_age: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    let at: i64 = std.num.parse_i64(vessel.panel.store.get_meta("access.keys_at")?) ?? 0i64
+    let held: str = vessel.panel.store.get_meta("access.keys")?
+    let same: bool = vessel.panel.store.get_meta("access.team")? == access.team
+    if same && held.len() > 0u64 && now - at < max_age { return held }
+    let res: vessel.exec.RunResult = run(vessel.panel.auth.keys_spec(access.team.clone()))
+    if !res.ok || !res.stdout.contains("\"keys\"") {
+        fail vessel.err.VError.Execution { message: "cannot get the keys of Cloudflare Access for the team '${access.team}'" }
+    }
+    vessel.panel.store.set_meta("access.keys", res.stdout.clone())?
+    vessel.panel.store.set_meta("access.team", access.team.clone())?
+    vessel.panel.store.set_meta("access.keys_at", "${now}")?
+    res.stdout.clone()
+}
+
+/// The person that Cloudflare Access let through. Somebody whose address is not in the panel stays out.
+pub fn access_person(jwt: str, access: vessel.panel.auth.Access, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.panel.store.PersonRow needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let now_s: i64 = vessel.store.now_ns() / SECOND
+    let held: str = vessel.panel.auth.keys(access.clone(), vessel.panel.auth.KEYS_TTL, run)?
+    let email: str = try {
+        vessel.panel.auth.check_token(jwt.clone(), held, access.clone(), now_s)?
+    } catch {
+        // An unknown key: Cloudflare may have changed them. Anybody can send such a token, so ask rarely.
+        vessel.err.VError.NotFound { .. } => {
+            let fresh: str = vessel.panel.auth.keys(access.clone(), vessel.panel.auth.KEYS_RETRY, run)?
+            try { vessel.panel.auth.check_token(jwt, fresh, access.clone(), now_s)? } catch {
+                vessel.err.VError.NotFound { .. } => fail vessel.err.VError.Forbidden { message: "the token of Cloudflare Access is signed with an unknown key" },
+                e => fail e,
+            }
+        }
+        e => fail e,
+    }
+    match vessel.panel.store.person_by_email(email.clone())? {
+        Option.Some(p) => p,
+        Option.None => fail vessel.err.VError.Forbidden { message: "Cloudflare Access let '${email}' through, but nobody in the panel has this address" },
+    }
+}

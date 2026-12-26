@@ -1,0 +1,151 @@
+// Tests for vessel.runtime and for the panel acting for people.
+namespace vessel.tests.runtime;
+
+const IMG: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+
+fn who(role: str) -> vessel.rpc.Identity { vessel.rpc.Identity { name: "peer", role: role.clone() } }
+
+/// Docker with one healthy container.
+fn docker(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let line: str = std.text.join(spec.argv, " ")
+    let out: str = if line.starts_with("docker ps -a") { "shop-api-1\trunning\tUp 3 hours\t1\n" }
+        else if line.contains(" logs ") { "started with hunter2secret\nready\n" }
+        else if line.contains(" ps -a -q") { "abc123\n" }
+        else if line.starts_with("docker inspect") { "running 0 2026-01-01T00:00:00Z\n" }
+        else if line.starts_with("age -d") { "hunter2secret" }
+        else { "" }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+fn ask(peer: vessel.rpc.Identity, op: str, payload: str, actor: str, role: str) -> vessel.rpc.Response needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    let req = vessel.rpc.Request { op: op.clone(), payload: payload.clone(), actor: actor.clone(), actor_role: role.clone() }
+    vessel.rpc.handle(peer.clone(), req, "/state", { work => vessel.deploy.execute(work, { s => docker(s) }) ?? () }, { e => vessel.edge.memory_provider(e) }, { s => docker(s) })
+}
+
+fn app(environment: str) -> str {
+    std.json.encode(vessel.runtime.AppQuery { server: "hel-1", project: "shop", environment: environment.clone(), workload: "api" })
+}
+
+fn deploy(environment: str) -> str {
+    std.json.encode(vessel.deploy.DeployRequest { server: "hel-1", project: "shop", environment: environment.clone(), workload: "api", image: IMG })
+}
+
+/// An applied and deployed app in `environment`.
+fn seed(environment: str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let manifest = vessel.model.Manifest { project: "shop", environment: environment.clone(), destination: "hel-1", workloads: [vessel.model.WorkloadSpec { name: "api", image: IMG, port: 8080u64, exposure: "internal" }] }
+    let inventory = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "hel" }] }
+    let made = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest, inventory }, "a", "administrator")?
+    let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: made.plan_id }, "a", "administrator", { e => vessel.edge.memory_provider(e) })?
+    let job = vessel.deploy.deploy(vessel.deploy.DeployRequest { server: "hel-1", project: "shop", environment: environment.clone(), workload: "api", image: IMG }, "a", "administrator", "/state", { s => docker(s) })?
+    if job.state != "done" { fail vessel.err.VError.Execution { message: job.result.clone() } }
+}
+
+test "only the panel acts for people, and it can do nothing without naming one" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        for role in ["observer", "deployment_agent", "production_ci", "edge_operator", "administrator"] {
+            assert ask(who(role), "status", "", "alice", "administrator").error_code == "forbidden"
+            assert ask(who(role), "status", "", "", "administrator").error_code == "forbidden"
+        }
+        let panel = who("panel")
+        for op in ["status", "servers.list", "placements.list", "jobs.list", "routes.list", "deploy", "rollback", "apply", "plan.create", "settings.list", "settings.set", "audit.list", "app.logs", "app.get", "app.restart"] {
+            assert !ask(panel, op, "{}", "", "").ok
+        }
+        assert ask(panel, "whoami", "", "", "").result.contains("\"role\":\"panel\"")
+        assert ask(panel, "whoami", "", "alice", "observer").result == "{\"name\":\"panel/alice\",\"role\":\"observer\"}"
+        for role in ["panel", "production_ci", "edge_operator", "root", ""] {
+            assert ask(panel, "status", "", "alice", role).error_code == "forbidden"
+        }
+        for name in ["", "Alice", "a b", "../x", "-a", "abcdefghijklmnopqrstuvwxyz0123456"] {
+            assert ask(panel, "status", "", name, "observer").error_code == "forbidden"
+        }
+    }
+}
+
+test "people in the panel keep the limits of their role on every server" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        seed("production")?
+        seed("staging")?
+        let panel = who("panel")
+        assert ask(panel, "deploy", deploy("staging"), "dev", "deployment_agent").ok
+        assert ask(panel, "deploy", deploy("production"), "dev", "deployment_agent").error_code == "forbidden"
+        assert ask(panel, "deploy", deploy("production"), "alice", "administrator").ok
+        assert ask(panel, "deploy", deploy("staging"), "eve", "observer").error_code == "forbidden"
+        for op in ["app.logs", "app.restart"] {
+            assert ask(panel, op, app("staging"), "dev", "deployment_agent").ok
+            assert ask(panel, op, app("production"), "dev", "deployment_agent").error_code == "forbidden"
+            assert ask(panel, op, app("staging"), "eve", "observer").error_code == "forbidden"
+            assert ask(panel, op, app("production"), "alice", "administrator").ok
+        }
+        let events = vessel.store.list_events()?
+        assert events[events.len() - 1u64].principal == "panel/alice"
+        assert events[events.len() - 1u64].action == "restart"
+    }
+}
+
+test "live state comes from docker and says so when docker does not answer" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        seed("staging")?
+        let q = vessel.runtime.AppQuery { server: "hel-1", project: "shop", environment: "staging", workload: "api" }
+        let up = vessel.runtime.info(q.clone(), "observer", { s => docker(s) })?
+        assert up.containers.len() == 1u64
+        assert up.containers[0].state == "running"
+        assert up.spec.port == 8080u64
+        let down = vessel.runtime.info(q.clone(), "observer", { _ => vessel.exec.RunResult { error: "no docker" } })?
+        assert down.containers.len() == 0u64
+        assert down.live_error.len() > 0u64
+        let missing = try { let _ = vessel.runtime.info(vessel.runtime.AppQuery { server: "hel-1", project: "shop", workload: "api" }, "observer", { s => docker(s) })?; "found" } catch { vessel.err.VError.NotFound { .. } => "missing", _ => "other" }
+        assert missing == "missing"
+    }
+}
+
+test "container logs hide secrets, and stay hidden when they cannot be cleaned" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        seed("staging")?
+        let q = vessel.runtime.AppQuery { server: "hel-1", project: "shop", environment: "staging", workload: "api" }
+        let active = vessel.store.get_placement("hel-1", "shop", "staging", "api")? ?? vessel.store.PlacementRow { server: "", project: "", environment: "", workload: "", desired_generation: 0i64, active_release: 0i64, status: "" }
+        let sealed: Vec<vessel.settings.NamedValue> = [vessel.settings.NamedValue { name: "TOKEN", value: "sealed" }]
+        let _ = sql.exec("UPDATE releases SET secrets = ? WHERE id = ?", [sql.text(std.json.encode(sealed)), sql.int(active.active_release)])?
+        let shown = vessel.runtime.logs(q.clone(), "administrator", { s => docker(s) })?
+        assert shown.text == "started with ***\nready\n"
+        let refused = try {
+            let _ = vessel.runtime.logs(q.clone(), "administrator", { s => if s.argv[0] == "age" { vessel.exec.RunResult { error: "no age" } } else { docker(s) } })?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+}
+
+test "a failed restart leaves the release active, and a repeated click restarts once" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        seed("staging")?
+        let before = vessel.store.get_placement("hel-1", "shop", "staging", "api")?
+        let req = vessel.runtime.RestartRequest { server: "hel-1", project: "shop", environment: "staging", workload: "api", idempotency_key: "k1" }
+        let first = vessel.runtime.prepare_restart(req.clone(), "panel/dev", "deployment_agent")?
+        assert first.work.is_some()
+        assert !vessel.runtime.prepare_restart(req.clone(), "panel/dev", "deployment_agent")?.work.is_some()
+        if first.work.clone() is .Some(work) {
+            vessel.deploy.execute(work, { s => if s.argv[1] == "restart" { vessel.exec.RunResult { exit_code: 1i64 } } else { docker(s) } })?
+        }
+        let job = vessel.deploy.require_job(first.job.id)?
+        assert job.state == "failed"
+        assert job.stage == "restart"
+        assert vessel.store.get_placement("hel-1", "shop", "staging", "api")? == before
+        // The same when the daemon stops in the middle.
+        let second = vessel.runtime.prepare_restart(vessel.runtime.RestartRequest { server: "hel-1", project: "shop", environment: "staging", workload: "api" }, "panel/dev", "deployment_agent")?
+        vessel.store.set_job_progress(second.job.id, "running", "restart", second.job.result.clone(), "", 0i64)?
+        assert vessel.deploy.recover_interrupted({ s => docker(s) })? == 1u64
+        assert vessel.deploy.require_job(second.job.id)?.state == "failed"
+        assert vessel.store.get_placement("hel-1", "shop", "staging", "api")? == before
+    }
+}
+
+test "the end of a long log starts at a line" {
+    assert vessel.runtime.tail("one\ntwo\nthree", 100u64) == "one\ntwo\nthree"
+    assert vessel.runtime.tail("one\ntwo\nthree", 7u64) == "three"
+    assert vessel.runtime.tail("onelongline", 4u64) == ""
+}

@@ -276,6 +276,11 @@ pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, clou
 
 /// Sends one request line to the daemon socket and returns its reply line.
 pub fn exchange(socket_path: str, line: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.daemon.exchange_within(socket_path, line, vessel.daemon.REPLY_TIMEOUT_NS)?
+}
+
+/// Like `exchange`, waiting at most `timeout_ns` for the reply.
+pub fn exchange_within(socket_path: str, line: str, timeout_ns: u64) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
     let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
         Result.Ok(std.sys.Unix.connect(socket_path.clone())?)
     } catch {
@@ -290,7 +295,7 @@ pub fn exchange(socket_path: str, line: str) -> str needs { std.sys.Unix, std.sy
         Result.Ok(_) => (),
         Result.Err(e) => fail e,
     }
-    let resp_res: Result<str, vessel.err.VError> = vessel.daemon.read_frame(fd, vessel.rpc.MAX_REPLY_BYTES, vessel.daemon.REPLY_TIMEOUT_NS)
+    let resp_res: Result<str, vessel.err.VError> = vessel.daemon.read_frame(fd, vessel.rpc.MAX_REPLY_BYTES, timeout_ns)
     match resp_res {
         Result.Ok(t) => t,
         Result.Err(e) => fail e,

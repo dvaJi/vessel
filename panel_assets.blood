@@ -1,0 +1,4 @@
+namespace vessel.panel;
+pub const INDEX_HTML: str = r#"<!doctype html>"#
+pub const APP_CSS: str = r#""#
+pub const APP_JS: str = r#""#

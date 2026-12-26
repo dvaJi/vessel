@@ -1,0 +1,280 @@
+// Tests for vessel.panel: sign-in, sessions, Cloudflare Access, people, servers and what is passed on.
+namespace vessel.tests.panel;
+
+const PW: str = "correct horse battery"
+const LOCAL: str = "127.0.0.1:7781"
+const HOST_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+/// Made with OpenSSL and a key that was thrown away. Valid from second 1000 to 2000.
+const GOOD: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJBbGljZUBFeGFtcGxlLmNvbSIsICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9hY21lLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0.LhsLSe6_k0IA57gahcAHX5TPuOxcxUp4qCavml9uvznhDkskImh23MFurrEYQPgMd8qzxe52VjT_h-hUeyIfenfBOhUoJxt7EOn0SCKc0icroHKsScKZg5OtVNgKWgRBtHQiE4MEeRbq_ys8vDILa6OqQQizTwo8Bkir3Cj13dfBIZ8qWnmjV7PHd-W8LSC_9Qm94YqeBuF0V6xO5EWngFJye9g5awrb11lSgjIE9UBGfiSoLkXqtIXnuCe10MSbCUZFIegrlOVw033yKdVEEXgOn-J788Xl9tXULwKZcn51zTO51AHPIMe9eP_5SsBpxO8cc656A2Ngn2qE4mJeyA"
+const OTHER_AUD: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0yIl0sICJlbWFpbCI6ICJBbGljZUBFeGFtcGxlLmNvbSIsICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9hY21lLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0.CuOGSIuzmQXb_-WIv5D49rAQJEp-ali_22u1-vlTVPNtLd4gdNBASPKjXoii-H2imRL82KvYrXGF1r8eaOkkBUcrWuhdGdkF8bAgA7VqqR_mlVXjmpSkKlReDhuQGmLk6u1b9YqO4KFp4g88wDV8f-yNQeiOqnk18TGRidgCytoocWznNItnJj5RL_D_CB7barovTauVZu7C0w9CmUBaeR08wTGUbkgnYxBJMKoDhQaAm6KnL2hi29W7z_OLzB_hNlqmQgbJpEvUYuhaldWj82I1SN6xxg5iBvw8VUa9UgnppfFjfuocdNgwyiEep4qypyQYFTH9XyKZBV9XOn35xg"
+const OTHER_TEAM: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJBbGljZUBFeGFtcGxlLmNvbSIsICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9ldmlsLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0.VigRueEi9T0wP1TXanhaKxcVkzPjNFLZRfZifZUiQ1BZXgNxErY-huOjeO7qVdXFNGLvHsgKzsYgo8xgdUvAPMuN5SmN0XsowZiHZFXFZ1rZ5vxi4eZlknPZHESCyKLId_Tkd9XcUfSYO2WhTrZVbyc7kXJX06hOoMKJYvpDVCvwFNEQKnLcaFpxSsynvbcYf1du7ujTK9JzXTYKWqMELEdWLwcbmoYIJkc34yw1vW0Wthc-GpH84BgEz85ZhcLEuClbR_ZBawT8KKMRfePb9U105jsbGnnoa-twl2Zluof7Qy191vrQGWL7PEZH8pHAPILHoTD7M_6MmZUs776YfQ"
+const NONE: str = "eyJhbGciOiAibm9uZSIsICJraWQiOiAiazEiLCAidHlwIjogIkpXVCJ9.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJBbGljZUBFeGFtcGxlLmNvbSIsICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9hY21lLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0."
+const HMAC: str = "eyJhbGciOiAiSFMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJBbGljZUBFeGFtcGxlLmNvbSIsICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9hY21lLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0.OObkStzuRKLtBavkyNpNxgm8su3luiLl2I--4YSg6Bs"
+const WRONG_KEY: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJBbGljZUBFeGFtcGxlLmNvbSIsICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9hY21lLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0.IxXjzU32_79IWpFZ1WPdVdA21VhHCzX8RvLIintxMA16TIcPT6soTqx2nlJ4_IpOiToxabqTmDm-x77HFOtimNgqEBzIurZ06z5ZgxX05tlI8u9iGKu5mURUCVmA1oIudAC--fr0rkfEJ7mna0mCATxsjhOZe76cRCbDqXze7GDrw4MjHU0z7EIr0-cLjiHwbi9paeV2G4h5oVvnskMRCJGUuvv0vC9vd851XkzP96XaLaHMoBpOSRvZdbEOGVH_4nmj2lM477Cxj3hAA7nrYsccRqpEwl3jOP_Hlc2e9_zszbPzaHOxPWSR871YILycMZK0cOVC_nOfnLawlkznxg"
+const NEW_KID: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsyIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJBbGljZUBFeGFtcGxlLmNvbSIsICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9hY21lLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0.KWcqpPBM04vcppIC2k_Yqk5r6vLR8FgbRWhzmM2a9m6UF4WHV36quEvOcs9GkBVktz6M_aBFKanQWqOEcK5CfGSqXBHI9S99rHJwtzLt2XAf65ZuNVRT5mcAo5K9nUkLH9v7JIXi4FWa1qtfvu2icqJ7zuiUH8UtKGR2uvixmxmdsYm87HsRoCcFJY4pge_7ZMRo-Igbaxy509R74T1rsTSJUEqU3JBXgiU3EjZ1QqTY2vrn3xMqIc7e8LVy49NAGHxEpVFtNkavzOW3Vlw_e19S7M0q4Z56xhgZusvl41NYb79dubNCoqqh4EIEAuwFfIx9C4i18GT3u5uvI_yUGw"
+const NO_EMAIL: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJleHAiOiAyMDAwLCAibmJmIjogMTAwMCwgImlhdCI6IDEwMDAsICJpc3MiOiAiaHR0cHM6Ly9hY21lLmNsb3VkZmxhcmVhY2Nlc3MuY29tIiwgInR5cGUiOiAiYXBwIiwgInN1YiI6ICJ4In0.e2BuFSVsoiln7M78jqaKzDHnShlcwTlE_1EAsioLOgM3CCf__0bF93FyScBDJ_bydcuPVTdTX7OFRFuOU5-7e3NHiGMaoq0AXkOBh2jFXCeQszDw-OSP8xxffel2Nm9pT9lygMl6-VfEWrr8qL4ezpUbmvrM7SwcDlAPxLZsqUiTu2H14D93w7cZiKwTtRvTkYhqIVL7BDjolQ8Z2cezh7FcggKo1X9s7uztr5LOvW0cvUmC82hvawAXXxKdj56aEEm_VJARLy_StWjrDwnORjx56srCjp0DekAhlabi2ifvFl7C470AmczGbChzCPq6zS1_LjOlrFDdB7nMrkoqNQ"
+const BOB: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJib2JAZXhhbXBsZS5jb20iLCAiZXhwIjogMjAwMCwgIm5iZiI6IDEwMDAsICJpYXQiOiAxMDAwLCAiaXNzIjogImh0dHBzOi8vYWNtZS5jbG91ZGZsYXJlYWNjZXNzLmNvbSIsICJ0eXBlIjogImFwcCIsICJzdWIiOiAieCJ9.S6WurtzHonhJ7txWCtPyQ4ick7m87AmVty_TpC4jf6GzHdzpwyikOY9t3ksWnO5zgwQUapM3q0-J1lDfkp4WHGTIpjI5CWA7s3We73S7X9xcZF6vg_p5lZU5NkLglEBdnbgmog-VdFWO48oQcRPo3BLDh5HEztku5s9YQDOjHB6KrsAR2Cz367EN-c6eAM7HCRYUvCmli2r6mQitqx6ipOA-PrS3q_5jgUh2bUEAszqCNSHVQkNbCM07zZRlpxdAWc4q2LZoi1vkE56lgHbJzOnbfPBoSIZyfNIT8AVAUXDxcNKZiBcWva0FOfvwJDmcsfRInxl9W6HFENTVPFNF5A"
+const SWAPPED: str = "eyJhbGciOiAiUlMyNTYiLCAia2lkIjogImsxIiwgInR5cCI6ICJKV1QifQ.eyJhdWQiOiBbImF1ZC0xIl0sICJlbWFpbCI6ICJib2JAZXhhbXBsZS5jb20iLCAiZXhwIjogMjAwMCwgIm5iZiI6IDEwMDAsICJpYXQiOiAxMDAwLCAiaXNzIjogImh0dHBzOi8vYWNtZS5jbG91ZGZsYXJlYWNjZXNzLmNvbSIsICJ0eXBlIjogImFwcCIsICJzdWIiOiAieCJ9.LhsLSe6_k0IA57gahcAHX5TPuOxcxUp4qCavml9uvznhDkskImh23MFurrEYQPgMd8qzxe52VjT_h-hUeyIfenfBOhUoJxt7EOn0SCKc0icroHKsScKZg5OtVNgKWgRBtHQiE4MEeRbq_ys8vDILa6OqQQizTwo8Bkir3Cj13dfBIZ8qWnmjV7PHd-W8LSC_9Qm94YqeBuF0V6xO5EWngFJye9g5awrb11lSgjIE9UBGfiSoLkXqtIXnuCe10MSbCUZFIegrlOVw033yKdVEEXgOn-J788Xl9tXULwKZcn51zTO51AHPIMe9eP_5SsBpxO8cc656A2Ngn2qE4mJeyA"
+const KEYS: str = r#"{"keys": [{"kid": "k1", "kty": "RSA", "alg": "RS256", "use": "sig", "e": "AQAB", "n": "giGSA9bznu6Du8KKFyZFEH0w6gGQ7Na5jnDmWcTzVyDTMVe2n7OPLd-wgOAr_4Ca6iN20wi4LRBLuh3zbbnVb_nxGu5IjtKJC0KADoZwmDVzDcEPQqdLIn3jdHyU_wLNcS_NtpGpr5-Ng-leSH2dFEnXHcqnp_eqQJ8GeRr8ZbnrR9HTbE6DVCSa7uNvSuNlS2EGF8HeFsgNgR-TLSSm-sk9paD_Mn4DlbXTpXtvfbTkMcg3GoXxmxIIipNPQwlHYV4sJOWLsn4XU8TUH13w2-WPgWq98ybzXRw4zmwCRg-oBkw1DRm8dLcPX6mU6m027Rj3ykigd758_cCs6lsj1w"}], "public_cert": {"kid": "k1", "cert": "x"}}"#
+const NEW_KEYS: str = r#"{"keys": [{"kid": "k1", "kty": "RSA", "alg": "RS256", "use": "sig", "e": "AQAB", "n": "giGSA9bznu6Du8KKFyZFEH0w6gGQ7Na5jnDmWcTzVyDTMVe2n7OPLd-wgOAr_4Ca6iN20wi4LRBLuh3zbbnVb_nxGu5IjtKJC0KADoZwmDVzDcEPQqdLIn3jdHyU_wLNcS_NtpGpr5-Ng-leSH2dFEnXHcqnp_eqQJ8GeRr8ZbnrR9HTbE6DVCSa7uNvSuNlS2EGF8HeFsgNgR-TLSSm-sk9paD_Mn4DlbXTpXtvfbTkMcg3GoXxmxIIipNPQwlHYV4sJOWLsn4XU8TUH13w2-WPgWq98ybzXRw4zmwCRg-oBkw1DRm8dLcPX6mU6m027Rj3ykigd758_cCs6lsj1w"}, {"kid": "k2", "kty": "RSA", "alg": "RS256", "use": "sig", "e": "AQAB", "n": "xRKTAzpuU5CiyBEhKWyYYUPUUUIfDo6aYSRdY-2fAIw2sPLaQcMBhUyvmIsDuPRjsTzF9-0t3V8ISOuI6OoyRPmaI5wcJuDNa73V7rarRyQaiU1YjGjK_fEc9Ho9kBxLfe9xQe0Xj62s_zdTnVWvPeM6aDwEq45Uhaz7SMv80Oi1LCTisfJeHt38JQqp-WWWGt8eZLvEtG2b2PD47_QuVKoGdW3C3PXuQlr9tatlvf-Kb9pp2rFLKLoazFknJhFn2n3OdwlV5aqaa-cMTbO8iUszTNFetJC7si9_OZhK5s47B3UAie6yzOIL2iuhZL0zsjTFqB1Ek_HaRhQildxiwQ"}], "public_cert": {"kid": "k1", "cert": "x"}}"#
+
+fn cfg() -> vessel.panel.Config { vessel.panel.Config { dir: "/p", socket: "/s" } }
+
+fn cfg_access() -> vessel.panel.Config {
+    vessel.panel.Config { dir: "/p", socket: "/s", public_url: "https://panel.example.com", access: vessel.panel.auth.Access { team: "acme", aud: "aud-1" } }
+}
+
+fn quiet(_s: vessel.exec.RunSpec) -> vessel.exec.RunResult { vessel.exec.RunResult { error: "nothing runs here" } }
+
+/// A server behind SSH whose daemon answers with the request it got.
+fn echo(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    if spec.stdin.len() == 0u64 { return vessel.exec.RunResult { exit_code: 2i64, stdout: "{\"ok\":false}" } }
+    let req: vessel.rpc.Request = match vessel.model.decode_json<vessel.rpc.Request>(spec.stdin.trim().clone()) { Result.Ok(r) => r, Result.Err(_) => return vessel.exec.RunResult { error: "bad" } }
+    let result: str = if req.op == "whoami" { "{\"name\":\"panel\",\"role\":\"panel\"}" } else if req.op == "servers.list" { "{\"servers\":[{\"alias\":\"hel-1\",\"ssh\":\"old-name\",\"arch\":\"arm64\",\"generation\":3}]}" } else { std.json.encode(req) }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "${std.json.encode(vessel.rpc.Response { id: req.id.clone(), ok: true, result })}\n" }
+}
+
+fn ask(action: str, token: str, body: str) -> vessel.panel.Answer needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Net } {
+    vessel.panel.respond(cfg(), vessel.panel.Asked { action: action.clone(), host: LOCAL, token: token.clone(), body: body.clone() }, { s => echo(s) })
+}
+
+/// A person with a session.
+fn person(name: str, role: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { vessel.err.VError } {
+    vessel.panel.auth.add_person(name.clone(), role, "${name}@example.com")?
+    vessel.panel.auth.start_session(name.clone())?
+}
+
+fn add_server() needs { sql.Db } fails { vessel.err.VError } {
+    vessel.panel.store.add_server(vessel.panel.store.ServerRow { name: "hel", host: "hel.example.com", port: 22i64, user: "vessel-panel", host_key: HOST_KEY, cloudflared: 0i64, arch: "amd64", tunnel_id: "" })?
+}
+
+fn call_body(op: str, payload: str, confirm: str) -> str {
+    "{\"server\":\"hel\",\"op\":\"${op}\",\"payload\":${std.json.encode(payload)},\"confirm\":\"${confirm}\"}"
+}
+
+test "a one-time link sets the password once, and the password then signs in" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        vessel.panel.auth.add_person("alice", "administrator", "")?
+        let link = vessel.panel.auth.invite("alice")?
+        assert (try vessel.panel.auth.accept(link.clone(), "short")).is_err()
+        let session = vessel.panel.auth.accept(link.clone(), PW)?
+        assert vessel.panel.auth.person_of(session.clone())?.is_some()
+        assert (try vessel.panel.auth.accept(link, PW)).is_err()
+        assert vessel.panel.auth.login("alice", PW)?.len() == 64u64
+        assert (try vessel.panel.auth.login("alice", "wrong horse battery")).is_err()
+        assert (try vessel.panel.auth.login("nobody", PW)).is_err()
+        // Neither the password nor a token is stored as it is.
+        let p = vessel.panel.store.person("alice")? ?? vessel.panel.store.PersonRow { name: "", role: "", email: "", password: "", invite: "", invite_until: 0i64, created_at: 0i64 }
+        assert p.password.starts_with("argon2id$$19456$$2$$")
+        assert !p.password.contains(PW)
+        assert vessel.panel.store.session(session)?.is_none()
+        // A new link ends the sessions once it is used, not before.
+        let again = vessel.panel.auth.invite("alice")?
+        let old = vessel.panel.auth.start_session("alice")?
+        std.sys.Clock.sleep(std.time.millis(90_000_000i64))
+        assert (try vessel.panel.auth.accept(again, PW)).is_err()
+        let _ = vessel.panel.auth.accept(vessel.panel.auth.invite("alice")?, "another good password")?
+        assert vessel.panel.auth.person_of(old)?.is_none()
+        assert (try vessel.panel.auth.login("alice", PW)).is_err()
+    }
+}
+
+test "guessing stops after ten tries, also with the right password, until time passes or a new link" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        vessel.panel.auth.add_person("alice", "administrator", "")?
+        let _ = vessel.panel.auth.accept(vessel.panel.auth.invite("alice")?, PW)?
+        for _ in 0u64..10u64 { assert (try vessel.panel.auth.login("alice", "wrong wrong wrong")).is_err() }
+        let blocked = try { let _ = vessel.panel.auth.login("alice", PW)?; "in" } catch { vessel.err.VError.Conflict { .. } => "blocked", _ => "other" }
+        assert blocked == "blocked"
+        std.sys.Clock.sleep(std.time.millis(901_000i64))
+        assert vessel.panel.auth.login("alice", PW)?.len() == 64u64
+    }
+}
+
+test "sessions end after twelve quiet hours, after a week, and with their person" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        let a = person("alice", "administrator")?
+        let b = person("bob", "observer")?
+        for _ in 0u64..15u64 {
+            std.sys.Clock.sleep(std.time.millis(39_600_000i64))
+            assert vessel.panel.auth.person_of(a.clone())?.is_some()
+        }
+        assert vessel.panel.auth.person_of(b)?.is_none()
+        std.sys.Clock.sleep(std.time.millis(39_600_000i64))
+        assert vessel.panel.auth.person_of(a)?.is_none()
+        let c = vessel.panel.auth.start_session("bob")?
+        vessel.panel.auth.set_role("bob", "deployment_agent")?
+        assert (vessel.panel.auth.person_of(c.clone())? ?? vessel.panel.store.PersonRow { name: "", role: "", email: "", password: "", invite: "", invite_until: 0i64, created_at: 0i64 }).role == "deployment_agent"
+        vessel.panel.auth.remove_person("bob")?
+        assert vessel.panel.auth.person_of(c)?.is_none()
+        assert vessel.panel.auth.person_of("")?.is_none()
+        assert (try vessel.panel.auth.remove_person("alice")).is_err()
+        assert (try vessel.panel.auth.set_role("alice", "observer")).is_err()
+    }
+}
+
+test "tokens of cloudflare access count only when signed for this application, now, by its keys" {
+    let access = vessel.panel.auth.Access { team: "acme", aud: "aud-1" }
+    assert vessel.panel.auth.check_token(GOOD, KEYS, access.clone(), 1500i64)? == "alice@example.com"
+    for bad in [OTHER_AUD, OTHER_TEAM, NONE, HMAC, WRONG_KEY, NEW_KID, NO_EMAIL, SWAPPED, "", "a.b.c", "..", "${GOOD}x", "${GOOD}.x"] {
+        assert (try vessel.panel.auth.check_token(bad.clone(), KEYS, access.clone(), 1500i64)).is_err()
+    }
+    assert (try vessel.panel.auth.check_token(GOOD, KEYS, access.clone(), 2100i64)).is_err()
+    assert (try vessel.panel.auth.check_token(GOOD, KEYS, access.clone(), 900i64)).is_err()
+    assert (try vessel.panel.auth.check_token(GOOD, "{}", access.clone(), 1500i64)).is_err()
+}
+
+test "with access in front, every request needs its token and nobody signs in with a password" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        std.sys.Clock.sleep(std.time.millis(1_500_000i64))
+        let start = vessel.store.now_ns() / 1_000_000_000i64
+        assert start >= 1500i64 && start < 1900i64
+        let a = person("alice", "administrator")?
+        let b = person("bob", "observer")?
+        let _ = b
+        let q = vessel.panel.Asked { action: "me", host: "panel.example.com", origin: "https://panel.example.com", token: a.clone(), jwt: GOOD, proxied: true }
+        assert vessel.panel.respond(cfg_access(), q.clone(), { _ => vessel.exec.RunResult { ok: true, stdout: KEYS } }).status == 200u16
+        // From here on the keys are in the database, so nothing is fetched.
+        q.jwt = ""
+        assert vessel.panel.respond(cfg_access(), q.clone(), { s => quiet(s) }).status == 403u16
+        q.jwt = BOB
+        assert vessel.panel.respond(cfg_access(), q.clone(), { s => quiet(s) }).status == 401u16
+        q.jwt = GOOD
+        q.action = "access"
+        assert vessel.panel.respond(cfg_access(), q.clone(), { s => quiet(s) }).body.contains("token")
+        q.action = "login"
+        assert vessel.panel.respond(cfg_access(), q.clone(), { s => quiet(s) }).status == 400u16
+        // A key that Cloudflare introduced meanwhile is fetched, but not again and again.
+        q.action = "me"
+        q.jwt = NEW_KID
+        assert vessel.panel.respond(cfg_access(), q.clone(), { s => quiet(s) }).status == 403u16
+        std.sys.Clock.sleep(std.time.millis(31_000i64))
+        assert vessel.panel.respond(cfg_access(), q.clone(), { _ => vessel.exec.RunResult { ok: true, stdout: NEW_KEYS } }).status == 200u16
+        // Somebody whom Access knows but the panel does not.
+        vessel.panel.auth.remove_person("bob")?
+        q.action = "access"
+        q.jwt = BOB
+        assert vessel.panel.respond(cfg_access(), q.clone(), { s => quiet(s) }).status == 403u16
+    }
+}
+
+test "foreign names, hidden proxies and other pages are refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        let q = vessel.panel.Asked { action: "hello", host: LOCAL }
+        assert vessel.panel.respond(cfg(), q.clone(), { s => quiet(s) }).status == 200u16
+        q.host = "panel.example.com"
+        assert vessel.panel.respond(cfg(), q.clone(), { s => quiet(s) }).status == 421u16
+        q.host = ""
+        assert vessel.panel.respond(cfg(), q.clone(), { s => quiet(s) }).status == 421u16
+        q.host = LOCAL
+        q.proxied = true
+        assert vessel.panel.respond(cfg(), q.clone(), { s => quiet(s) }).status == 403u16
+        q.proxied = false
+        q.origin = "https://evil.example"
+        assert vessel.panel.respond(cfg(), q.clone(), { s => quiet(s) }).status == 403u16
+        for url in ["http://panel.example.com", "https://", "https://a.example.com/x", "https://a.example.com:80", "https://https://a.example.com", "https://A.example.com"] { assert !vessel.panel.valid_public_url(url) }
+        assert vessel.panel.valid_public_url("https://panel.example.com")
+    }
+}
+
+test "the panel names the person to the server, and production needs the name of the app" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        add_server()?
+        let a = person("alice", "administrator")?
+        let b = person("bob", "observer")?
+        assert ask("call", "", call_body("status", "", "")).status == 401u16
+        let seen = ask("call", b.clone(), call_body("status", "", ""))
+        assert seen.body.contains("\"actor\":\"bob\",\"actor_role\":\"observer\"")
+        let production: str = "{\"server\":\"hel-1\",\"project\":\"shop\",\"environment\":\"production\",\"workload\":\"api\",\"image\":\"x\"}"
+        for op in ["deploy", "rollback", "app.restart"] {
+            assert ask("call", a.clone(), call_body(op, production, "")).status == 400u16
+            assert ask("call", a.clone(), call_body(op, production, "web")).status == 400u16
+            assert ask("call", a.clone(), call_body(op, production, "api")).status == 200u16
+            // Without an environment the daemon takes production.
+            assert ask("call", a.clone(), call_body(op, "{\"workload\":\"api\"}", "")).status == 400u16
+            assert ask("call", a.clone(), call_body(op, "{}", "")).status == 400u16
+            assert ask("call", a.clone(), call_body(op, "{\"environment\":\"staging\",\"workload\":\"api\"}", "")).status == 200u16
+        }
+        assert ask("call", a.clone(), call_body("rollback", "{\"workload\":\"api\",\"dry_run\":true}", "")).status == 200u16
+        assert ask("call", a.clone(), call_body("deploy", "{\"workload\":\"api\",\"dry_run\":true}", "")).status == 400u16
+        for op in ["plan.create", "", "deploy rollback", "principal.add"] { assert ask("call", a.clone(), call_body(op, "", "")).status == 400u16 }
+        assert ask("call", a.clone(), "{\"server\":\"nope\",\"op\":\"status\"}").status == 404u16
+    }
+}
+
+test "only administrators manage people and servers" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        let a = person("alice", "administrator")?
+        for role in ["observer", "deployment_agent"] {
+            let t = person(if role == "observer" { "olive" } else { "dan" }, role)?
+            for action in ["servers", "server.scan", "server.add", "server.check", "server.remove", "zone.set", "zone.remove", "people", "person.add", "person.link", "person.role", "person.remove", "events"] {
+                assert ask(action, t.clone(), "{}").status == 403u16
+            }
+        }
+        let added = ask("person.add", a.clone(), "{\"name\":\"carl\",\"role\":\"observer\"}")
+        assert added.body.contains("http://127.0.0.1:7781/#link=")
+        for bad in ["{\"name\":\"carl\",\"role\":\"observer\"}", "{\"name\":\"Carl\",\"role\":\"observer\"}", "{\"name\":\"d\",\"role\":\"panel\"}", "{\"name\":\"d\",\"role\":\"production_ci\"}", "{\"name\":\"d\",\"role\":\"observer\",\"email\":\"alice@example.com\"}"] {
+            assert ask("person.add", a.clone(), bad).status >= 400u16
+        }
+        assert !ask("people", a.clone(), "").body.contains("argon2id")
+        assert ask("events", a.clone(), "").body.contains("person.add")
+        assert ask("logout", a.clone(), "").status == 200u16
+        assert ask("me", a.clone(), "").status == 401u16
+    }
+}
+
+test "a server is added only with a confirmed key, a locked-down login and the role panel" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        std.sys.Fs.make_dir_all("/p")?
+        let a = person("alice", "administrator")?
+        let body = "{\"name\":\"hel\",\"host\":\"hel.example.com\",\"user\":\"vessel-panel\",\"host_key\":\"${HOST_KEY}\"}"
+        let q = vessel.panel.Asked { action: "server.add", host: LOCAL, token: a.clone(), body }
+        let shell = vessel.panel.respond(cfg(), q.clone(), { s => if s.argv[s.argv.len() - 1u64].contains("echo") { vessel.exec.RunResult { ok: true, stdout: "${vessel.panel.ssh.SHELL_MARK}\n" } } else { echo(s) } })
+        assert shell.status == 409u16 && shell.body.contains("opens a shell")
+        let admin = vessel.panel.respond(cfg(), q.clone(), { s => if s.stdin.len() > 0u64 { vessel.exec.RunResult { ok: true, stdout: std.json.encode(vessel.rpc.Response { ok: true, result: "{\"name\":\"x\",\"role\":\"administrator\"}" }) } } else { echo(s) } })
+        assert admin.status == 409u16 && admin.body.contains("administrator")
+        let gone = vessel.panel.respond(cfg(), q.clone(), { _ => vessel.exec.RunResult { exit_code: 255i64, stderr: "ssh: connect to host hel.example.com port 22: Connection refused\n" } })
+        assert gone.body.contains("Connection refused")
+        assert vessel.panel.store.servers()?.len() == 0u64
+        assert vessel.panel.respond(cfg(), q.clone(), { s => echo(s) }).status == 200u16
+        assert std.sys.Fs.read_text("/p/known-hel")? == "hel ${HOST_KEY}\n"
+        assert vessel.panel.respond(cfg(), q.clone(), { s => echo(s) }).status == 409u16
+        for bad in ["\"host\":\"-oProxyCommand=x\",\"user\":\"u\"", "\"host\":\"a b\",\"user\":\"u\"", "\"host\":\"root@h\",\"user\":\"u\"", "\"host\":\"h\",\"user\":\"-l\"", "\"host\":\"h\",\"user\":\"\"", "\"host\":\"h\",\"user\":\"u\",\"port\":0", "\"host\":\"h\",\"user\":\"u\",\"host_key\":\"ssh-ed25519 AAAA\\nevil\"", "\"host\":\"h\",\"user\":\"u\""] {
+            assert ask("server.add", a.clone(), "{\"name\":\"x\",${bad}}").status == 400u16
+        }
+        assert ask("server.remove", a.clone(), "{\"name\":\"hel\"}").status == 200u16
+        assert !std.sys.Fs.exists("/p/known-hel")?
+    }
+}
+
+test "ssh gets fixed options, the pinned key and the host behind --" {
+    let s = vessel.panel.store.ServerRow { name: "hel", host: "hel.example.com", port: 2222i64, user: "vessel-panel", host_key: HOST_KEY, cloudflared: 1i64, arch: "amd64", tunnel_id: "" }
+    let argv = vessel.panel.ssh.command("/p", s, "vessel rpc", "x", 1u64).argv
+    let line = std.text.join(argv.clone(), " ")
+    for want in ["-F /dev/null", "StrictHostKeyChecking=yes", "UserKnownHostsFile=\"/p/known-hel\"", "HostKeyAlias=hel", "IdentitiesOnly=yes", "BatchMode=yes", "-p 2222", "cloudflared access ssh"] { assert line.contains(want) }
+    assert line.ends_with("-- hel.example.com vessel rpc")
+    assert argv[argv.len() - 1u64] == "vessel rpc"
+}
+
+test "a plan keeps what the server knows about itself and takes the panel's domains" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, sql.sqlite.Memory } {
+        vessel.panel.store.init()?
+        add_server()?
+        let a = person("alice", "administrator")?
+        assert ask("zone.set", a.clone(), "{\"name\":\"example.com\",\"account\":\"\",\"zone_id\":\"\"}").status == 200u16
+        let made = ask("app.new", a.clone(), "{\"app\":\"uptime-kuma\",\"server\":\"hel-1\",\"host\":\"up.example.com\",\"exposure\":\"access\"}")
+        assert made.status == 200u16
+        let app: vessel.apps.CreatedApp = match vessel.model.decode_json<vessel.apps.CreatedApp>(made.body.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+        let sent = ask("plan", a.clone(), "{\"server\":\"hel\",\"manifest\":${std.json.encode(app.manifest.clone())}}")
+        assert sent.status == 200u16
+        for want in ["old-name", "arm64", "example.com", "plan.create"] { assert sent.body.contains(want) }
+    }
+}
