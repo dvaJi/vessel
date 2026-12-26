@@ -1,6 +1,7 @@
 # Vessel binary image. Multi-stage:
 #   build   - pinned Blood 0.0.23 toolchain (SHA-256 verified) + Clang, compiles the native binary
-#   runtime - minimal Ubuntu 24.04 with the vessel binary, curl (readiness probes), age (secrets) and CA roots
+#   runtime - minimal Ubuntu 24.04 with the vessel binary, curl (readiness probes), age (secrets),
+#             the OpenSSH client (panel) and CA roots
 #
 # Build: docker build -t vessel:local .
 # Use:   docker run --rm vessel:local help
@@ -56,7 +57,7 @@ ARG VERSION=dev
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends age ca-certificates curl \
+    && apt-get install -y --no-install-recommends age ca-certificates curl openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --home-dir /var/lib/vessel --shell /usr/sbin/nologin vessel
 

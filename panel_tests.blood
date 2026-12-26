@@ -257,7 +257,7 @@ test "a server is added only with a confirmed key, a locked-down login and the r
 
 test "ssh gets fixed options, the pinned key and the host behind --" {
     let s = vessel.panel.store.ServerRow { name: "hel", host: "hel.example.com", port: 2222i64, user: "vessel-panel", host_key: HOST_KEY, cloudflared: 1i64, arch: "amd64", tunnel_id: "" }
-    let argv = vessel.panel.ssh.command("/p", s, "vessel rpc", "x", 1u64).argv
+    let argv = vessel.panel.ssh.command("/p", s, "vessel rpc", "x", true, 1u64).argv
     let line = std.text.join(argv.clone(), " ")
     for want in ["-F /dev/null", "StrictHostKeyChecking=yes", "UserKnownHostsFile=\"/p/known-hel\"", "HostKeyAlias=hel", "IdentitiesOnly=yes", "BatchMode=yes", "-p 2222", "cloudflared access ssh"] { assert line.contains(want) }
     assert line.ends_with("-- hel.example.com vessel rpc")

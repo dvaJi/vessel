@@ -61,11 +61,12 @@ priv fn base(dir: str, s: vessel.panel.store.ServerRow, known: str, alias: str, 
     out
 }
 
-/// One command on a server. The connection stays open for a minute, because a page asks several things.
-pub fn command(dir: str, s: vessel.panel.store.ServerRow, words: str, stdin: str, timeout_ns: u64) -> vessel.exec.RunSpec {
+/// One command on a server. With `share` the connection stays open for a minute, because a page asks
+/// several things.
+pub fn command(dir: str, s: vessel.panel.store.ServerRow, words: str, stdin: str, share: bool, timeout_ns: u64) -> vessel.exec.RunSpec {
     let argv: Vec<str> = vessel.panel.ssh.base(dir.clone(), s.clone(), vessel.panel.ssh.known_path(dir.clone(), s.name.clone()), s.name.clone(), "yes")
     // The path of a Unix socket has about 100 characters at most; `%C` stands for 40 of them, and ssh adds 17.
-    if dir.len() < 40u64 {
+    if share && dir.len() < 40u64 {
         for o in ["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=${dir}/%C"] { argv.push(o.clone()) }
     }
     if stdin.len() == 0u64 { argv.push("-n") }
@@ -96,7 +97,7 @@ priv fn reason(res: vessel.exec.RunResult) -> str {
 /// Sends one request line to a server's daemon and returns its reply line.
 pub fn ask(dir: str, socket: str, s: vessel.panel.store.ServerRow, line: str, timeout_ns: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
     if s.host.len() == 0u64 { return vessel.daemon.exchange_within(socket, line, timeout_ns)? }
-    let res: vessel.exec.RunResult = run(vessel.panel.ssh.command(dir, s.clone(), "vessel rpc", "${line}\n", timeout_ns))
+    let res: vessel.exec.RunResult = run(vessel.panel.ssh.command(dir, s.clone(), "vessel rpc", "${line}\n", true, timeout_ns))
     // `vessel rpc` answers in JSON also when it ends with 2, for example without a daemon.
     let reply: str = res.stdout.trim().clone()
     if !reply.starts_with("{") { fail vessel.err.VError.Execution { message: "cannot reach '${s.name}': ${vessel.panel.ssh.reason(res)}" } }
@@ -121,7 +122,8 @@ pub fn scan(dir: str, s: vessel.panel.store.ServerRow, run: (vessel.exec.RunSpec
 /// Refuses a server that would give the panel more, or less, than it is meant to have. Returns what is wrong, or "".
 pub fn problem_with(dir: str, socket: str, s: vessel.panel.store.ServerRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     if s.host.len() > 0u64 {
-        let res: vessel.exec.RunResult = run(vessel.panel.ssh.command(dir.clone(), s.clone(), "echo ${vessel.panel.ssh.SHELL_MARK}", "", 20_000_000_000u64))
+        // On a connection of its own: a shared one would still have the rights the key had a minute ago.
+        let res: vessel.exec.RunResult = run(vessel.panel.ssh.command(dir.clone(), s.clone(), "echo ${vessel.panel.ssh.SHELL_MARK}", "", false, 20_000_000_000u64))
         if res.stdout.contains(vessel.panel.ssh.SHELL_MARK.clone()) {
             return "the panel's key opens a shell on '${s.host}'. Put `restrict,command=...` in front of it in authorized_keys, as shown on this page"
         }

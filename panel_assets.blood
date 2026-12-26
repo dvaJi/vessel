@@ -1,4 +1,780 @@
+// vessel.panel assets - the page of `vessel panel` as raw strings, so the binary needs no files beside it.
+// A raw string ends at a quote followed by a hash: write such selectors and colours with single quotes.
 namespace vessel.panel;
-pub const INDEX_HTML: str = r#"<!doctype html>"#
-pub const APP_CSS: str = r#""#
-pub const APP_JS: str = r#""#
+
+pub const INDEX_HTML: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Vessel</title>
+<link rel="stylesheet" href="/panel.css">
+<script type="module" src="/panel.js"></script>
+</head>
+<body>
+<header id="bar" hidden>
+  <a class="brand" href='#/'>Vessel</a>
+  <nav id="nav" aria-label="Pages"></nav>
+  <span id="who"></span>
+  <button type="button" id="out" class="quiet">Sign out</button>
+</header>
+<p id="alert" role="alert" hidden></p>
+<main id="main" tabindex="-1"></main>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<noscript>This page needs JavaScript. The command line does the same: vessel help.</noscript>
+</body>
+</html>
+"#
+
+pub const APP_CSS: str = r#":root {
+  --ground: #0a0a0a; --raised: #131211; --line: #343230; --soft: #1f1e1d;
+  --ink: #f2f2f2; --ink2: #a8a5a0; --red: #dc1f3a; --link: #ff6a7b;
+  --ok: #7fc99a; --bad: #ff6a7b; --busy: #e0b566;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --ground: #f7f6f4; --raised: #fff; --line: #cfcbc4; --soft: #e6e2dc;
+    --ink: #1a1817; --ink2: #625d57; --red: #c4142e; --link: #a80f26;
+    --ok: #17663a; --bad: #a80f26; --busy: #7d5200;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.55 system-ui, sans-serif; }
+#bar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.5rem; padding: .7rem 1.5rem; border-bottom: 1px solid var(--line); }
+.brand { font: 700 1.05rem var(--mono); color: var(--ink); text-decoration: none; }
+.brand::before { content: ''; display: inline-block; width: .6rem; height: .6rem; margin-right: .5rem; background: var(--red); }
+nav { display: flex; flex-wrap: wrap; gap: .25rem 1.1rem; flex: 1; }
+nav a { color: var(--ink2); text-decoration: none; padding: .2rem 0; border-bottom: 2px solid transparent; }
+nav a:hover { color: var(--ink); }
+nav a[aria-current] { color: var(--ink); border-color: var(--red); }
+main { max-width: 74rem; margin: 0 auto; padding: 1.25rem 1.5rem 4rem; outline: none; }
+#who, .muted { color: var(--ink2); }
+#who { font: 13px var(--mono); }
+#alert { max-width: 71rem; margin: 1rem auto 0; padding: .6rem 1rem; border: 1px solid var(--bad); border-radius: 4px; color: var(--bad); }
+a { color: var(--link); }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+main:focus-visible { outline: none; }
+h1 { font-size: 1.4rem; line-height: 1.25; margin: .25rem 0; overflow-wrap: anywhere; }
+h2 { font-size: 1.05rem; margin: 2.2rem 0 .6rem; }
+.top { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: .75rem 1.5rem; margin-bottom: 1rem; }
+.top p { margin: 0; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .5rem .9rem; border-bottom: 1px solid var(--soft); vertical-align: middle; }
+tr:last-child td { border-bottom: 0; }
+th { font-size: .8rem; color: var(--ink2); font-weight: 600; white-space: nowrap; }
+td.end { text-align: right; white-space: nowrap; }
+.name { font: 600 14px var(--mono); }
+code, pre { font: 13px/1.55 var(--mono); }
+code { overflow-wrap: anywhere; }
+pre { margin: 0; padding: .9rem 1rem; max-height: 28rem; overflow: auto; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); white-space: pre-wrap; overflow-wrap: anywhere; }
+.state { white-space: nowrap; }
+.state::before { content: ''; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%; margin-right: .45rem; background: currentColor; }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .busy { color: var(--busy); }
+.tag { padding: .05rem .45rem; border: 1px solid var(--line); border-radius: 3px; font: 12px var(--mono); color: var(--ink2); white-space: nowrap; }
+.tag.production { border-color: var(--red); color: var(--ink); }
+.note { padding: .7rem 1rem; border: 1px solid var(--line); border-radius: 4px; }
+.note p { margin: 0 0 .4rem; } .note p:last-child { margin: 0; }
+.note.warn { border-color: var(--busy); }
+button, input, select, textarea { font: inherit; color: var(--ink); }
+label input, label select { font-weight: 400; }
+button { padding: .35rem .9rem; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); cursor: pointer; white-space: nowrap; }
+button:hover { border-color: var(--ink2); }
+button.main { background: var(--red); border-color: var(--red); color: #fff; }
+button.quiet { background: none; border-color: transparent; color: var(--ink2); padding: .2rem .5rem; }
+button.quiet:hover { color: var(--ink); border-color: var(--line); }
+button:disabled { opacity: .55; cursor: default; }
+label { display: block; margin: 0 0 .9rem; font-weight: 600; font-size: .9rem; }
+label small, .hint { display: block; font-weight: 400; font-size: .85rem; color: var(--ink2); }
+input, select, textarea { width: 100%; margin-top: .25rem; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 4px; background: var(--ground); }
+input.code, textarea { font: 14px var(--mono); }
+textarea { min-height: 9rem; resize: vertical; }
+label.check { display: flex; gap: .5rem; align-items: baseline; }
+label.check input { width: auto; margin: 0; }
+td select { margin: 0; width: auto; padding: .2rem .4rem; }
+form .pair { display: grid; align-items: end; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0 1.25rem; }
+form.wide { max-width: 46rem; }
+.fail { color: var(--bad); margin: .5rem 0; }
+.fail:empty { display: none; }
+dialog { width: min(34rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow: auto; padding: 1.4rem 1.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--ink); }
+dialog::backdrop { background: rgb(0 0 0 / .6); }
+dialog h2 { margin: 0 0 .9rem; font-size: 1.15rem; }
+dialog .row { justify-content: flex-end; margin-top: 1rem; }
+ol, ul { padding-left: 1.3rem; } li { margin: .3rem 0; }
+.gate { max-width: 23rem; margin: 12vh auto 0; }
+.gate button { width: 100%; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1.25rem; margin: 0; }
+dt { color: var(--ink2); } dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 40rem) {
+  #bar, main { padding-left: 1rem; padding-right: 1rem; }
+  #who { margin-left: auto; }
+  nav { order: 1; flex-basis: 100%; }
+  th, td { padding-left: .6rem; padding-right: .6rem; }
+  td code { overflow-wrap: normal; white-space: nowrap; }
+}
+@media (prefers-reduced-motion: no-preference) { button, nav a { transition: border-color .12s, color .12s; } }
+"#
+
+pub const APP_JS: str = r#"const $ = (id) => document.getElementById(id);
+const main = $('main'), alertBox = $('alert'), nav = $('nav'), bar = $('bar'), dialog = $('dialog');
+const REFRESH_MS = 5000;
+const KEY = 'vessel-panel';
+const PROD = 'production';
+const ROLES = { administrator: 'Administrator', deployment_agent: 'Developer', observer: 'Viewer' };
+
+let token = localStorage.getItem(KEY) || '';
+let me = null;
+let behindAccess = false;
+
+class Failed extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+async function api(action, body) {
+  let res;
+  try {
+    res = await fetch('/api/' + action, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (token || '-') },
+      body: JSON.stringify(body || {}),
+    });
+  } catch {
+    throw new Failed('offline', 'The panel does not answer. Is `vessel panel run` still running?');
+  }
+  const data = await res.json().catch(() => null);
+  if (res.ok) return data;
+  throw new Failed(data ? data.code : 'http', (data && data.message) || 'The request failed (' + res.status + ').');
+}
+const call = (server, op, payload, confirm) =>
+  api('call', { server, op, payload: payload ? JSON.stringify(payload) : '', confirm: confirm || '' });
+
+// Everything from a server goes in as text, never as HTML.
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null) continue;
+    if (k in n) n[k] = v; else n.setAttribute(k, v);
+  }
+  n.append(...kids.flat(9).filter((k) => k !== null && k !== undefined && k !== false && k !== ''));
+  return n;
+}
+const path = (...parts) => '#/' + parts.map(encodeURIComponent).join('/');
+const link = (text, ...parts) => el('a', { href: path(...parts) }, text);
+const code = (text) => el('code', null, text);
+const p = (cls, ...kids) => el('p', { className: cls }, ...kids);
+const button = (text, onclick, className) => el('button', { type: 'button', onclick, className: className || '' }, text);
+const tag = (environment) => el('span', { className: 'tag ' + (environment === PROD ? PROD : '') }, environment);
+const TONE = {
+  done: 'ok', active: 'ok', deployed: 'ok', ok: 'ok', running: 'ok',
+  failed: 'bad', interrupted: 'bad', denied: 'bad', exited: 'bad', dead: 'bad',
+  queued: 'busy', pending: 'busy', planned: 'busy', restarting: 'busy', created: 'busy', paused: 'busy',
+};
+const state = (s, tone) => el('span', { className: 'state ' + (tone || TONE[s] || 'muted') }, s || 'unknown');
+const jobState = (s) => state(s, s === 'running' ? 'busy' : '');
+const who = (name) => name.replace(/^panel\//, '');
+function when(ns) {
+  if (!ns) return '–';
+  const d = new Date(ns / 1e6);
+  return el('time', { dateTime: d.toISOString(), title: d.toLocaleString() }, ago(d));
+}
+function ago(d) {
+  const s = Math.round((Date.now() - d) / 1000);
+  if (s < 60) return 'just now';
+  const f = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
+  if (s < 3600) return f.format(-Math.round(s / 60), 'minute');
+  if (s < 86400) return f.format(-Math.round(s / 3600), 'hour');
+  if (s < 2592000) return f.format(-Math.round(s / 86400), 'day');
+  return d.toLocaleDateString();
+}
+function table(heads, rows, empty) {
+  if (!rows.length) return p('muted', empty);
+  return el('div', { className: 'scroll' }, el('table', null,
+    el('thead', null, el('tr', null, heads.map((h) => el('th', { scope: 'col' }, h)))),
+    el('tbody', null, rows.map((r) => el('tr', null, r.map((c, i) =>
+      el('td', { className: i === r.length - 1 && !heads[i] ? 'end' : '' }, c)))))));
+}
+const section = (text) => el('h2', null, text);
+const top = (heading, sub, ...actions) => el('div', { className: 'top' },
+  el('div', null, el('h1', null, heading), sub ? p('muted', sub) : null), el('div', { className: 'row' }, actions));
+const image = (s) => (s || '').replace(/@sha256:([0-9a-f]{12})[0-9a-f]+/, '@sha256:$1…');
+
+const admin = () => me.role === 'administrator';
+const mayChange = (environment) => admin() || (me.role === 'deployment_agent' && environment !== PROD);
+
+function field(name, label, props, hint) {
+  const { tag: kind = 'input', options, ...rest } = props || {};
+  const input = el(kind, { name, autocomplete: 'off', spellcheck: false, ...rest }, (options || []).map(([v, t]) => el('option', { value: v }, t)));
+  if (rest.value !== undefined) input.value = rest.value;
+  if (rest.type === 'checkbox') return el('label', { className: 'check' }, input, el('span', null, label, hint ? el('small', null, hint) : null));
+  return el('label', null, label, hint ? el('small', null, hint) : null, input);
+}
+const confirmField = (environment, name) => environment !== PROD ? null :
+  field('confirm', 'Type ' + name + ' to change production', { className: 'code', required: true, pattern: name.replace(/[.\-]/g, '\\$&') });
+
+// Values of a form, with whatever went wrong shown inside it.
+function form(kids, submit, onsubmit, cancel) {
+  const fail = p('fail');
+  fail.setAttribute('role', 'alert');
+  const go = el('button', { className: 'main' }, submit);
+  const f = el('form', null, kids, fail, el('div', { className: 'row' }, cancel ? button('Cancel', cancel) : null, go));
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (go.disabled) return;
+    go.disabled = true;
+    fail.textContent = '';
+    try {
+      const v = Object.fromEntries(new FormData(f));
+      for (const box of f.querySelectorAll('input[type=checkbox]')) v[box.name] = box.checked;
+      await onsubmit(v);
+    } catch (err) {
+      if (err.code === 'signed_out') { close(); lost(err); } else fail.textContent = err.message;
+    }
+    go.disabled = false;
+  };
+  return f;
+}
+const close = () => { if (dialog.open) dialog.close(); };
+function open(heading, ...kids) {
+  dialog.replaceChildren(el('h2', { id: 'dialog-title' }, heading), ...kids.flat().filter(Boolean));
+  if (!dialog.open) dialog.showModal();
+}
+const ask = (heading, kids, submit, onsubmit) => open(heading, form(kids, submit, onsubmit, close));
+const told = (heading, ...kids) => open(heading, ...kids, el('div', { className: 'row' }, button('Close', close, 'main')));
+function copyable(text) {
+  const b = button('Copy', async () => {
+    try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; } catch { b.textContent = 'Select and copy it by hand'; }
+  });
+  return [el('pre', null, text), el('div', { className: 'row' }, b)];
+}
+
+// ---- apps
+
+const appPath = (server, x) => ['app', server, x.server, x.project, x.environment, x.workload];
+const place = (a) => ({ server: a.alias, project: a.project, environment: a.environment, workload: a.workload });
+
+// One request per server, so that a server that is down does not hold up the others.
+function perServer(draw) {
+  return me.servers.map((s) => {
+    const box = el('section', null, section(s.name), p('muted', 'Asking ' + s.name + '…'));
+    const done = draw(s.name).catch((e) => {
+      if (e.code === 'signed_out') throw e;
+      return p('note warn', e.message);
+    }).then((content) => box.replaceChildren(section(s.name), ...[content].flat()));
+    box.done = done;
+    return box;
+  });
+}
+const noServers = () => el('div', { className: 'note' },
+  p('', el('strong', null, 'No server yet.'), ' A server is a machine with a running Vessel daemon.'),
+  admin() ? p('', link('Add your first server', 'servers')) : p('', 'Ask an administrator to add one.'));
+
+const pages = {
+  async ''() {
+    if (!me.servers.length) return [top('Apps'), noServers()];
+    return [top('Apps', null, admin() ? button('New app', () => { location.hash = '#/new'; }, 'main') : null),
+      ...perServer(async (server) => {
+        const [a, r] = await Promise.all([call(server, 'placements.list'), call(server, 'routes.list')]);
+        const same = (x, y) => x.server === y.server && x.project === y.project && x.environment === y.environment && x.workload === y.workload;
+        return table(['App', 'Project', 'Environment', 'Last deploy', 'Address'], a.placements.map((x) => [
+          el('a', { className: 'name', href: path(...appPath(server, x)) }, x.workload), x.project, tag(x.environment), state(x.status),
+          r.routes.filter((y) => same(x, y)).map((y) => el('div', null, y.state === 'active' ? el('a', { href: 'https://' + y.host + y.path, target: '_blank', rel: 'noreferrer' }, y.host) : y.host + ' (' + y.state + ')')),
+        ]), 'No apps on this server.');
+      })];
+  },
+
+  async app(server, alias, project, environment, workload) {
+    const a = { on: server, alias, project, environment, workload };
+    const changes = mayChange(environment);
+    const [info, h, vars, routes] = await Promise.all([
+      call(server, 'app.get', place(a)), call(server, 'history', place(a)),
+      call(server, 'settings.list', { server: alias, project, environment }), call(server, 'routes.list', { server: alias, project }),
+    ]);
+    const active = h.releases.find((r) => r.id === info.placement.active_release);
+    const mine = routes.routes.filter((r) => r.workload === workload && r.environment === environment);
+    const stale = vars.redeploy_needed.find((r) => r.workload === workload);
+    const settings = vars.settings.filter((s) => !s.workload || s.workload === workload);
+    const releases = [...h.releases].sort((x, y) => y.id - x.id);
+    return [
+      top(workload, [project, ' · ', server, ' ', tag(environment)],
+        changes && active ? button('Restart', () => restart(a)) : null,
+        changes ? button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main') : null),
+      stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.')) : null,
+      section('Running now'),
+      info.live_error ? p('note warn', info.live_error + '. What follows is from the last deploy.')
+        : table(['Container', 'State', 'Since', 'Release'], info.containers.map((c) => [code(c.name), state(c.state), c.status, c.release ? '#' + c.release : '–']), 'No container exists for this app.'),
+      mine.length ? [section('Addresses'), table(['Address', 'Who may open it', 'State'], mine.map((r) => [
+        el('a', { href: 'https://' + r.host + r.path, target: '_blank', rel: 'noreferrer' }, r.host + (r.path === '/' ? '' : r.path)),
+        r.exposure === 'public' ? 'everyone' : 'people that Cloudflare Access lets in', state(r.state)]))] : null,
+      section('Releases'),
+      table(['Release', 'State', 'Image', 'Made', ''], releases.map((r) => ['#' + r.id, state(r.state), el('code', { title: r.image }, image(r.image)), when(r.created_at),
+        changes && r.id !== info.placement.active_release && r.state !== 'failed' && r.state !== 'pending' && active ? button('Roll back', () => rollback(a, r)) : null]), 'Nothing was deployed yet.'),
+      el('div', { className: 'top' }, section('Variables and secrets'), changes ? el('div', { className: 'row' }, button('Import .env', () => importEnv(a)), button('Add', () => setValue(a))) : null),
+      table(['Name', 'Value', 'For', 'Changed', ''], settings.map((s) => [code(s.name), s.secret ? el('span', { className: 'muted' }, 'secret, cannot be read back') : code(s.value), s.workload || 'every app in ' + environment,
+        el('span', null, when(s.updated_at), ' by ' + who(s.updated_by)),
+        changes ? [button('Change', () => setValue(a, s), 'quiet'), button('Remove', () => unset(a, s), 'quiet')] : null]), 'None yet.'),
+      changes ? [section('Output of the app'), logs(a, active)] : null,
+    ];
+  },
+
+  async jobs() {
+    if (!me.servers.length) return [top('Activity'), noServers()];
+    return [top('Activity', 'Deploys, rollbacks and restarts, newest first.'), ...perServer(async (server) => older(
+      async (before) => (await call(server, 'jobs.list', { before_id: before })).jobs,
+      ['Job', 'What', 'App', 'State', 'By', 'When'],
+      (j) => [link('#' + j.id, 'job', server, j.id), j.kind, j.target, jobState(j.state), who(j.principal), when(j.created_at)], 'Nothing happened yet.'))];
+  },
+
+  async job(server, id) {
+    const j = await call(server, 'job.get', { id: Number(id) });
+    let r = {};
+    try { r = JSON.parse(j.result); } catch { /* jobs of older versions have none */ }
+    const [alias, project, environment, workload] = j.target.split('/');
+    const busy = j.state === 'queued' || j.state === 'running';
+    if (busy) soon();
+    return [top({ deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart' }[j.kind] || j.kind, [workload + ' · ', server, ' ', tag(environment)],
+      workload ? link('Go to ' + workload, 'app', server, alias, project, environment, workload) : null),
+      el('dl', null, el('dt', null, 'State'), el('dd', null, jobState(j.state), busy ? ' (' + (j.stage || 'waiting') + ')' : j.state === 'failed' ? ' at ' + j.stage : ''),
+        el('dt', null, 'Release'), el('dd', null, r.release ? '#' + r.release : '–'), el('dt', null, 'Image'), el('dd', null, code(r.image || '–')),
+        el('dt', null, 'By'), el('dd', null, who(j.principal) + ', ', when(j.created_at))),
+      r.error ? [section('What went wrong'), p('bad', r.error)] : null,
+      section('Output'), j.output ? el('pre', null, j.output) : p('muted', busy ? 'It appears here when the job has ended.' : 'None.')];
+  },
+
+  async new() {
+    held = true;
+    if (!admin()) return [top('New app'), p('muted', 'Only administrators can create apps.')];
+    if (!me.servers.length) return [top('New app'), noServers()];
+    const { apps } = await api('apps');
+    const box = el('div');
+    const pick = el('select', null, el('option', { value: '' }, 'Any image from a registry'), apps.map((a) => el('option', { value: a.name }, a.title + ': ' + a.about)));
+    const draw = () => box.replaceChildren(newApp(apps.find((a) => a.name === pick.value)));
+    pick.onchange = draw;
+    draw();
+    return [top('New app', 'Nothing runs before you have seen the plan.'), el('form', { className: 'wide', onsubmit: (e) => e.preventDefault() }, el('label', null, 'What to run', pick)), box];
+  },
+
+  async servers() {
+    if (!admin()) return [top('Servers'), table(['Server'], me.servers.map((s) => [s.name]), 'None yet.')];
+    held = true;
+    const d = await api('servers');
+    const again = () => { me = null; show(true); };
+    return [top('Servers', 'Each one runs its own Vessel daemon and keeps its own data.', button('Add a server', () => addServer(d, again), 'main')),
+      table(['Server', 'Reached through', 'Tunnel', ''], d.servers.map((s) => {
+        const result = el('span');
+        return [el('span', { className: 'name' }, s.name), s.host ? code(s.user + '@' + s.host + ':' + s.port) : 'this machine', s.tunnel_id ? code(s.tunnel_id) : '–',
+          [result, button('Check', async (e) => {
+            e.target.disabled = true;
+            result.replaceChildren('Asking… ');
+            try {
+              const c = await api('server.check', { name: s.name });
+              result.replaceChildren(state(c.problem ? 'problem' : 'ok', c.problem ? 'bad' : 'ok'), ' ');
+              if (c.problem) told('Problem with ' + s.name, p('', c.problem));
+            } catch (err) { complain(err); }
+            e.target.disabled = false;
+          }, 'quiet'), button('Remove', () => ask('Remove ' + s.name + '?', p('', 'The panel forgets how to reach it. The server and its apps keep running.'), 'Remove', async () => {
+            await api('server.remove', { name: s.name }); close(); again();
+          }), 'quiet')]];
+      }), 'None yet.'),
+      el('div', { className: 'top' }, section('Domains'), button('Add a domain', () => addDomain(again))),
+      p('muted', 'New apps get addresses under these.'),
+      table(['Domain', 'Cloudflare account', 'Cloudflare zone', ''], d.zones.map((z) => [z.name, z.account ? code(z.account) : '–', z.zone_id ? code(z.zone_id) : '–',
+        button('Remove', () => ask('Remove ' + z.name + '?', p('', 'Existing addresses stay as they are.'), 'Remove', async () => { await api('zone.remove', { name: z.name }); close(); again(); }), 'quiet')]), 'None yet.')];
+  },
+
+  async people() {
+    held = true;
+    const { people } = await api('people');
+    const again = () => show(true);
+    const options = Object.entries(ROLES);
+    const showLink = (name, url) => told('Link for ' + name, p('', 'Send it to them. It works once, within a day, and lets them choose a password.'), copyable(url));
+    return [top('People', null, button('Add a person', () => ask('Add a person', [
+      field('name', 'Name', { className: 'code', required: true, pattern: '[a-z0-9][a-z0-9._\\-]{0,31}' }, 'Lowercase letters, digits, dot, dash. It appears in the log of every server.'),
+      field('role', 'May', { tag: 'select', options: [['observer', 'Viewer: look at everything, change nothing'], ['deployment_agent', 'Developer: change everything except production'], ['administrator', 'Administrator: everything, production and people included']] }),
+      field('email', 'Email address', { type: 'email' }, 'Only for Cloudflare Access, to know who it let in.'),
+    ], 'Add', async (v) => {
+      const r = await api('person.add', { ...v, email: v.email.toLowerCase() });
+      show(true); showLink(v.name, r.link);
+    }), 'main')),
+    table(['Name', 'Role', 'Email', 'Signs in with', 'Open sessions', ''], people.map((x) => [
+      el('span', { className: 'name' }, x.name),
+      el('select', { 'aria-label': 'Role of ' + x.name, onchange: async (e) => {
+        try { await api('person.role', { name: x.name, role: e.target.value }); if (x.name === me.name) { me = null; } show(true); } catch (err) { e.target.value = x.role; complain(err); }
+      } }, options.map(([v, t]) => el('option', { value: v, selected: v === x.role }, t))),
+      x.email || '–', x.has_password ? 'password' : x.link_open ? 'link not used yet' : behindAccess && x.email ? 'Cloudflare Access' : 'nothing yet', String(x.sessions),
+      [button('New link', () => ask('New link for ' + x.name, p('', 'Using it sets a new password and signs them out everywhere else.'), 'Make link', async () => {
+        const r = await api('person.link', { name: x.name }); show(true); showLink(x.name, r.link);
+      }), 'quiet'), button('Remove', () => ask('Remove ' + x.name + '?', p('', 'They are signed out at once. What they did stays in the log.'), 'Remove', async () => {
+        await api('person.remove', { name: x.name }); close(); again();
+      }), 'quiet')],
+    ]))];
+  },
+
+  async log() {
+    return [top('Log', 'Who did what. Every server keeps its own; the panel adds sign-ins, people and servers.'),
+      section('This panel'), await older(async (before) => (await api('events', { before_id: before })).events, ['When', 'Who', 'What', 'On', 'Result'],
+        (e) => [when(e.at), e.person || 'unknown name', e.action, e.target, state(e.outcome)], 'Nothing yet.'),
+      ...perServer(async (server) => older(async (before) => (await call(server, 'audit.list', { limit: 50, before_id: before })).events, ['When', 'Who', 'What', 'On', 'Result', 'Detail'],
+        (e) => [when(e.at), e.principal, e.action, e.target, state(e.outcome), e.detail], 'Nothing yet.'))];
+  },
+};
+
+// A list with a button for older rows. `load(before)` gives the rows older than that number.
+async function older(load, heads, row, empty) {
+  const box = el('div');
+  const rows = await load(0);
+  let more = rows.length >= 50;
+  const draw = () => box.replaceChildren(table(heads, rows.map(row), empty), ...(more ? [p('', next)] : []));
+  const next = button('Show older', async () => {
+    next.disabled = true;
+    try {
+      const got = await load(rows[rows.length - 1].id);
+      rows.push(...got);
+      more = got.length >= 50;
+      held = true;
+      draw();
+    } catch (e) { complain(e); }
+    next.disabled = false;
+  });
+  draw();
+  return box;
+}
+
+const newKey = () => crypto.randomUUID();
+const follow = (server, id) => { close(); location.hash = path('job', server, id); };
+
+function deploy(a, current) {
+  // One key per dialog: pressing twice, or again after a lost answer, starts one deploy.
+  const key = newKey();
+  ask('Deploy ' + a.workload, [
+    field('image', 'Image', { className: 'code', value: current, required: true }, a.environment === PROD ? 'Production needs an exact image: name@sha256:…' : 'For example ghcr.io/you/app:1.4'),
+    confirmField(a.environment, a.workload),
+  ], 'Deploy', async (v) => {
+    const j = await call(a.on, 'deploy', { ...place(a), image: v.image.trim(), idempotency_key: key + v.image.trim() }, v.confirm);
+    follow(a.on, j.id);
+  });
+}
+
+async function rollback(a, r) {
+  const key = newKey();
+  try {
+    const plan = await call(a.on, 'rollback', { ...place(a), to_release: r.id, dry_run: true });
+    ask('Roll back to release #' + r.id, [
+      p('', 'Release #' + plan.from_release + ' is replaced by #' + plan.to_release + ', made ', when(r.created_at), ':'), p('', code(r.image)),
+      p('muted', 'Variables return to what they were then. Secrets keep today\'s values. Data in volumes stays as it is.'),
+      confirmField(a.environment, a.workload),
+    ], 'Roll back', async (v) => {
+      const out = await call(a.on, 'rollback', { ...place(a), to_release: r.id, idempotency_key: key }, v.confirm);
+      follow(a.on, out.job_id);
+    });
+  } catch (e) { complain(e); }
+}
+
+function restart(a) {
+  const key = newKey();
+  ask('Restart ' + a.workload + '?', [p('', 'The app does not answer for a few seconds. To change nothing else but avoid that gap, deploy the same image again.'), confirmField(a.environment, a.workload)], 'Restart', async (v) => {
+    const j = await call(a.on, 'app.restart', { ...place(a), idempotency_key: key }, v.confirm);
+    follow(a.on, j.id);
+  });
+}
+
+const scopeField = (a, value) => field('scope', 'For', { tag: 'select', value, options: [[a.workload, 'only ' + a.workload], ['', 'every app of ' + a.project + ' in ' + a.environment]] });
+const keyNote = (file) => [p('', 'This was the first secret on the server, so Vessel made its key:'), el('pre', null, file), p('', 'Copy it from the server to somewhere safe. Without it, nobody can read the secrets of a backup.')];
+function saved(r) {
+  close();
+  show(false);
+  if (r.new_key) told('Back up this file', keyNote(r.new_key));
+}
+function setValue(a, s) {
+  ask(s ? 'Change ' + s.name : 'Add a variable or secret', [
+    s ? null : field('name', 'Name', { className: 'code', required: true, pattern: '[A-Za-z_][A-Za-z0-9_]*' }),
+    field('value', 'Value', { tag: 'textarea', value: s && !s.secret ? s.value : '' }),
+    s ? null : field('secret', 'Secret', { type: 'checkbox' }, 'Stored encrypted on the server. Nobody can read it back, here or elsewhere.'),
+    s ? null : scopeField(a, a.workload),
+    p('muted', 'The app gets it with the next deploy.'),
+  ], 'Save', async (v) => saved(await call(a.on, 'settings.set', {
+    server: a.alias, project: a.project, environment: a.environment, workload: s ? s.workload : v.scope, secret: s ? s.secret : v.secret,
+    values: [{ name: s ? s.name : v.name, value: v.value.replace(/\r\n/g, '\n') }],
+  })));
+}
+function importEnv(a) {
+  ask('Import a .env file', [
+    field('dotenv', 'Text of the file', { tag: 'textarea', required: true, placeholder: 'LOG_LEVEL=info\nAPI_URL=https://…' }),
+    field('secret', 'These are secrets', { type: 'checkbox' }), scopeField(a, a.workload),
+  ], 'Import', async (v) => saved(await call(a.on, 'settings.set', {
+    server: a.alias, project: a.project, environment: a.environment, workload: v.scope, secret: v.secret, dotenv: v.dotenv,
+  })));
+}
+function unset(a, s) {
+  ask('Remove ' + s.name + '?', p('', 'The running app keeps it until the next deploy.'), 'Remove', async () =>
+    saved(await call(a.on, 'settings.unset', { server: a.alias, project: a.project, environment: a.environment, workload: s.workload, names: [s.name] })));
+}
+
+function logs(a, active) {
+  if (!active) return p('muted', 'There is no running release.');
+  const box = el('div');
+  const load = button('Show the last 200 lines', async () => {
+    load.disabled = true;
+    held = true;
+    try {
+      const r = await call(a.on, 'app.logs', { ...place(a), lines: 200 });
+      const text = el('pre', { tabIndex: 0 }, r.text || 'The app wrote nothing.');
+      box.replaceChildren(text);
+      text.scrollTop = text.scrollHeight;
+      load.textContent = 'Refresh';
+    } catch (e) { box.replaceChildren(p('note warn', e.message)); }
+    load.disabled = false;
+  });
+  return [box, el('p', null, load)];
+}
+
+// ---- new app: manifest -> plan -> apply -> secrets -> deploy
+
+function newApp(t) {
+  const zones = me.zones;
+  const servers = me.servers.map((s) => [s.name, s.name]);
+  const kids = [
+    el('div', { className: 'pair' },
+      field('server', 'Server', { tag: 'select', options: servers }),
+      field('environment', 'Environment', { value: PROD, className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }),
+      field('project', 'Project', { value: t ? t.name : '', className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }, 'Apps of one project can reach each other by name.'),
+      t ? null : field('name', 'Name of the app', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' })),
+    t ? null : field('image', 'Image', { className: 'code', required: true, placeholder: 'ghcr.io/you/app@sha256:…' }, 'Production needs an exact image with @sha256.'),
+    el('div', { className: 'pair' },
+      field('exposure', 'Who may open it', { tag: 'select', value: t ? t.suggested_exposure : 'public', options: [['public', 'everyone'], ['access', 'only people that Cloudflare Access lets in'], ...(t ? [] : [['internal', 'only other apps of the project']])] }),
+      field('host', 'Address', { className: 'code', required: true, placeholder: (t ? t.name : 'app') + '.' + (zones[0] || 'example.com') }, zones.length ? 'Under ' + zones.join(' or ') + '.' : 'Add a domain on the Servers page first.'),
+      t ? null : field('port', 'Port inside the container', { type: 'number', min: 1, max: 65535, value: '8080', required: true }),
+      field('host_port', 'Port on the server', { type: 'number', min: 1, max: 65535, value: t ? String(t.host_port) : '8080', required: true }, 'Must be free there. Only the server itself can reach it.')),
+    t ? null : el('div', { className: 'pair' },
+      field('readiness', 'Health check', { className: 'code', placeholder: '/health' }, 'A path that answers 2xx when the app is ready. Optional.'),
+      field('memory', 'Memory limit', { className: 'code', placeholder: '512m' }, 'Optional.'),
+      field('volume', 'Volume', { className: 'code', placeholder: 'app-data' }, 'Keeps data between releases. Optional.'),
+      field('mount_path', 'Volume appears at', { className: 'code', placeholder: '/data' })),
+  ];
+  const f = form(kids, 'Show the plan', async (v) => {
+    const known = (await call(v.server, 'servers.list')).servers;
+    const own = known.find((s) => s.alias === v.server) || known[0];
+    const destination = own ? own.alias : v.server;
+    let manifest, notes = [], secrets = [], after = [];
+    if (t) {
+      const made = await api('app.new', { app: t.name, server: destination, host: v.host.trim(), exposure: v.exposure, project: v.project, environment: v.environment, host_port: Number(v.host_port), file: '' });
+      manifest = made.manifest; notes = made.notes.map((n) => n.replace('--exposure public', '“everyone” under “Who may open it”').replace('secret file', 'secret')); secrets = t.secrets; after = made.steps.filter((x) => x.startsWith('docker exec '));
+    } else {
+      const inside = v.exposure === 'internal';
+      manifest = { version: 1, project: v.project, environment: v.environment, destination, workloads: [{
+        name: v.name, image: v.image.trim(), port: Number(v.port), host_port: Number(v.host_port), readiness: v.readiness.trim(), memory: v.memory.trim(), volume: v.volume.trim(), mount_path: v.mount_path.trim(),
+        exposure: inside ? 'internal' : '', routes: inside ? [] : [{ host: v.host.trim(), path: '/', exposure: v.exposure }],
+      }] };
+    }
+    if (v.environment === PROD && manifest.workloads.some((w) => !w.image.includes('@sha256:'))) throw new Error('Production needs an exact image: name@sha256:…');
+    const plan = await api('plan', { server: v.server, manifest });
+    review(v.server, manifest, plan, secrets, notes, after);
+  });
+  f.className = 'wide';
+  const exposure = f.elements.exposure, host = f.elements.host;
+  exposure.onchange = () => { const off = exposure.value === 'internal'; host.disabled = off; host.closest('label').hidden = off; };
+  return f;
+}
+
+function review(server, manifest, plan, secrets, notes, after) {
+  const { project, environment, destination } = manifest;
+  const last = manifest.workloads[manifest.workloads.length - 1].name;
+  const step = p('muted');
+  let applied = false;
+  let made = {};
+  const fresh = {}; // what was made here; nobody can read it back later
+  // The secrets a person signs in with are the ones the notes speak of.
+  const logins = secrets.filter((n) => notes.some((x) => x.includes(n)));
+  const keys = manifest.workloads.map(newKey);
+  ask('Plan for ' + project, [
+    el('ul', null, plan.actions.map((x) => el('li', null, el('strong', null, x.target), ': ' + x.detail)), manifest.workloads.map((w) => el('li', null, 'start ', code(image(w.image)))),
+      secrets.length ? el('li', null, 'make random secrets: ' + secrets.join(', ')) : null),
+    notes.length ? el('div', { className: 'note' }, notes.map((n) => p('', n))) : null,
+    confirmField(environment, last), step,
+  ], 'Create and start', async (v) => {
+    if (!applied) {
+      step.textContent = 'Setting up addresses…';
+      await call(server, 'apply', { plan_id: plan.plan_id });
+      applied = true;
+    }
+    const where = { server: destination, project, environment };
+    if (secrets.length) {
+      step.textContent = 'Making secrets…';
+      // What exists stays: a volume from an earlier try was set up with it.
+      const have = (await call(server, 'settings.list', where)).settings.filter((s) => s.secret).map((s) => s.name);
+      const values = secrets.filter((n) => !have.includes(n)).map((name) => ({ name, value: [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('') }));
+      if (values.length) { made = await call(server, 'settings.set', { ...where, secret: true, values }); values.forEach((x) => { fresh[x.name] = x.value; }); }
+    }
+    let job;
+    for (const [i, w] of manifest.workloads.entries()) {
+      step.textContent = 'Starting ' + w.name + '…';
+      // The confirmation was typed for the last one; the others belong to it and are named in the plan.
+      job = await call(server, 'deploy', { ...where, workload: w.name, image: w.image, idempotency_key: keys[i] }, w.name === last ? v.confirm : v.confirm === last ? w.name : '');
+    }
+    const body = [
+      made.new_key ? keyNote(made.new_key) : null,
+      logins.map((n) => [p('', el('strong', null, n)), fresh[n] ? copyable(fresh[n]) : p('muted', 'It was set earlier and stays as it was.')]),
+      after.map((x) => [p('', 'When it runs, make the first account on the server:'), copyable(x)]),
+      logins.length || after.length ? notes.map((n) => p('muted', n)) : null,
+    ].flat(9).filter(Boolean);
+    // Opening the job's page closes dialogs, so this one waits for it.
+    if (body.length) addEventListener('hashchange', () => told(logins.length || after.length ? 'Keep this: it is shown only once' : 'Back up this file', ...body), { once: true });
+    follow(server, job.id);
+  });
+}
+
+// ---- servers and domains
+
+function addServer(d, again) {
+  const hasLocal = d.servers.some((s) => !s.host);
+  const kind = el('select', null, hasLocal ? null : el('option', { value: 'local' }, 'This machine'), el('option', { value: 'ssh' }, 'Another machine, over SSH'));
+  const box = el('div');
+  const arch = () => field('arch', 'Processor', { tag: 'select', options: [['amd64', 'amd64 (Intel, AMD)'], ['arm64', 'arm64']] });
+  const name = () => field('name', 'Name', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' });
+  const tunnel = () => field('tunnel_id', 'Id of its Cloudflare tunnel', { className: 'code' }, 'Only when Vessel sets up addresses at Cloudflare.');
+  const draw = () => box.replaceChildren(kind.value === 'local' ? form([
+    p('muted', 'The user that runs the panel needs access to the daemon\'s socket, and on this machine once:'),
+    el('pre', null, 'vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid UID'),
+    el('p', null), name(), arch(), tunnel(),
+  ], 'Add', async (v) => { await api('server.add', v); close(); again(); }, close) : form([
+    el('ol', null,
+      el('li', null, 'On that machine, make a user for the panel in the group ', code('vessel'), ' and register it: ', code('vessel … principal add panel --role panel --uid UID')),
+      el('li', null, 'Put this line in that user\'s ', code('~/.ssh/authorized_keys'), '. It lets the panel talk to Vessel and do nothing else:')),
+    d.authorized_line ? copyable(d.authorized_line) : p('bad', 'The panel has no SSH key: ssh-keygen is missing on this machine.'),
+    el('p', null), name(),
+    el('div', { className: 'pair' }, field('host', 'Host', { className: 'code', required: true }), field('port', 'SSH port', { type: 'number', value: '22', min: 1, max: 65535, required: true }),
+      field('user', 'User', { className: 'code', value: 'vessel-panel', required: true }), arch()),
+    field('cloudflared', 'Reach it through Cloudflare Access', { type: 'checkbox' }, 'Uses cloudflared on this machine.'), tunnel(),
+  ], 'Next', async (v) => {
+    const s = { ...v, port: Number(v.port) };
+    const seen = await api('server.scan', s);
+    ask('Is this ' + s.name + '?', [p('', s.host + ' has this key:'), el('pre', null, seen.fingerprint),
+      p('', 'Compare it with the output of this command on the machine itself:'), el('pre', null, 'ssh-keygen -lf /etc/ssh/ssh_host_' + ({ 'ssh-rsa': 'rsa', 'ssh-ed25519': 'ed25519' }[seen.host_key.split(' ')[0]] || 'ecdsa') + '_key.pub'),
+      p('muted', 'If they differ, somebody is in between: do not continue.')], 'They are the same', async () => { await api('server.add', { ...s, host_key: seen.host_key }); close(); again(); });
+  }, close));
+  kind.onchange = draw;
+  draw();
+  open('Add a server', el('label', null, 'Where is it?', kind), box);
+}
+
+function addDomain(again) {
+  ask('Add a domain', [field('name', 'Domain', { className: 'code', required: true, placeholder: 'example.com' }),
+    p('muted', 'With both ids, a server that uses Cloudflare makes the DNS records and Access rules itself.'),
+    field('account', 'Cloudflare account id', { className: 'code' }), field('zone_id', 'Cloudflare zone id', { className: 'code' })],
+  'Add', async (v) => { await api('zone.set', v); close(); again(); });
+}
+
+// ---- signing in
+
+const gate = (heading, ...kids) => {
+  bar.hidden = true;
+  close();
+  document.title = heading + ' · Vessel';
+  main.replaceChildren(el('div', { className: 'gate' }, el('h1', null, heading), ...kids));
+  const first = main.querySelector('input:not([readonly])');
+  if (first) first.focus();
+};
+async function enter(got) {
+  token = got.token;
+  localStorage.setItem(KEY, token);
+  me = null;
+  if (location.hash.startsWith('#link=')) history.replaceState(null, '', '#/');
+  await show(true);
+}
+function lost(e) {
+  token = '';
+  me = null;
+  turn++;
+  localStorage.removeItem(KEY);
+  if (behindAccess) return throughAccess();
+  gate('Sign in', e && e.code !== 'signed_out' ? p('bad', e.message) : null, el('p', null), form([
+    field('name', 'Name', { required: true, autocomplete: 'username', autocapitalize: 'none' }),
+    field('password', 'Password', { type: 'password', required: true, autocomplete: 'current-password' }),
+  ], 'Sign in', async (v) => enter(await api('login', { name: v.name.trim(), password: v.password }))));
+}
+async function throughAccess() {
+  try { await enter(await api('access')); } catch (e) {
+    gate('Signed in at Cloudflare, not here', p('bad', e.message), button('Try again', throughAccess, 'main'));
+  }
+}
+function choosePassword(secret) {
+  gate('Choose a password', p('muted', 'At least 12 characters. A few unrelated words are fine.'), form([
+    field('password', 'Password', { type: 'password', required: true, minLength: 12, maxLength: 256, autocomplete: 'new-password' }),
+    field('again', 'Again', { type: 'password', required: true, autocomplete: 'new-password' }),
+  ], 'Save and sign in', async (v) => {
+    if (v.password !== v.again) throw new Error('The two passwords differ.');
+    await enter(await api('accept', { link: secret, password: v.password }));
+  }));
+}
+
+// ---- pages
+
+let turn = 0;
+let loading = false; // a refresh must not overtake a page that is being opened
+let held = false; // somebody is filling in a form or reading: no refresh
+let timer = 0;
+const soon = () => { clearTimeout(timer); timer = setTimeout(() => { if (!loading && !dialog.open) show(false); }, 1200); };
+function complain(e) {
+  if (e.code === 'signed_out') return lost(e);
+  alertBox.textContent = e.message;
+  alertBox.hidden = false;
+}
+const here = () => location.hash.replace(/^#\/?/, '').split('/').map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+const GROUP = { app: '', new: '', job: 'jobs' };
+
+async function show(fresh) {
+  const mine = ++turn;
+  clearTimeout(timer);
+  loading = true;
+  if (fresh) held = false;
+  const [name, ...args] = here();
+  const page = Object.hasOwn(pages, name) ? name : '';
+  try {
+    if (!me) me = await api('me');
+    if (mine !== turn) return;
+    bar.hidden = false;
+    $('who').textContent = me.name + ' (' + ROLES[me.role] + ')';
+    const links = [['Apps', ''], ['Activity', 'jobs'], ['Servers', 'servers'], ...(admin() ? [['People', 'people'], ['Log', 'log']] : [])];
+    if (fresh) nav.replaceChildren(...links.map(([t, to]) => el('a', { href: '#/' + to, 'aria-current': to === (GROUP[page] ?? page) ? 'page' : undefined }, t)));
+    const parts = (await pages[page](...args)).flat(9).filter(Boolean);
+    // On a refresh the old rows stay until every server has answered, so nothing jumps.
+    const waits = parts.map((x) => x.done).filter(Boolean);
+    waits.forEach((w) => w.catch((e) => { if (mine === turn) complain(e); }));
+    if (!fresh) await Promise.allSettled(waits);
+    if (mine !== turn) return; // another page was opened meanwhile
+    if (!fresh && (held || dialog.open || String(getSelection()))) return;
+    alertBox.hidden = true;
+    const at = document.activeElement && main.contains(document.activeElement) ? [...main.querySelectorAll('a, button, select, pre')].indexOf(document.activeElement) : -1;
+    main.replaceChildren(...parts);
+    if (fresh) {
+      document.title = (main.querySelector('h1') || {}).textContent + ' · Vessel';
+      main.focus({ preventScroll: true });
+      scrollTo(0, 0);
+    } else if (at >= 0) {
+      const same = main.querySelectorAll('a, button, select, pre')[at];
+      if (same) same.focus({ preventScroll: true });
+    }
+    await Promise.allSettled(waits);
+  } catch (e) {
+    if (mine !== turn) return;
+    if (fresh && e.code !== 'signed_out') main.replaceChildren();
+    complain(e);
+  } finally {
+    if (mine === turn) loading = false;
+  }
+}
+
+$('out').onclick = async () => { try { await api('logout'); } catch { /* the session ends by itself */ } lost(); };
+addEventListener('hashchange', () => { close(); if (location.hash.startsWith('#link=')) choosePassword(location.hash.slice(6)); else if (token) show(true); });
+setInterval(() => {
+  if (me && !loading && !held && !document.hidden && !dialog.open && !String(getSelection())) show(false);
+}, REFRESH_MS);
+
+try { behindAccess = (await api('hello')).access; } catch { /* the first page says what is wrong */ }
+if (location.hash.startsWith('#link=')) choosePassword(location.hash.slice(6));
+else if (token) show(true);
+else lost();
+"#
