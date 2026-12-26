@@ -453,6 +453,8 @@ pub fn explain(log: str, code: i64, memory: str) -> str {
     for line in log.split("\n") { if line.starts_with("ERROR: ") { last = vessel.settings.slice(line, 7u64, line.len()) } }
     if log.contains("unknown command: docker buildx") || log.contains("'buildx' is not a docker command") { return "Docker's Buildx plugin is not installed on this server" }
     if last.contains("cannot allocate memory") || last.contains("exit code: 137") { return "the build needs more memory than its limit of ${memory}: ${vessel.deploy.clip(last, 400u64)}" }
+    // The kernel sometimes picks BuildKit itself, which then cannot say so.
+    if last.contains("code = Unavailable") && last.contains("EOF") { return "the builder stopped during the build, most likely because the build needs more memory than its limit of ${memory}" }
     if last.len() == 0u64 { return "exit code ${code}" }
     vessel.deploy.clip(last, 600u64)
 }
