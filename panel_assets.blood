@@ -297,16 +297,17 @@ const pages = {
     const active = h.releases.find((r) => r.id === info.placement.active_release);
     const mine = routes.routes.filter((r) => r.workload === workload && r.environment === environment);
     const stale = vars.redeploy_needed.find((r) => r.workload === workload);
-    const settings = vars.settings.filter((s) => !s.workload || s.workload === workload);
     const kind = info.spec.database, git = info.spec.git && info.spec.git.repo ? info.spec.git : null;
-    const built = git ? await builds(a, git) : null;
+    const pull = git && environment === PREVIEW ? /^pull\/(\d+)$/.exec(git.branch) : null;
+    const built = git ? await builds(a, git, pull) : null;
+    const shown = git && environment !== PREVIEW ? await previews(a, info.spec) : null;
     const b = kind ? await backups(a, kind) : null;
     const releases = [...h.releases].sort((x, y) => y.id - x.id);
     return [
       top(workload, [kind ? KINDS[kind] + ' · ' : '', project, ' · ', server, ' ', tag(environment)],
         kind && changes && active ? button('Connect an app', () => connect(a)) : null,
         changes && active ? button('Restart', () => restart(a)) : null,
-        !changes ? null : git ? button(active ? 'Build and deploy' : 'First build', () => build(a, git), 'main') : button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main')),
+        !changes ? null : git ? button(active ? 'Build and deploy' : 'First build', () => build(a, git, pull), 'main') : button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main')),
       stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.'), changes && git && active ? [' ', button('Deploy the same build', () => deploy(a, active.image))] : null) : null,
       section('Running now'),
       info.live_error ? p('note warn', info.live_error + '. What follows is from the last deploy.')
@@ -314,14 +315,11 @@ const pages = {
       mine.length ? [section('Addresses'), table(['Address', 'Who may open it', 'State'], mine.map((r) => [
         el('a', { href: 'https://' + r.host + r.path, target: '_blank', rel: 'noreferrer' }, r.host + (r.path === '/' ? '' : r.path)),
         r.exposure === 'public' ? 'everyone' : 'people that Cloudflare Access lets in', state(r.state)]))] : null,
-      b, built,
+      b, shown, built,
       section('Releases'),
       table(['Release', 'State', 'Image', 'Made', ''], releases.map((r) => ['#' + r.id, state(r.state), el('code', { title: r.image }, image(r.image)), when(r.created_at),
         changes && r.id !== info.placement.active_release && r.state !== 'failed' && r.state !== 'pending' && active ? button('Roll back', () => rollback(a, r)) : null]), 'Nothing was deployed yet.'),
-      el('div', { className: 'top' }, section('Variables and secrets'), changes ? el('div', { className: 'row' }, button('Import .env', () => importEnv(a, git)), button('Add', () => setValue(a, null, git))) : null),
-      table(['Name', 'Value', 'For', 'Changed', ''], settings.map((s) => [code(s.name), s.secret ? el('span', { className: 'muted' }, 'secret, cannot be read back') : code(s.value), s.build ? 'building ' + s.workload : s.workload || 'every app in ' + environment,
-        el('span', null, when(s.updated_at), ' by ' + who(s.updated_by)),
-        changes ? [button('Change', () => setValue(a, s), 'quiet'), button('Remove', () => unset(a, s), 'quiet')] : null]), 'None yet.'),
+      pull ? [section('Variables and secrets'), p('muted', 'All previews of an app share theirs. They are on the page of the app, under its previews.')] : values(a, vars, git, 'Variables and secrets'),
       changes ? [section('Output of the app'), logs(a, active)] : null,
     ];
   },
@@ -362,7 +360,7 @@ const pages = {
     const isBuild = j.kind === 'build', next = isBuild && /^deploy: job (\d+)$/m.exec(j.output);
     const text = isBuild && mayChange(environment) ? await buildLog(server, j.id) : null;
     if (busy) soon(isBuild ? 2500 : 1200);
-    return [top({ build: 'Build', deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart', backup: 'Backup', restore: 'Restore', 'backup-setup': 'Connect a bucket' }[j.kind] || j.kind, setup ? environment + ' · ' + server : [workload + ' · ', server, ' ', tag(environment)],
+    return [top({ build: 'Build', deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart', backup: 'Backup', restore: 'Restore', 'backup-setup': 'Connect a bucket', 'preview-remove': 'Remove a preview' }[j.kind] || j.kind, setup ? environment + ' · ' + server : [workload + ' · ', server, ' ', tag(environment)],
       setup ? link('Go to databases', 'databases') : workload ? link('Go to ' + workload, 'app', server, alias, project, environment, workload) : null),
       el('dl', null, el('dt', null, 'State'), el('dd', null, jobState(j.state), busy ? ' (' + (j.stage || 'waiting') + ')' : j.state === 'failed' ? ' at ' + j.stage : ''),
         r.snapshot ? [el('dt', null, j.kind === 'restore' ? 'Data from before' : 'Backup'), el('dd', null, code(r.snapshot.slice(0, 12)))] : null,
@@ -791,19 +789,89 @@ function review(server, manifest, plan, secrets, notes, after, git) {
   });
 }
 
+// Variables and secrets of an app, or of its previews when `a` is in their environment.
+function values(a, vars, git, title) {
+  const changes = mayChange(a.environment);
+  const settings = vars.settings.filter((s) => !s.workload || s.workload === a.workload);
+  return [
+    el('div', { className: 'top' }, section(title), changes ? el('div', { className: 'row' }, button('Import .env', () => importEnv(a, git)), button('Add', () => setValue(a, null, git))) : null),
+    table(['Name', 'Value', 'For', 'Changed', ''], settings.map((s) => [code(s.name), s.secret ? el('span', { className: 'muted' }, 'secret, cannot be read back') : code(s.value), s.build ? 'building ' + s.workload : s.workload || 'every app in ' + a.environment,
+      el('span', null, when(s.updated_at), ' by ' + who(s.updated_by)),
+      changes ? [button('Change', () => setValue(a, s), 'quiet'), button('Remove', () => unset(a, s), 'quiet')] : null]), 'None yet.'),
+  ];
+}
+
+// ---- previews of pull requests
+
+const PREVIEW = 'preview';
+const PREVIEW_STATE = { approval: ['needs a look', 'busy'], waiting: ['waiting', 'busy'], building: ['building', 'busy'], running: ['running', 'ok'], failed: ['failed', 'bad'], closing: ['being removed', 'busy'], stopped: ['removed', 'muted'] };
+async function previews(a, spec) {
+  const heading = (...more) => el('div', { className: 'top' }, section('Previews of pull requests'), admin() ? el('div', { className: 'row' }, ...more) : null);
+  if (!spec.git.previews || !spec.git.previews.host) return [heading(button('Set up previews', () => setPreviews(a, spec))), p('muted', 'Each open pull request can have an address of its own, with separate variables and secrets.')];
+  const at = { ...a, environment: PREVIEW };
+  const [l, vars] = await Promise.all([call(a.on, 'preview.list', place(a)), call(a.on, 'settings.list', { server: a.alias, project: a.project, environment: PREVIEW })]);
+  return [
+    heading(button('Settings', () => setPreviews(a, spec))),
+    p('muted', 'At ', code(l.spec.host), ', open to ' + (l.spec.exposure === 'public' ? 'everyone' : 'people that Cloudflare Access lets in') + ', at most ' + l.spec.limit + '. ', l.checked_at ? ['Last looked ', when(l.checked_at), '.'] : 'Vessel looks once a minute.'),
+    l.error ? p('note warn', 'Vessel cannot look for pull requests: ' + l.error) : null,
+    table(['Pull request', 'State', 'Address', 'Commit', ''], l.previews.map((x) => {
+      const v = x.preview, [text, tone] = PREVIEW_STATE[x.status] || [x.status], up = x.status !== 'stopped' && v.built;
+      return [
+        [onGitHub('#' + v.pr, v.repo, 'pull', v.pr), ' ', v.title, el('div', { className: 'muted' }, 'by ' + v.author + (v.fork ? ', from a fork' : ''))],
+        [state(text, tone), v.error ? el('div', { className: 'muted' }, v.error) : null, x.build ? el('div', null, link('build #' + x.build, 'job', a.on, x.build)) : null],
+        up ? [el('a', { href: 'https://' + v.host, target: '_blank', rel: 'noreferrer' }, v.host), el('div', null, el('a', { href: path('app', a.on, a.alias, a.project, PREVIEW, v.name) }, 'Logs and builds'))] : code(v.host),
+        onGitHub(short(v.head), v.repo, 'pull', v.pr, 'commits', v.head),
+        [x.status === 'approval' && admin() ? button('Allow…', () => allow(a, v)) : null,
+          mayChange(PREVIEW) && up && x.status !== 'closing' ? button('Remove', () => ask('Remove the preview of #' + v.pr + '?', p('', 'It comes back with the next commit of the pull request.'), 'Remove', async () => { await call(a.on, 'preview.remove', { ...place(a), pr: v.pr }); close(); show(false); }), 'quiet') : null],
+      ];
+    }), 'No pull request is open.'),
+    values(at, vars, spec.git, 'Variables and secrets of the previews'),
+    p('muted', 'Previews get nothing of ' + a.environment + ': no variables, secrets or volumes.'),
+  ];
+}
+
+function allow(a, v) {
+  ask('Build the code of ' + v.author + '?', [
+    p('', 'Pull request #' + v.pr + ' comes from a fork. Building it runs its code on ' + a.on + ', and the preview gets the variables and secrets of the previews.'),
+    p('', 'Read the changes first, also in the Dockerfile and in packages: ', onGitHub('commit ' + short(v.head), v.repo, 'pull', v.pr, 'commits', v.head)),
+    p('muted', 'This counts for this commit only. The next one asks again.'),
+  ], 'Build this commit', async () => { await call(a.on, 'preview.approve', { ...place(a), pr: v.pr, commit: v.head }); close(); show(false); });
+}
+
+function setPreviews(a, spec) {
+  const now = spec.git.previews && spec.git.previews.host ? spec.git.previews : null;
+  const zone = me.zones[0] || 'example.com';
+  ask('Previews of ' + a.workload, [
+    p('', 'Vessel builds every open pull request of ', code(spec.git.repo), ' and gives it an address. A fork waits until an administrator allowed its commit.'),
+    field('host', 'Address', { className: 'code', value: now ? now.host : 'pr-{pr}-' + a.workload.replace(/_/g, '-') + '.' + zone, placeholder: 'empty for no previews' }, '{pr} becomes the number. Empty turns previews off and removes them.'),
+    field('exposure', 'Who may open them', { tag: 'select', value: now ? now.exposure : 'access', options: [['access', 'only people that Cloudflare Access lets in'], ['public', 'everyone']] }, 'With Access: everyone who can sign in there, unless you make one application in Cloudflare for this address with * instead of {pr}. Its rules then count for all previews.'),
+    el('div', { className: 'pair' }, field('limit', 'How many at once', { type: 'number', min: 1, max: 20, required: true, value: String(now ? now.limit : 5) }),
+      field('memory', 'Memory of each', { value: now ? now.memory : '', placeholder: spec.memory || '512m', pattern: '[0-9]+[kmg]' }),
+      field('port', 'Port on the server', { type: 'number', min: 1, max: 65535, required: true, value: String(now ? now.port : 8099) }, 'All previews share it.')),
+    p('muted', 'Send *.' + zone + ' to this port in cloudflared, once, below your other addresses. The server also needs Vessel’s proxy.'),
+    confirmField(a.environment, a.workload),
+  ], 'Save', async (v) => {
+    const previews = v.host.trim() ? { host: v.host.trim(), exposure: v.exposure, port: Number(v.port), limit: Number(v.limit), memory: v.memory.trim() } : {};
+    const plan = await api('plan', { server: a.on, manifest: { version: 1, project: a.project, environment: a.environment, destination: a.alias, workloads: [{ ...spec, git: { ...spec.git, previews } }] } });
+    await call(a.on, 'apply', { plan_id: plan.plan_id });
+    close();
+    show(false);
+  });
+}
+
 // ---- GitHub and builds
 
 const short = (id) => (id || '').slice(0, 12);
 const onGitHub = (text, ...parts) => el('a', { href: 'https://github.com/' + parts.join('/'), target: '_blank', rel: 'noreferrer' }, text);
 
-async function builds(a, git) {
+async function builds(a, git, pull) {
   const l = await call(a.on, 'build.list', place(a));
   const changes = mayChange(a.environment), w = l.watch;
   const auto = async (on, confirm) => { await call(a.on, 'build.auto', { ...place(a), auto: on }, confirm); close(); show(false); };
   return [
-    el('div', { className: 'top' }, section('Builds'), changes ? el('div', { className: 'row' }, git.auto ? button('Stop automatic builds', () => auto(false).catch(complain))
+    el('div', { className: 'top' }, section('Builds'), changes && !pull ? el('div', { className: 'row' }, git.auto ? button('Stop automatic builds', () => auto(false).catch(complain))
       : button('Build every commit', () => ask('Build every commit of ' + git.branch + '?', [p('', 'Vessel looks for new commits once a minute, builds them and deploys them. A commit that does not build changes nothing.'), confirmField(a.environment, a.workload)], 'Turn on', (v) => auto(true, v.confirm)))) : null),
-    p('muted', 'From ', onGitHub(git.repo, git.repo, 'tree', git.branch), ', branch ', code(git.branch), git.path ? [', directory ', code(git.path)] : null, '. ',
+    pull ? p('muted', 'From pull request ', onGitHub('#' + pull[1] + ' of ' + git.repo, git.repo, 'pull', pull[1]), '. Every new commit is built.') : p('muted', 'From ', onGitHub(git.repo, git.repo, 'tree', git.branch), ', branch ', code(git.branch), git.path ? [', directory ', code(git.path)] : null, '. ',
       git.auto ? (l.builds.length ? ['Every new commit is built.', w && w.checked_at && !w.error ? [' Last looked ', when(w.checked_at), '.'] : null] : 'Every new commit is built once the first build was started by hand.') : 'Builds start by hand.'),
     git.auto && w && w.error ? p('note warn', 'Vessel cannot look for new commits: ' + w.error) : null,
     l.stale.length ? p('note warn', 'Changed since the last build: ' + l.stale.join(', ') + '. Build again to use ' + (l.stale.length > 1 ? 'them.' : 'it.')) : null,
@@ -812,15 +880,15 @@ async function builds(a, git) {
   ];
 }
 
-function build(a, git) {
+function build(a, git, pull) {
   const key = newKey();
   ask('Build ' + a.workload, [
     p('', 'The server builds ', code(git.repo + '@' + git.branch), ' and deploys the result.'),
-    field('commit', 'Commit', { className: 'code', pattern: '[0-9a-f]{7,40}', placeholder: 'the newest' }, 'Empty for the newest one of the branch.'),
+    pull ? null : field('commit', 'Commit', { className: 'code', pattern: '[0-9a-f]{7,40}', placeholder: 'the newest' }, 'Empty for the newest one of the branch.'),
     field('no_cache', 'Run every step again', { type: 'checkbox' }, 'When something outside the repository changed, for example a secret for the build.'),
     confirmField(a.environment, a.workload),
   ], 'Build and deploy', async (v) => {
-    const commit = v.commit.trim();
+    const commit = (v.commit || '').trim();
     follow(a.on, (await call(a.on, 'build', { ...place(a), commit, no_cache: v.no_cache, idempotency_key: key + commit + v.no_cache }, v.confirm)).id);
   });
 }
@@ -906,14 +974,14 @@ function connectGitHub(server, draw) {
     // Says for which server the answer is, and that this browser asked.
     localStorage.setItem(PENDING, JSON.stringify({ state: back, server, until: Date.now() + 3600e3 }));
     const manifest = { name: ('vessel-' + server).slice(0, 27) + '-' + back.slice(0, 6), url: 'https://vesselops.dev', public: false, redirect_url: location.origin + '/', setup_url: location.origin + '/',
-      default_permissions: { contents: 'read', metadata: 'read' }, default_events: [] };
+      default_permissions: { contents: 'read', metadata: 'read', pull_requests: 'read' }, default_events: [] };
     const f = el('form', { method: 'post', action: 'https://github.com/' + (v.org ? 'organizations/' + v.org + '/' : '') + 'settings/apps/new?state=' + back, hidden: true }, el('input', { type: 'hidden', name: 'manifest', value: JSON.stringify(manifest) }));
     document.body.append(f);
     f.submit();
     f.remove();
   }, close);
   const secret = () => form([
-    p('', 'A fine-grained token with the permission “Contents: read” for the repositories that you want to build. ', el('a', { href: 'https://github.com/settings/personal-access-tokens/new', target: '_blank', rel: 'noreferrer' }, 'Make one at GitHub')),
+    p('', 'A fine-grained token with the permission “Contents: read” for the repositories that you want to build, and “Pull requests: read” for previews. ', el('a', { href: 'https://github.com/settings/personal-access-tokens/new', target: '_blank', rel: 'noreferrer' }, 'Make one at GitHub')),
     field('token', 'Token', { type: 'password', autocomplete: 'new-password', required: true }, 'It is stored encrypted on ' + server + '.'),
   ], 'Connect', async (v) => { const s = await call(server, 'github.token', { token: v.token.trim() }); close(); draw(s); if (s.new_key) told('Back up this file', keyNote(s.new_key)); }, close);
   const pick = () => box.replaceChildren(how.value === 'app' ? app() : secret());

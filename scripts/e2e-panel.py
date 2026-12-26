@@ -240,6 +240,11 @@ def main():
     for op in ("github.repos", "github.token", "github.app", "github.disconnect", "builder.set"):
         call(dan, "here", op, {"token": "x"}, want=403)
     expect(call(eve, "here", "github.status")["kind"] == "", "a viewer sees whether GitHub is connected")
+    call(dan, "here", "preview.approve", {**app, "pr": 1, "commit": "0" * 40}, want=403)
+    call(eve, "here", "preview.approve", {**app, "pr": 1, "commit": "0" * 40}, want=403)
+    call(dan, "here", "preview.remove", {**app, "pr": 1}, want=404)
+    expect(call(eve, "here", "preview.list", app)["previews"] == [], "a viewer sees previews")
+    ok("only administrators allow the code of forks")
     ok("builds need the same rights as deploys, and only administrators connect GitHub")
 
     # One server is down: the others still answer, at once.
