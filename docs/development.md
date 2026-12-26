@@ -62,7 +62,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 135 tests; inner loop: blood test -k 'name'
+blood test                          # 136 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 

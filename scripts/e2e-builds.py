@@ -88,10 +88,14 @@ def sql(text, *params):
 
 
 def start():
-    global daemon
     os.makedirs(DIR)
     vessel("server", "add", "local", "--ssh", "localhost")
     vessel("principal", "add", "admin", "--role", "administrator", "--uid", str(os.getuid()))
+    run_daemon()
+
+
+def run_daemon():
+    global daemon
     daemon = subprocess.Popen([BIN, "--db", f"{DIR}/vessel.db", "--state-dir", f"{DIR}/state", "--socket", f"{DIR}/sock", "daemon"], stdout=open(f"{DIR}/daemon.log", "a"), stderr=subprocess.STDOUT)
     for _ in range(300):
         if sh(BIN, "rpc", "--socket", f"{DIR}/sock", input='{"v":1,"op":"status"}\n', check=False).returncode == 0:
@@ -248,7 +252,7 @@ def app(name, directory, **more):
 def real(kind):
     token, commit = os.environ["GITHUB_TOKEN"], os.environ["COMMIT"]
     web = app("web", {"dockerfile": "dockerfile", "railpack": "node"}[kind])
-    add_app(web, app("hungry", "hungry"))
+    add_app(web, app("hungry", "hungry"), app("slow", "slow"))
     s = vessel("github", "connect", input=token)
     check("connected", s["kind"] == "token" and not s["error"], s)
     at = ["--server", "local", "--project", "e2ebuild", "--workload", "web"]
@@ -278,6 +282,10 @@ def real(kind):
         check("the build printed its secret and the log hides it", "the build prints " in log and SECRET not in log, log[-3000:])
     history = sh("docker", "history", "--no-trunc", first["image"]).stdout + sh("docker", "image", "inspect", first["image"]).stdout
     check("the image tells no secret", SECRET not in history and token not in history and RUNTIME not in history)
+    # Everything the container can read, not only what the image says about itself.
+    files = subprocess.run(["docker", "export", *sh("docker", "ps", "-q", "--filter", "label=vessel.project=e2ebuild", "--filter", "label=vessel.workload=web").stdout.split()], capture_output=True, timeout=120)
+    check("the files of the app can be read", files.returncode == 0 and len(files.stdout) > 100_000, files.stderr)
+    check("the files of the app tell no secret", not any(s.encode() in files.stdout for s in (SECRET, token)))
     check("nothing of the repository is left", os.listdir(f"{DIR}/state/builds") == [f"{job['id']}.log"], os.listdir(f"{DIR}/state/builds"))
     limits = json.loads(sh("docker", "inspect", *builders()).stdout)[0]["HostConfig"]
     check("the builder has its limits", limits["Memory"] == limits["MemorySwap"] == 2 << 30 and limits["CpuShares"] == 512, limits)
@@ -339,6 +347,47 @@ def more(web, first, commit):
     r = vessel("build", "web", "--server", "local", "--project", "e2ebuild", "--commit", commit[:12], "--no-cache")
     check("the command line builds and deploys", r["build"]["state"] == r["deploy"]["state"] == "done" and page()["greeting"] == "hello, you", r)
     ok("the same from the command line")
+    ending(commit)
+
+
+def sleeping():
+    """Whether the step of the slow build runs, in whatever container."""
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                if open(f"/proc/{p}/cmdline").read().split("\0")[:2] == ["sleep", "35971"]:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def until(what, good, seconds):
+    for _ in range(seconds * 5):
+        if good():
+            return
+        time.sleep(0.2)
+    fail(f"{what}: not after {seconds} seconds")
+
+
+def ending(commit):
+    vessel("builds", "limits", "--memory", "2g", "--minutes", "1")
+    job = rpc("build", workload="slow", commit=commit, **AT)
+    until("the slow build runs", sleeping, 120)
+    daemon.kill()
+    daemon.wait()
+    run_daemon()
+    check("a build that the daemon left behind", "interrupted" in wait(job, "failed")["result"])
+    until("nothing of it runs", lambda: not sleeping(), 15)
+    check("its files are gone", str(job["id"]) not in os.listdir(f"{DIR}/state/builds"))
+    ok("a build ends when the daemon is killed")
+
+    job = rpc("build", workload="slow", commit=commit, **AT)
+    until("the next build runs", sleeping, 120)
+    check("a build that takes too long", "longer than allowed" in wait(job, "failed")["result"])
+    until("nothing of it runs", lambda: not sleeping(), 15)
+    check("the app did not notice", page()["greeting"] == "hello, you")
+    ok("the next build works, and one that takes too long ends")
 
 
 def foreign_commit():

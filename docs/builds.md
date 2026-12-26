@@ -68,7 +68,7 @@ v builds auto web on --server hel-1 --project shop
 
 The daemon looks for new commits once a minute, builds the newest one and deploys it. It starts after you have built the app once by hand, so that its variables can be there first. `"auto": true` in the manifest does the same; the next `apply` puts back what the manifest says.
 
-Commits that arrive during a build are built together afterwards. A commit that does not build is not tried again. Every such build appears in the log as `github`.
+After a rollback, or a build of an older commit, the app stays there until the next commit arrives. Commits that arrive during a build are built together afterwards. A commit that does not build is not tried again. Every such build appears in the log as `github`.
 
 ## Variables and secrets for the build
 
@@ -111,7 +111,7 @@ Images are not pushed anywhere. If the server is lost, build the commit again. T
 
 ## What we tested
 
-CI builds [two small apps](https://github.com/dvaJi/vessel/tree/master/scripts/fixtures/build) from this repository with real GitHub and real Docker on every change, on x86-64: with a Dockerfile and with Railpack, secrets, the memory limit, a new commit, rollback, and a commit from outside the branch. The App is tested against a stand-in for GitHub that checks its signatures. Not tested: making an App at the real GitHub, GitHub Enterprise Server, and builds on ARM64.
+CI builds [two small apps](https://github.com/dvaJi/vessel/tree/master/scripts/fixtures/build) from this repository with real GitHub and real Docker on every change, on x86-64: with a Dockerfile and with Railpack, secrets, the limits for memory and time, a killed daemon, a new commit, rollback, and a commit from outside the branch. The App is tested against a stand-in for GitHub that checks its signatures. Not tested: making an App at the real GitHub, GitHub Enterprise Server, and builds on ARM64.
 
 ## What it does not do yet
 

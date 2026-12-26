@@ -433,8 +433,11 @@ priv fn read_end(path: str) -> Option<str> needs { std.sys.Fs } {
             if got == 0u64 { break }
         }
         let text: str = std.text.from_utf8_lossy(into.view_of())
-        // The first line may begin in the middle of a secret.
-        Option.Some(if from > 0u64 { vessel.runtime.tail(text, text.len() - 1u64) } else { text })
+        // The first line may begin in the middle of a secret, and the last one may end there while it is written.
+        let end: u64 = text.len()
+        while end > 0u64 && text.byte(end - 1u64) != '\n' { end = end - 1u64 }
+        let whole: str = vessel.settings.slice(text, 0u64, end)
+        Option.Some(if from > 0u64 && end > 0u64 { vessel.runtime.tail(whole, end - 1u64) } else { whole })
     } catch { std.sys.IoError { .. } => Option.None }
 }
 
@@ -686,13 +689,20 @@ pub fn recover(row: vessel.store.JobRow) needs { sql.Db, std.sys.Clock } fails {
     vessel.store.insert_event(at, row.principal.clone(), row.role.clone(), JOB.clone(), row.target.clone(), "failed", "interrupted")?
 }
 
-/// Removes working files of builds that no longer run.
+/// Removes working files of builds that no longer run, and ends what is left of them: a daemon that was killed
+/// leaves its build running. Buildx starts the stopped builder again with the next build.
 pub fn sweep(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("${state_dir}/builds")? } catch { _ => return }
+    let stopped: bool = false
     for e in entries {
         if !(e.kind is std.sys.FileKind.Dir) { continue }
         let id: i64 = try { std.num.parse_i64(e.name.clone())? } catch { _ => continue }
         let busy: bool = match vessel.store.get_job(id)? { Option.Some(j) => j.state == "queued" || j.state == "running", Option.None => false }
-        if !busy { vessel.build.drop_dir("${state_dir}/builds/${id}", run) }
+        if busy { continue }
+        if !stopped {
+            let _ = run(vessel.exec.RunSpec { argv: ["docker", "stop", "-t", "5", "buildx_buildkit_vessel-${vessel.build.instance(run)?}0"], timeout_ns: SHORT_NS })
+            stopped = true
+        }
+        vessel.build.drop_dir("${state_dir}/builds/${id}", run)
     }
 }

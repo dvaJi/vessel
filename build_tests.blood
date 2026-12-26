@@ -257,6 +257,11 @@ test "a new commit is built once, after the first build was asked for" {
         vessel.build.tick("/state", { spec => fake(mut calls, "", [], spec) }, { w => started.push(w.clone()) })?
         assert started.len() == 1u64
         match vessel.build.store.watch("hel-1", "shop", "production", "web")? { Option.Some(w) => assert w.head == HEAD && w.error == "", Option.None => assert false }
+        // Going back by hand lasts until the next commit.
+        match started.get_cloned(0u64) { Option.Some(w) => { let _ = vessel.build.execute(w, { spec => fake(mut calls, "", ["Dockerfile"], spec) })?; () }, Option.None => assert false }
+        assert build(OLD, ["Dockerfile"], "", mut calls)?.state == "done"
+        vessel.build.tick("/state", { spec => fake(mut calls, "", [], spec) }, { w => started.push(w.clone()) })?
+        assert started.len() == 1u64
         // A branch that is gone is said, and nothing is built.
         let gone = git("ann/shop")
         gone.branch = "gone"
@@ -308,6 +313,25 @@ test "the App's key and tokens stay out of sight" {
         for api in ["http://github.com", "https://evil.test", "http://127.0.0.1:80/x", "https://a.test/api/v3#"] { assert code(try { Result.Ok(vessel.github.connect_token(vessel.github.TokenRequest { token: "x", api: api.clone() }, "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).contains("API address") }
         for token in ["", "a b", "a\"b", "a\nurl = x"] { assert code(try { Result.Ok(vessel.github.connect_token(vessel.github.TokenRequest { token: token.clone() }, "ann", "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).starts_with("bad_request") }
         assert code(try { Result.Ok(vessel.github.repos("deployment_agent", { spec => fake(mut calls, "", [], spec) })?) } catch { e => Result.Err(e) }).starts_with("forbidden")
+    }
+}
+
+test "a line of the log is shown when it is complete" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let calls: Vec<str> = []
+        setup(git("ann/shop"), mut calls)?
+        put("NPM_TOKEN", "hush-hush-1", true, true, mut calls)?
+        let prepared = vessel.build.prepare(vessel.build.BuildRequest { server: "hel-1", workload: "web" }, "ann", "administrator", "/state")?
+        let id: i64 = prepared.job.id
+        vessel.store.set_job_progress(id, "running", "build", "{}", "", 1i64)?
+        put_file("/state/builds/${id}/log", "#1 hush-hush-1\n#2 it is hush-hu")
+        let shown: str = vessel.build.log(vessel.build.LogRequest { job: id }, "administrator", "/state", { spec => fake(mut calls, "", [], spec) })?.text.clone()
+        assert shown == "#1 ***\n"
+        // The daemon was killed: what is left of the build ends, and its files go.
+        vessel.build.recover(vessel.deploy.require_job(id)?)?
+        vessel.build.sweep("/state", { spec => fake(mut calls, "", [], spec) })?
+        assert call_with(calls.clone(), "docker stop -t 5 buildx_buildkit_vessel-").len() > 0u64
+        assert call_with(calls.clone(), "rm -rf").contains("/state/builds/${id} ")
     }
 }
 
