@@ -226,7 +226,10 @@ def q(v, workload, text, check=True):
     return sh("docker", "exec", "-i", *(["-u", "1000:1000"] if SQLITE else []), f"vessel-{v.project}-production-{workload}", "sh", "-c", Q["run"], input=text + "\n", check=check).stdout.strip()
 
 
-def write(v, w, value): q(v, w, Q["write"].format(value))
+def write(v, w, value):
+    said = q(v, w, Q["write"].format(value))
+    if KIND == "valkey" and said != "OK":  # Its client counts an error as a success.
+        fail(f"'{w}' does not take '{value}': {said}")
 
 
 def reads(v, w, value, why):
@@ -312,7 +315,7 @@ if SQLITE:
     if RESTORES:
         if notes(v, "other", "DELETE")["job"]["state"] != "done":
             fail("the second app")
-        write(v, "other", "of the other")
+        write(v, "other", "of-the-other")
 else:
     other = json.loads(json.dumps(spec).replace("main-data", "other-data"))
     other["name"] = "other"
@@ -327,7 +330,7 @@ if RESTORES and not SQLITE:
         secrets.append(f"otherpassword{i}x")
     if v("deploy", "other", *v.at, "--image", other["image"])["state"] != "done":
         fail("the second database")
-    write(v, "other", "of the other")
+    write(v, "other", "of-the-other")
 
 v.start()
 if CRASHES and not SQLITE:
@@ -436,6 +439,31 @@ if CRASHES:
     if left.strip():
         fail(f"left behind: {left}")
     ok("a daemon that was killed in a restore cleans up and says so")
+
+if RESTORES:
+    volumes = lambda: sh("docker", "volume", "ls", "-q").stdout.split()
+    write(v, "other", "to-keep")
+    v.wait(v.rpc("app.stop", **v.place("other")))
+    if "stopped" not in v.rpc("backup.run", want=False, **v.place("other")):
+        fail("a stopped database must not be backed up")
+    v.wait(v.rpc("app.start", **v.place("other")))
+    reads(v, "other", "to-keep", "after a stop and a start")
+    write(v, "other", "the-last-word")  # Right before the removal, which has to let the database write it down.
+    v.wait(v.rpc("app.remove", **v.place("other")))
+    if "vessel-e2edb-production-other-data" not in volumes() or v.sql("SELECT 1 FROM placements WHERE workload = 'other'"):
+        fail("a removal keeps the volume and nothing else")
+    if SQLITE:
+        if notes(v, "other", "DELETE")["job"]["state"] != "done":
+            fail("an app that was removed can be made again")
+    else:
+        v("apply", "--plan", str(v("plan", "--file", f"{TMP}/m.json")["plan_id"]))
+        v.wait(v.rpc("deploy", image=other["image"], **v.place("other")))
+    reads(v, "other", "the-last-word", "made again after a removal")
+    v.wait(v.rpc("app.remove", delete_data=True, **v.place("other")))
+    if "vessel-e2edb-production-other-data" in volumes() or v.sql("SELECT 1 FROM settings WHERE workload = 'other'"):
+        fail("a removal with its data leaves none")
+    reads(v, "main", "second", "after another database was removed")
+    ok("stop, start and remove: the data stays unless it is asked to go")
 
 if SQLITE:
     files = inside(v, "main", "cd /data && stat -c '%n %u:%g %a' *").split("\n")

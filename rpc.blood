@@ -503,6 +503,21 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 
+    if req.op == "app.stop" || req.op == "app.start" || req.op == "app.remove" {
+        let outcome: Result<str, vessel.err.VError> = try {
+            let prepared = if req.op == "app.remove" {
+                vessel.lifecycle.prepare_remove(vessel.rpc.payload<vessel.lifecycle.RemoveRequest>(req)?, identity.name.clone(), identity.role.clone(), state_dir, edge)?
+            } else {
+                vessel.lifecycle.prepare(vessel.rpc.payload<vessel.lifecycle.AppRequest>(req)?, if req.op == "app.stop" { vessel.lifecycle.STOP.clone() } else { vessel.lifecycle.START.clone() }, identity.name.clone(), identity.role.clone())?
+            }
+            match prepared.work.clone() { Option.Some(work) => submit(work), Option.None => () }
+            Result.Ok(std.json.encode(vessel.deploy.require_job(prepared.job.id)?))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
     if req.op == "audit.list" {
         if !vessel.policy.allowed(identity.role.clone(), "audit.list") {
             return vessel.rpc.respond(req_id.clone(), Result.Err(vessel.err.VError.Forbidden { message: "role '${identity.role}' cannot read audit events" }))

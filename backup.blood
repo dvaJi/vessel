@@ -395,6 +395,8 @@ priv fn require_access(w: vessel.model.WorkloadSpec, server: str, project: str, 
 /// The release that runs a database, once it can be dumped or loaded.
 priv fn running(server: str, project: str, environment: str, workload: str) -> vessel.store.ReleaseRow needs { sql.Db } fails { vessel.err.VError } {
     let p = match vessel.store.get_placement(server, project, environment, workload.clone())? { Option.Some(p) => p, Option.None => fail vessel.err.VError.NotFound { what: "database '${workload}'" } }
+    vessel.lifecycle.require_staying(p.clone())?
+    if p.status == vessel.lifecycle.STOPPED { fail vessel.err.VError.Conflict { message: "'${workload}' is stopped; start it first" } }
     match vessel.store.get_release(p.active_release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.Conflict { message: "the database '${workload}' does not run" } }
 }
 

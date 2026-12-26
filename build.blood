@@ -179,6 +179,7 @@ pub fn prepare(req: vessel.build.BuildRequest, principal: str, role: str, state_
     }
     let project: str = vessel.deploy.resolve_project(req.server.clone(), req.environment.clone(), req.workload.clone(), req.project.clone())?
     let app = AppName { server: req.server.clone(), project: project.clone(), environment: req.environment.clone(), workload: req.workload.clone() }
+    match vessel.store.get_placement(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())? { Option.Some(p) => vessel.lifecycle.require_staying(p)?, Option.None => () }
     let w: vessel.model.WorkloadSpec = vessel.build.load(app.clone())?
     if req.commit.len() > 0u64 && (req.commit.len() < 7u64 || req.commit.len() > 40u64 || !vessel.build.hex(req.commit.clone())) { fail vessel.err.VError.BadRequest { message: "a commit is 7 to 40 hexadecimal digits" } }
     let target: str = vessel.build.place(app)
@@ -666,7 +667,8 @@ pub fn tick(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult,
     for p in vessel.store.list_placements("")? {
         let a = AppName { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone() }
         let git: vessel.model.GitSource = vessel.deploy.load_spec(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())?.git.clone()
-        if git.repo.len() == 0u64 || !git.auto { continue }
+        // A stopped app stays as it is; what came in meanwhile is built after it is started.
+        if git.repo.len() == 0u64 || !git.auto || p.status == vessel.lifecycle.STOPPED || p.status == vessel.lifecycle.REMOVING { continue }
         // Somebody has to have wanted it once: before that its variables may be missing.
         let last: vessel.build.store.BuildRow = match vessel.build.store.list(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone(), 1i64)?.get_cloned(0u64) { Option.Some(b) => b, Option.None => continue }
         let source: str = "${git.repo}@${git.branch}"

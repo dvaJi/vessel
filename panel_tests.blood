@@ -228,7 +228,7 @@ test "the panel names the person to the server, and production needs the name of
         let seen = ask("call", b.clone(), call_body("status", "", ""))
         assert seen.body.contains("\"actor\":\"bob\",\"actor_role\":\"observer\"")
         let production: str = "{\"server\":\"hel-1\",\"project\":\"shop\",\"environment\":\"production\",\"workload\":\"api\",\"image\":\"x\"}"
-        for op in ["deploy", "rollback", "app.restart"] {
+        for op in ["deploy", "rollback", "app.restart", "app.stop", "app.start"] {
             assert ask("call", a.clone(), call_body(op, production, "")).status == 400u16
             assert ask("call", a.clone(), call_body(op, production, "web")).status == 400u16
             assert ask("call", a.clone(), call_body(op, production, "api")).status == 200u16
@@ -239,6 +239,12 @@ test "the panel names the person to the server, and production needs the name of
         }
         assert ask("call", a.clone(), call_body("rollback", "{\"workload\":\"api\",\"dry_run\":true}", "")).status == 200u16
         assert ask("call", a.clone(), call_body("deploy", "{\"workload\":\"api\",\"dry_run\":true}", "")).status == 400u16
+        // Removing asks for the name everywhere.
+        let staging: str = "{\"server\":\"hel-1\",\"project\":\"shop\",\"environment\":\"staging\",\"workload\":\"api\"}"
+        assert ask("call", a.clone(), call_body("app.remove", staging, "")).status == 400u16
+        assert ask("call", a.clone(), call_body("app.remove", staging, "web")).status == 400u16
+        assert ask("call", a.clone(), call_body("app.remove", "{}", "")).status == 400u16
+        assert ask("call", a.clone(), call_body("app.remove", staging, "api")).status == 200u16
         for op in ["plan.create", "", "deploy rollback", "principal.add"] { assert ask("call", a.clone(), call_body(op, "", "")).status == 400u16 }
         assert ask("call", a.clone(), "{\"server\":\"nope\",\"op\":\"status\"}").status == 404u16
     }

@@ -172,7 +172,7 @@ const tag = (environment) => el('span', { className: 'tag ' + (environment === P
 const TONE = {
   done: 'ok', ready: 'ok', active: 'ok', deployed: 'ok', ok: 'ok', running: 'ok',
   failed: 'bad', interrupted: 'bad', denied: 'bad', exited: 'bad', dead: 'bad',
-  setup: 'busy', queued: 'busy', pending: 'busy', planned: 'busy', restarting: 'busy', created: 'busy', paused: 'busy',
+  setup: 'busy', stopped: 'busy', removing: 'busy', queued: 'busy', pending: 'busy', planned: 'busy', restarting: 'busy', created: 'busy', paused: 'busy',
 };
 const state = (s, tone) => el('span', { className: 'state ' + (tone || TONE[s] || 'muted') }, s || 'unknown');
 const jobState = (s) => state(s, s === 'running' ? 'busy' : '');
@@ -303,15 +303,20 @@ const pages = {
     const shown = git && environment !== PREVIEW ? await previews(a, info.spec) : null;
     const b = kind ? await backups(a, kind) : null;
     const releases = [...h.releases].sort((x, y) => y.id - x.id);
+    const stopped = info.placement.status === 'stopped', leaving = info.placement.status === 'removing', preview = environment === PREVIEW && pull;
+    if (leaving) return [top(workload, [project, ' · ', server, ' ', tag(environment)], admin() ? button('Remove again', () => remove(a, info.spec, info.spec.database), 'main') : null),
+      p('note warn', 'This app is being removed. If that takes long, look at ', link('Activity', 'jobs'), ': a removal that failed is finished by removing it again.')];
     return [
       top(workload, [kind ? KINDS[kind] + ' · ' : '', project, ' · ', server, ' ', tag(environment)],
         info.spec.database && changes && active ? button('Connect an app', () => connect(a)) : null,
-        changes && active ? button('Restart', () => restart(a)) : null,
+        admin() && !preview ? button('Remove', () => remove(a, info.spec, info.spec.database), 'quiet') : null,
+        changes && active ? (stopped ? button('Start', () => power(a, 'start')) : [button('Stop', () => power(a, 'stop', info.spec.database)), button('Restart', () => restart(a))]) : null,
         !changes ? null : git ? button(active ? 'Build and deploy' : 'First build', () => build(a, git, pull), 'main') : button(active ? 'Deploy' : 'First deploy', () => deploy(a, active ? active.image : info.spec.image), 'main')),
       stale ? p('note warn', 'Changed since the last deploy: ' + stale.names.join(', ') + '. Deploy again to use ' + (stale.names.length > 1 ? 'them.' : 'it.'), changes && git && active ? [' ', button('Deploy the same build', () => deploy(a, active.image))] : null) : null,
+      stopped ? p('note warn', 'Stopped. It stays so until somebody starts or deploys it.' + (kind ? ' There are no backups meanwhile.' : git && git.auto ? ' New commits are not built meanwhile.' : '')) : null,
       section('Running now'),
       info.live_error ? p('note warn', info.live_error + '. What follows is from the last deploy.')
-        : table(['Container', 'State', 'Since', 'Release'], info.containers.map((c) => [code(c.name), state(c.state), c.status, c.release ? '#' + c.release : '–']), 'No container exists for this app.'),
+        : table(['Container', 'State', 'Since', 'Release'], info.containers.map((c) => [code(c.name), stopped ? state(c.state, 'busy') : state(c.state), c.status, c.release ? '#' + c.release : '–']), 'No container exists for this app.'),
       mine.length ? [section('Addresses'), table(['Address', 'Who may open it', 'State'], mine.map((r) => [
         el('a', { href: 'https://' + r.host + r.path, target: '_blank', rel: 'noreferrer' }, r.host + (r.path === '/' ? '' : r.path)),
         r.exposure === 'public' ? 'everyone' : 'people that Cloudflare Access lets in', state(r.state)]))] : null,
@@ -344,7 +349,7 @@ const pages = {
 
   async jobs() {
     if (!me.servers.length) return [top('Activity'), noServers()];
-    return [top('Activity', 'Builds, deploys, rollbacks, restarts, backups and restores, newest first.'), ...perServer(async (server) => older(
+    return [top('Activity', 'Everything that ran on the servers, newest first.'), ...perServer(async (server) => older(
       async (before) => (await call(server, 'jobs.list', { before_id: before })).jobs,
       ['Job', 'What', 'App', 'State', 'By', 'When'],
       (j) => [link('#' + j.id, 'job', server, j.id), j.kind, j.target, jobState(j.state), who(j.principal), when(j.created_at)], 'Nothing happened yet.'))];
@@ -360,12 +365,12 @@ const pages = {
     const isBuild = j.kind === 'build', next = isBuild && /^deploy: job (\d+)$/m.exec(j.output);
     const text = isBuild && mayChange(environment) ? await buildLog(server, j.id) : null;
     if (busy) soon(isBuild ? 2500 : 1200);
-    return [top({ build: 'Build', deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart', backup: 'Backup', restore: 'Restore', 'backup-setup': 'Connect a bucket', 'preview-remove': 'Remove a preview' }[j.kind] || j.kind, setup ? environment + ' · ' + server : [workload + ' · ', server, ' ', tag(environment)],
-      setup ? link('Go to databases', 'databases') : workload ? link('Go to ' + workload, 'app', server, alias, project, environment, workload) : null),
+    return [top({ build: 'Build', deploy: 'Deploy', rollback: 'Rollback', restart: 'Restart', backup: 'Backup', restore: 'Restore', stop: 'Stop', start: 'Start', 'app-remove': 'Remove an app', 'backup-setup': 'Connect a bucket', 'preview-remove': 'Remove a preview' }[j.kind] || j.kind, setup ? environment + ' · ' + server : [workload + ' · ', server, ' ', tag(environment)],
+      setup ? link('Go to databases', 'databases') : j.kind === 'app-remove' && j.state === 'done' ? link('Go to apps') : workload ? link('Go to ' + workload, 'app', server, alias, project, environment, workload) : null),
       el('dl', null, el('dt', null, 'State'), el('dd', null, jobState(j.state), busy ? ' (' + (j.stage || 'waiting') + ')' : j.state === 'failed' ? ' at ' + j.stage : ''),
         r.snapshot ? [el('dt', null, j.kind === 'restore' ? 'Data from before' : 'Backup'), el('dd', null, code(r.snapshot.slice(0, 12)))] : null,
         next ? [el('dt', null, 'Deploy'), el('dd', null, link('#' + next[1], 'job', server, next[1]))] : null,
-        setup ? null : [isBuild ? null : [el('dt', null, 'Release'), el('dd', null, r.release ? '#' + r.release : '–')], el('dt', null, 'Image'), el('dd', null, el('code', { title: r.image }, image(r.image) || '–'))],
+        setup || ['stop', 'start', 'app-remove'].includes(j.kind) ? null : [isBuild ? null : [el('dt', null, 'Release'), el('dd', null, r.release ? '#' + r.release : '–')], el('dt', null, 'Image'), el('dd', null, el('code', { title: r.image }, image(r.image) || '–'))],
         el('dt', null, 'By'), el('dd', null, who(j.principal) + ', ', when(j.created_at))),
       r.error ? [section('What went wrong'), p('bad', r.error)] : null,
       isBuild && !text ? null : text, isBuild ? section('Steps') : section('Output'), j.output ? el('pre', null, j.output) : p('muted', busy ? 'It appears here when the job has ended.' : 'None.')];
@@ -633,6 +638,31 @@ function restart(a) {
   const key = newKey();
   ask('Restart ' + a.workload + '?', [p('', 'The app does not answer for a few seconds. To change nothing else but avoid that gap, deploy the same image again.'), confirmField(a.environment, a.workload)], 'Restart', async (v) => {
     const j = await call(a.on, 'app.restart', { ...place(a), idempotency_key: key }, v.confirm);
+    follow(a.on, j.id);
+  });
+}
+
+function power(a, what, kind) {
+  const start = what === 'start';
+  ask((start ? 'Start ' : 'Stop ') + a.workload + '?', [
+    p('', start ? 'The release that was active starts again, with its data.' : kind ? 'Apps that use this database stop working until it is started. Its data stays.' : 'Nobody can open it until it is started again. Its data, settings and addresses stay.'),
+    confirmField(a.environment, a.workload)], start ? 'Start' : 'Stop', async (v) => {
+    const j = await call(a.on, 'app.' + what, place(a), v.confirm);
+    follow(a.on, j.id);
+  });
+}
+
+function remove(a, spec, kind) {
+  const hosts = (spec.routes || []).map((r) => r.host);
+  ask('Remove ' + a.workload + '?', [
+    p('', 'Its containers, releases' + (spec.git && spec.git.repo ? ', built images' : '') + (hosts.length ? ' and the DNS record of ' + hosts.join(', ') : '') + ' go. This cannot be undone.'),
+    kind ? p('note warn', 'Apps that use this database stop working. Backups in your bucket stay, but the schedule goes.') : spec.sqlite ? p('', 'Backups in your bucket stay, but the schedule goes.') : null,
+    spec.git && spec.git.previews && spec.git.previews.host ? p('', 'Its previews go too.') : null,
+    hosts.length ? p('muted', 'An Access application and the rule in cloudflared stay. Remove them yourself.') : null,
+    field('data', spec.volume ? 'Also delete its data' : 'Also delete its variables and secrets', { type: 'checkbox' }, spec.volume ? 'The volume ' + spec.volume + ' with everything in it, and its own variables and secrets. Otherwise they stay on the server, and an app with the same name gets them back.' : 'Otherwise an app with the same name gets them back.'),
+    field('confirm', 'Type ' + a.workload + ' to confirm', { className: 'code', required: true, pattern: a.workload.replace(/[.\-]/g, '\\$&') }),
+  ], 'Remove', async (v) => {
+    const j = await call(a.on, 'app.remove', { ...place(a), delete_data: v.data }, v.confirm);
     follow(a.on, j.id);
   });
 }
