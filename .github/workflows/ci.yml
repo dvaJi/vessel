@@ -106,6 +106,34 @@ jobs:
           chmod +x dist/vessel
           sudo bash scripts/e2e-apps.sh dist/vessel ${{ matrix.apps }}
 
+  databases:
+    name: Databases and backups
+    runs-on: ubuntu-24.04
+    needs: [linux-x64]
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [postgres, mysql, mongodb, valkey]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Get the binary
+        uses: actions/download-artifact@v4
+        with:
+          name: vessel-linux-x64-ci
+          path: dist
+
+      - name: Install age
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age
+
+      - name: "Integration test: create, back up, restore (real Docker, real Restic, an S3 server)"
+        run: |
+          chmod +x dist/vessel
+          timeout 900 python3 scripts/e2e-databases.py dist/vessel ${{ matrix.kind }}
+
   site:
     name: Build and test site (vesselops.dev)
     runs-on: ubuntu-24.04

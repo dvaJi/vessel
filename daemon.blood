@@ -26,6 +26,8 @@ pub fn resolve_identity(fd: std.os.Fd) -> Result<vessel.rpc.Identity, vessel.err
     }
 }
 
+/// How often the daemon looks for backups that are due.
+pub const SCHEDULE_SECONDS: u64 = 20u64
 pub const READ_TIMEOUT_NS: u64 = 10_000_000_000u64
 /// How long a client waits for a reply. Deploys answer at once, but `apply` talks to the edge provider first.
 pub const REPLY_TIMEOUT_NS: u64 = 180_000_000_000u64
@@ -216,7 +218,29 @@ priv fn work_loop(db_path: str, queue: std.sync.Channel<vessel.deploy.JobWork>, 
     }
 }
 
-priv fn accept_loop(listener: std.os.Fd, state_dir: str, provider: str, cloudflare_config: str, queue: std.sync.Channel<vessel.deploy.JobWork>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+/// Looks for scheduled backups that are due until the daemon stops. Waits in short steps, so that the end
+/// of the daemon does not wait for it.
+priv fn schedule_loop(db_path: str, backups: std.sync.Channel<vessel.deploy.JobWork>, stopping: std.sync.Channel<bool>) needs { std.sys.Clock, std.sys.Fs } {
+    let seconds: u64 = 0u64
+    while !stopping.is_closed() {
+        if seconds % vessel.daemon.SCHEDULE_SECONDS == 0u64 {
+            // A database that is locked or full right now is tried again next time.
+            let _ = try {
+                provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                    vessel.store.make_durable()?
+                    vessel.backup.tick({ work => let _ = backups.try_send(work.clone()) })?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+        seconds = seconds + 1u64
+    }
+}
+
+priv fn accept_loop(listener: std.os.Fd, state_dir: str, provider: str, cloudflare_config: str, queue: std.sync.Channel<vessel.deploy.JobWork>, backups: std.sync.Channel<vessel.deploy.JobWork>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
     let stop: bool = false
     while !stop {
         let accepted: Result<std.os.Fd, std.sys.IoError> = try {
@@ -226,7 +250,7 @@ priv fn accept_loop(listener: std.os.Fd, state_dir: str, provider: str, cloudfla
         }
         match accepted {
             Result.Ok(fd) => {
-                vessel.daemon.handle_conn(fd, state_dir.clone(), provider.clone(), cloudflare_config.clone(), { work => let _ = queue.try_send(work.clone()) })
+                vessel.daemon.handle_conn(fd, state_dir.clone(), provider.clone(), cloudflare_config.clone(), { work => let _ = if vessel.backup.owns(work.kind.clone()) { backups.try_send(work.clone()) } else { queue.try_send(work.clone()) } })
                 std.sys.Net.close_quiet(move fd)
             }
             Result.Err(_) => (),
@@ -264,11 +288,22 @@ pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, clou
     }
     let queue: std.sync.Channel<vessel.deploy.JobWork> = std.sync.Channel.new<vessel.deploy.JobWork>(0u64)
     defer queue.release()
+    // A dump can take hours; it must not hold up a deploy.
+    let backups: std.sync.Channel<vessel.deploy.JobWork> = std.sync.Channel.new<vessel.deploy.JobWork>(0u64)
+    defer backups.release()
+    let stopping: std.sync.Channel<bool> = std.sync.Channel.new<bool>(0u64)
+    defer stopping.release()
     scope {
         let worker = fork { vessel.daemon.work_loop(db_path.clone(), queue, base.clone()) }
-        vessel.daemon.accept_loop(listener, state_dir, provider, cloudflare_config, queue)
+        let keeper = fork { vessel.daemon.work_loop(db_path.clone(), backups, base.clone()) }
+        let clock = fork { vessel.daemon.schedule_loop(db_path.clone(), backups, stopping) }
+        vessel.daemon.accept_loop(listener, state_dir, provider, cloudflare_config, queue, backups)
+        stopping.close()
+        clock.join_ok()
         queue.close()
+        backups.close()
         worker.join_ok()
+        keeper.join_ok()
     }
     std.sys.Net.close_quiet(move listener)
     0u8

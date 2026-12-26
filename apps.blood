@@ -190,6 +190,7 @@ priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.W
                 ],
                 secrets: ["POSTGRES_PASSWORD"],
                 exposure: "internal",
+                database: "postgres",
             },
             vessel.model.WorkloadSpec {
                 name: "umami",

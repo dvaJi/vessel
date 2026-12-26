@@ -1,0 +1,288 @@
+// Tests for vessel.db and vessel.backup: creating databases, what guards their data, and the order of a
+// backup and a restore. Docker is a stand-in here; scripts/e2e-databases.py uses real servers.
+namespace vessel.tests.db;
+
+const HEX: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+const OTHER_APP: str = "ghcr.io/owner/api@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+const SNAP: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn inventory() -> vessel.model.Inventory {
+    vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net" }] }
+}
+
+/// Moves every letter one place, so that a stored value never contains the plain one.
+priv fn shift(s: str, by: i32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte((s.byte(i).to_i32() + by).to_u8()) }
+    out.to_str() ?? ""
+}
+
+/// Records each command with its environment. One that contains `broken` fails.
+priv fn fake(mut calls: Vec<str>, broken: str, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    let line: str = ""
+    for a in spec.argv { line = "${line}${a} " }
+    calls.push(line.clone())
+    if broken.len() > 0u64 && line.contains(broken.clone()) { return vessel.exec.RunResult { exit_code: 1i64, stderr: "it broke\n", timed_out: broken == "pg_dump" } }
+    let out: str = ""
+    if line.starts_with("age-keygen -o") { let _ = try { std.sys.write_text(spec.argv[2].clone(), "key")?; true } catch { _ => false } }
+    if line.starts_with("age-keygen -y") { out = "age1test\n" }
+    if line.starts_with("age -r") { out = "-----BEGIN AGE TEST\n${shift(spec.stdin.clone(), 1i32)}" }
+    if line.starts_with("age -d") { out = shift(spec.stdin.replace("-----BEGIN AGE TEST\n", ""), -1i32) }
+    if line.starts_with("od ") { for i in 0u64..32u64 { out = "${out} ${vessel.settings.slice(HEX, i * 2u64, i * 2u64 + 2u64)}" } }
+    if line.contains(" backup /work/dump") { out = "{\"message_type\":\"summary\",\"snapshot_id\":\"${SNAP}\"}\n" }
+    if line.contains(" snapshots ") {
+        out = "[{\"id\":\"${SNAP}\",\"hostname\":\"hel-1\",\"tags\":[\"project=shop\",\"environment=production\",\"database=pg\",\"engine=postgres\",\"db=app\",\"kind=manual\",\"at=7\"],\"summary\":{\"total_bytes_processed\":42}},{\"id\":\"bb\",\"tags\":[\"someone-else\"]}]"
+    }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+priv fn request(kind: str, name: str) -> vessel.db.CreateRequest {
+    vessel.db.CreateRequest { kind: kind.clone(), name: name.clone(), server: "hel-1", project: "shop", inventory: inventory() }
+}
+
+priv fn create(kind: str, name: str, mut calls: Vec<str>, broken: str) -> vessel.store.JobRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let (prepared, _) = vessel.db.prepare_create(request(kind, name), "ann", "administrator", "/state", { spec => fake(mut calls, broken.clone(), spec) })?
+    match prepared.work.clone() { Option.Some(work) => vessel.deploy.execute(work, { spec => fake(mut calls, broken.clone(), spec) })?, Option.None => () }
+    vessel.deploy.require_job(prepared.job.id)?
+}
+
+priv fn add_target(mut calls: Vec<str>, broken: str) -> vessel.store.JobRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let req = vessel.backup.TargetRequest { server: "hel-1", name: "r2", kind: "r2", account: "0123456789abcdef0123456789abcdef", bucket: "backups", access_key: "KEYID-visible-never", secret_key: "SECRET-visible-never" }
+    let (work, made) = vessel.backup.prepare_target(req, "ann", "administrator", "/state", { spec => fake(mut calls, broken.clone(), spec) })?
+    assert made.password == HEX
+    vessel.deploy.execute(work, { spec => fake(mut calls, broken.clone(), spec) })?
+    vessel.deploy.require_job(made.job.id)?
+}
+
+priv fn code(outcome: Result<bool, vessel.err.VError>) -> str {
+    match outcome { Result.Ok(_) => "ok", Result.Err(e) => { let d = vessel.err.detail(e.clone()); "${d.code}: ${d.message}" } }
+}
+
+priv fn deploy(name: str, image: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    code(try { let _ = vessel.deploy.prepare_deploy(vessel.deploy.DeployRequest { server: "hel-1", project: "shop", workload: name.clone(), image: image.clone() }, "ann", "administrator", "/state")?; Result.Ok(true) } catch { e => Result.Err(e) })
+}
+
+priv fn index_of(calls: Vec<str>, what: str) -> u64 {
+    for i in 0..calls.len() { if calls[i].contains(what.clone()) { return i } }
+    1_000_000u64
+}
+
+priv fn restore(skip: bool) -> vessel.backup.RestoreRequest {
+    vessel.backup.RestoreRequest { server: "hel-1", project: "shop", workload: "pg", snapshot: "aaaaaaaa", skip_safety: skip }
+}
+
+test "a database image is compared by name and by the part of the version that owns the data" {
+    assert vessel.db.repository("docker.io/library/postgres:18.7@sha256:0") == "postgres"
+    assert vessel.db.repository("postgres") == "postgres"
+    assert vessel.db.repository("ghcr.io:443/a/library:1") == "ghcr.io:443/a/library"
+    assert vessel.db.series("postgres", "postgres:18.7-alpine@sha256:0") == "18"
+    assert vessel.db.series("postgres", "pgvector/pgvector:0.8.1-pg17") == "17"
+    assert vessel.db.series("mysql", "mysql:8.4.13") == "8.4"
+    assert vessel.db.series("mongodb", "mongo:8") == ""
+    assert vessel.db.series("valkey", "valkey/valkey:latest") == ""
+    assert vessel.db.series("postgres", "localhost:5000/postgres@sha256:0") == ""
+}
+
+test "an address keeps every character of a password" {
+    let w = vessel.db.template("mongodb", "docs", "")
+    assert vessel.db.url(w, "a/b@c:d%ü") == "mongodb://app:a%2Fb%40c%3Ad%25%C3%BC@docs:27017/app?authSource=admin"
+    assert vessel.db.url(vessel.db.template("valkey", "cache", ""), "x") == "redis://default:x@cache:6379/0"
+}
+
+test "a manifest says what is wrong with a database" {
+    let w = vessel.db.template("postgres", "pg", "")
+    assert vessel.db.spec_issues(w.clone()).len() == 0u64
+    for kind in ["mysql", "mongodb", "valkey"] { assert vessel.db.spec_issues(vessel.db.template(kind.clone(), "x", "")).len() == 0u64 }
+    w.volume = ""
+    w.replicas = 2u64
+    w.name = "p_g"
+    w.image = "postgres@sha256:0"
+    assert vessel.db.spec_issues(w).len() == 4u64
+}
+
+test "creating a database survives a failure and keeps the password" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        assert create("postgres", "pg", mut calls, "up -d")?.state == "failed"
+        let first = vessel.store.list_settings("hel-1", "shop", "production")?
+        assert first.len() == 1u64 && first[0].workload == "pg" && first[0].secret == 1i64 && !first[0].value.contains(HEX)
+        assert create("postgres", "pg", mut calls, "")?.state == "done"
+        assert vessel.store.list_settings("hel-1", "shop", "production")?[0].value == first[0].value
+        assert index_of(calls.clone(), "pg_isready") < 1_000_000u64
+        for c in calls { assert !c.contains(HEX) }
+        assert code(try { let _ = create("postgres", "pg", mut calls, "")?; Result.Ok(true) } catch { e => Result.Err(e) }).starts_with("conflict: the database 'pg' runs already")
+        assert code(try { let _ = create("mysql", "pg", mut calls, "")?; Result.Ok(true) } catch { e => Result.Err(e) }).starts_with("conflict: 'pg' exists already")
+        assert vessel.db.list(vessel.db.ListRequest {}, "observer")?.databases.len() == 1u64
+        assert code(try { let _ = vessel.db.prepare_create(request("postgres", "p2"), "bot", "deployment_agent", "/state", { spec => fake(mut calls, "", spec) })?; Result.Ok(true) } catch { e => Result.Err(e) }).starts_with("forbidden")
+    }
+}
+
+test "a database keeps its version, its image family and its password" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        assert create("postgres", "pg", mut calls, "")?.state == "done"
+        assert deploy("pg", "postgres:18.8-alpine@sha256:0") == "ok"
+        assert deploy("pg", "postgres:19.0-alpine@sha256:0").starts_with("conflict: 'pg' has the data of version 18")
+        assert deploy("pg", "postgres:18.8@sha256:0").contains("sort text differently")
+        assert deploy("pg", "timescale/postgres:18.8-alpine@sha256:0").contains("another image")
+        assert deploy("pg", "postgres@sha256:0").starts_with("bad_request")
+        for workload in ["pg", ""] {
+            let set = vessel.settings.SetRequest { server: "hel-1", project: "shop", workload: workload.clone(), secret: true, values: [vessel.settings.NamedValue { name: "POSTGRES_PASSWORD", value: "changed" }] }
+            let got: str = code(try { let _ = vessel.settings.set(set, "ann", "administrator", "/state", { spec => fake(mut calls, "", spec) })?; Result.Ok(true) } catch { e => Result.Err(e) })
+            // For the whole environment it is another setting, which the database's own one hides.
+            assert got.starts_with(if workload.len() > 0u64 { "conflict: 'POSTGRES_PASSWORD' is the password" } else { "ok" })
+        }
+        let unset = vessel.settings.UnsetRequest { server: "hel-1", project: "shop", workload: "pg", names: ["POSTGRES_PASSWORD"] }
+        assert code(try { let _ = vessel.settings.unset(unset, "ann", "administrator")?; Result.Ok(true) } catch { e => Result.Err(e) }).contains("is the password of the database")
+    }
+}
+
+test "connecting gives the address to one app and does not overwrite" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        let _ = create("postgres", "pg", mut calls, "")?
+        let m = vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: [vessel.model.WorkloadSpec { name: "api", image: OTHER_APP }] }
+        let plan = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory: inventory() }, "ann", "administrator")?
+        let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: plan.plan_id }, "ann", "administrator", { op => vessel.edge.memory_provider(op) })?
+        let req = vessel.db.ConnectRequest { server: "hel-1", project: "shop", database: "pg", workload: "api" }
+        let _ = vessel.db.connect(req.clone(), "ann", "administrator", "/state", { spec => fake(mut calls, "", spec) })?
+        let sealed: str = ""
+        for s in vessel.store.list_settings("hel-1", "shop", "production")? { if s.workload == "api" { sealed = s.value.clone() } }
+        assert shift(sealed.replace("-----BEGIN AGE TEST\n", ""), -1i32) == "postgresql://app:${HEX}@pg:5432/app"
+        for c in calls { assert !c.contains(HEX) }
+        req.replace = true
+        let _ = vessel.db.connect(req.clone(), "ann", "administrator", "/state", { spec => fake(mut calls, "", spec) })?
+        req.replace = false
+        assert code(try { let _ = vessel.db.connect(req, "ann", "administrator", "/state", { spec => fake(mut calls, "", spec) })?; Result.Ok(true) } catch { e => Result.Err(e) }).contains("has 'DATABASE_URL' already")
+    }
+}
+
+test "a schedule names the next hour in UTC" {
+    let hour: i64 = 3_600_000_000_000i64
+    // Thursday, 1 January 1970, 05:30.
+    let now: i64 = hour * 5i64 + hour / 2i64
+    assert vessel.backup.next_after(now, "daily", 6i64, 0i64) == hour * 6i64
+    assert vessel.backup.next_after(now, "daily", 5i64, 0i64) == hour * 29i64
+    assert vessel.backup.next_after(hour * 5i64, "daily", 5i64, 0i64) == hour * 29i64
+    assert vessel.backup.next_after(now, "6h", 1i64, 0i64) == hour * 7i64
+    assert vessel.backup.next_after(now, "weekly", 5i64, 4i64) == hour * (24i64 * 7i64 + 5i64)
+    assert vessel.backup.next_after(now, "weekly", 0i64, 0i64) == hour * 72i64
+}
+
+test "the reason of a failure is one readable line" {
+    let res = vessel.exec.RunResult { timed_out: true, stderr: "Stat(<config/>) returned error, retrying after 1.4s: Stat: The key is wrong.\nsignal terminated received, cleaning up \nFatal: unable to open config file: context canceled\ns3:http://x/y\n" }
+    assert vessel.backup.reason(res) == "no success in time: Stat: The key is wrong."
+    assert vessel.backup.reason(vessel.exec.RunResult { exit_code: 3i64 }) == "exit code 3"
+}
+
+test "a target is checked, stored encrypted, and removed only when nothing uses it" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        assert add_target(mut calls, "")?.state == "done"
+        let row = vessel.backup.store.target("hel-1", "r2")?.get()?
+        assert row.state == "ready" && row.endpoint == "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com" && row.path == "vessel/hel-1" && row.r#region == "auto"
+        for v in [row.access_key.clone(), row.secret_key.clone(), row.password.clone()] { assert v.starts_with("-----BEGIN AGE") && !v.contains("visible-never") && !v.contains(HEX) }
+        for c in calls { assert !c.contains("visible-never") && !c.contains(HEX) }
+        for e in vessel.store.list_events()? { assert !std.json.encode(e).contains("visible-never") }
+        // What was in the repository is known now, also from an earlier server.
+        assert vessel.backup.list(vessel.backup.ListRequest {}, "observer")?.backups.len() == 1u64
+        let _ = create("postgres", "pg", mut calls, "")?
+        let plan = vessel.backup.PlanRequest { server: "hel-1", project: "shop", workload: "pg" }
+        assert vessel.backup.set_plan(plan, "ann", "administrator")?.plans.len() == 1u64
+        assert code(try { let _ = vessel.backup.remove_target(vessel.backup.TargetName { server: "hel-1", name: "r2" }, "ann", "administrator")?; Result.Ok(true) } catch { e => Result.Err(e) }).contains("change its schedule first")
+    }
+}
+
+test "a backup leaves nothing behind, also when it takes too long" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        let _ = create("postgres", "pg", mut calls, "")?
+        let _ = add_target(mut calls, "")?
+        for broken in ["", "pg_dump", " backup /work/dump"] {
+            let seen: Vec<str> = []
+            let (work, _) = vessel.backup.prepare(vessel.backup.RunRequest { server: "hel-1", project: "shop", workload: "pg" }, "manual", "ann", "administrator")?
+            vessel.deploy.execute(work.clone(), { spec => fake(mut seen, broken.clone(), spec) })?
+            let job = vessel.deploy.require_job(work.job_id)?
+            assert job.state == (if broken.len() == 0u64 { "done" } else { "failed" })
+            assert job.result.contains(SNAP) == (broken.len() == 0u64)
+            assert index_of(seen.clone(), "docker volume rm -f vessel-job-") < 1_000_000u64
+            if broken.len() > 0u64 { assert index_of(seen.clone(), "docker rm -f vessel-job-") < 1_000_000u64 }
+            for c in seen { assert !c.contains(HEX) && !c.contains("visible-never") }
+            assert vessel.store.get_placement("hel-1", "shop", "production", "pg")?.get()?.status == "deployed"
+        }
+    }
+}
+
+test "a restore backs up the present data first and changes nothing when that fails" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        let _ = create("postgres", "pg", mut calls, "")?
+        let _ = add_target(mut calls, "")?
+        let seen: Vec<str> = []
+        let (work, _) = vessel.backup.prepare_restore(restore(false), "ann", "administrator")?
+        // Nothing else may touch the database until it has ended.
+        assert deploy("pg", vessel.db.POSTGRES_IMAGE).starts_with("conflict: a backup is being restored")
+        vessel.deploy.execute(work.clone(), { spec => fake(mut seen, "", spec) })?
+        assert vessel.deploy.require_job(work.job_id)?.state == "done"
+        assert index_of(seen.clone(), "kind=safety") < index_of(seen.clone(), ":/work --target /work") && index_of(seen.clone(), ":/work --target /work") < index_of(seen.clone(), "pg_restore -d")
+        let (second, _) = vessel.backup.prepare_restore(restore(false), "ann", "administrator")?
+        let less: Vec<str> = []
+        vessel.deploy.execute(second.clone(), { spec => fake(mut less, "pg_dump", spec) })?
+        let job = vessel.deploy.require_job(second.job_id)?
+        assert job.state == "failed" && job.result.contains("nothing was changed") && index_of(less.clone(), "pg_restore -d") == 1_000_000u64
+        // A load that fails gives the database back.
+        let (third, _) = vessel.backup.prepare_restore(restore(true), "ann", "administrator")?
+        let healed: Vec<str> = []
+        vessel.deploy.execute(third.clone(), { spec => fake(mut healed, "pg_restore -d", spec) })?
+        assert vessel.deploy.require_job(third.job_id)?.result.contains("keeps the data from before")
+        assert healed[index_of(healed.clone(), "-heal ")].contains("ALLOW_CONNECTIONS true")
+    }
+}
+
+test "scheduled backups run when due, once for all that were missed" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        let _ = create("postgres", "pg", mut calls, "")?
+        let _ = add_target(mut calls, "")?
+        let _ = vessel.backup.set_plan(vessel.backup.PlanRequest { server: "hel-1", project: "shop", workload: "pg", keep_daily: 3i64 }, "ann", "administrator")?
+        let got: Vec<vessel.deploy.JobWork> = []
+        vessel.backup.tick({ w => got.push(w.clone()) })?
+        assert got.len() == 0u64
+        std.sys.Clock.sleep(std.time.millis(5i64 * 24i64 * 3_600_000i64))
+        vessel.backup.tick({ w => got.push(w.clone()) })?
+        vessel.backup.tick({ w => got.push(w.clone()) })?
+        assert got.len() == 1u64 && got[0].principal == vessel.backup.SCHEDULER
+        let seen: Vec<str> = []
+        vessel.deploy.execute(got[0].clone(), { spec => fake(mut seen, "", spec) })?
+        assert seen[index_of(seen.clone(), "kind=scheduled --keep-daily 3")].contains("--host hel-1 --group-by  --retry-lock")
+        assert seen[index_of(seen.clone(), "kind=safety --keep-within")].contains("--prune")
+        vessel.backup.tick({ w => got.push(w.clone()) })?
+        assert got.len() == 1u64
+    }
+}
+
+test "a restart of the daemon ends backups and frees a database that was being restored" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let calls: Vec<str> = []
+        let _ = create("postgres", "pg", mut calls, "")?
+        let _ = add_target(mut calls, "")?
+        for heals in [true, false] {
+            let (work, _) = vessel.backup.prepare_restore(restore(false), "ann", "administrator")?
+            vessel.store.set_job_progress(work.job_id, "running", "load", std.json.encode(vessel.deploy.JobResult { release: work.release, image: work.image.clone(), snapshot: SNAP }), "", vessel.store.now_ns())?
+            let seen: Vec<str> = []
+            assert vessel.deploy.recover_interrupted({ spec => fake(mut seen, if heals { "" } else { "ALLOW_CONNECTIONS" }, spec) })? == 1u64
+            assert index_of(seen.clone(), "label=vessel.job=") < index_of(seen.clone(), "ALLOW_CONNECTIONS true")
+            let job = vessel.deploy.require_job(work.job_id)?
+            assert job.state == "failed" && job.result.contains("restore ${vessel.deploy.clip(SNAP, 12u64)}") == !heals
+            assert vessel.store.get_placement("hel-1", "shop", "production", "pg")?.get()?.status == (if heals { "deployed" } else { "interrupted" })
+        }
+    }
+}

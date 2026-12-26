@@ -29,6 +29,8 @@ pub struct JobResult {
     pub release: i64 = 0,
     pub image: str = "",
     pub error: str = "",
+    /// Backup that this job made; for a restore the one it took first, as the way back.
+    pub snapshot: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -61,6 +63,8 @@ pub struct JobWork {
     pub image: str,
     pub principal: str,
     pub role: str,
+    /// JSON with what only this kind of job needs. Never a secret.
+    pub detail: str = "",
 }
 
 /// Outcome of preparing a job. `work` is None when an idempotency key matched an earlier job.
@@ -209,6 +213,12 @@ priv fn settle(compose_path: str, service: str, run: (vessel.exec.RunSpec) -> ve
 /// Checks a release that was just started. Returns (what is wrong or "", line for the job output).
 priv fn check_started(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Clock } {
     let beside: bool = rel.listen_port > 0i64
+    if spec.database.len() > 0u64 {
+        return match vessel.deploy.wait_up(vessel.db.ping(rel.compose_path.clone(), spec.clone()), vessel.deploy.READINESS_ATTEMPTS, vessel.db.START_SECONDS, run) {
+            Option.Some(retries) => ("", "database answers: ok after ${retries} retries\n"),
+            Option.None => ("the database did not answer within ${vessel.db.START_SECONDS} seconds", ""),
+        }
+    }
     let port: u64 = if rel.upstream_port > 0i64 { rel.upstream_port.to_u64() } else if vessel.compose.is_exposed(spec.clone()) { vessel.compose.host_port(spec.clone()) } else { 0u64 }
     let attempts: u64 = if beside { vessel.deploy.BESIDE_ATTEMPTS } else { vessel.deploy.READINESS_ATTEMPTS }
     if spec.readiness.len() > 0u64 && port > 0u64 {
@@ -330,6 +340,7 @@ pub fn prepare_deploy(req: vessel.deploy.DeployRequest, principal: str, role: st
         Option.None => fail vessel.err.VError.NotFound { what: "placement for '${req.workload}' on '${req.server}'" },
     }
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
+    vessel.db.require_deployable(spec.clone(), placement.clone(), req.image.clone())?
 
     let payload_hash: str = vessel.deploy.deployment_payload_hash(req.clone(), project.clone())
     let key: str = req.idempotency_key.clone()
@@ -685,6 +696,7 @@ pub fn prepare_rollback(req: vessel.deploy.RollbackRequest, principal: str, role
         fail vessel.err.VError.Conflict { message: "release ${req.to_release} is already active" }
     }
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(req.server.clone(), project.clone(), req.environment.clone(), req.workload.clone())?
+    vessel.db.require_deployable(spec.clone(), placement.clone(), target.image.clone())?
     let steps: Vec<vessel.deploy.RollbackPlanStep> = [
         vessel.deploy.RollbackPlanStep { step: "compose-up", detail: "activate release ${req.to_release}: ${target.compose_path}" },
         vessel.deploy.RollbackPlanStep { step: "readiness", detail: if spec.readiness.len() > 0u64 { "probe ${spec.readiness}" } else { "check that the container stays up" } },
@@ -777,6 +789,10 @@ priv fn execute_restart(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) 
 /// Runs a prepared job to its end. A failure outside the pipeline (storage, missing rows) ends the
 /// job as `failed` too, so it never stays `running`.
 pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if vessel.backup.owns(work.kind.clone()) {
+        vessel.backup.execute(work, run)?
+        return
+    }
     let outcome: Result<(), vessel.err.VError> = try {
         if work.kind == "rollback" {
             vessel.deploy.execute_rollback(work.clone(), run)?
@@ -905,9 +921,14 @@ priv fn sweep_idle(rel: vessel.store.ReleaseRow, owner: str, run: (vessel.exec.R
 /// next deploy or rollback succeeds. Local CLI jobs are left alone; one may be running right now.
 pub fn recover_interrupted(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     vessel.store.drop_lease(vessel.proxy.LEASE_KEY.clone(), "daemon-*")?
+    vessel.backup.sweep(run)?
     let jobs: Vec<vessel.store.JobRow> = vessel.store.list_unfinished_jobs(vessel.deploy.LOCAL_PRINCIPAL.clone())?
     let count: u64 = jobs.len()
     for job in jobs {
+        if vessel.backup.owns(job.kind.clone()) {
+            vessel.backup.recover(job, run)?
+            continue
+        }
         let known: vessel.deploy.JobResult = match vessel.model.decode_json<vessel.deploy.JobResult>(job.result.clone()) {
             Result.Ok(v) => v,
             Result.Err(_) => vessel.deploy.JobResult {},

@@ -168,7 +168,7 @@ priv fn age_failed(what: str, res: vessel.exec.RunResult) -> vessel.err.VError {
 
 /// The public half of this server's key. The first secret creates the key, and returns its path too. So does
 /// a retry after a crash in between: the user has not heard of the key yet.
-priv fn recipient(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+pub fn recipient(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
     let known: str = vessel.store.get_meta(vessel.settings.RECIPIENT.clone())?
     let path: str = if known.len() > 0u64 { vessel.store.get_meta(vessel.settings.KEY_PATH.clone())? } else { "${state_dir}/keys/age.key" }
     let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
@@ -192,7 +192,7 @@ priv fn recipient(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunR
     (public, path)
 }
 
-priv fn encrypt(to: str, value: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+pub fn encrypt(to: str, value: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
     let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["age", "-r", to.clone(), "-a"], stdin: value.clone(), timeout_ns: 15_000_000_000u64 })
     if !res.ok || !res.stdout.starts_with("-----BEGIN AGE") { fail vessel.settings.age_failed("age", res) }
     res.stdout.clone()
@@ -261,6 +261,7 @@ pub fn set(req: vessel.settings.SetRequest, principal: str, role: str, state_dir
             Option.None => (),
         }
     }
+    vessel.db.require_free_names(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), seen.clone(), rows.clone())?
     let new_key: str = ""
     let to: str = ""
     if req.secret {
@@ -302,6 +303,7 @@ pub fn unset(req: vessel.settings.UnsetRequest, principal: str, role: str) -> ve
     vessel.settings.require_place(req.server.clone(), req.project.clone(), req.environment.clone(), "")?
     if req.names.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "nothing to unset" } }
     let rows: Vec<vessel.store.SettingRow> = vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())?
+    vessel.db.require_free_names(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), req.names.clone(), rows.clone())?
     let at: i64 = vessel.store.now_ns()
     let next: Vec<vessel.store.SettingRow> = []
     for name in req.names.clone() {
