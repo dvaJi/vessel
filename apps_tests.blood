@@ -38,6 +38,14 @@ test "every app gives a valid manifest with pinned images on both architectures"
     }
 }
 
+test "every app that keeps its data in SQLite can be backed up" {
+    for a in vessel.apps.catalog() {
+        let kinds: Vec<str> = []
+        for w in vessel.apps.create(request(a.name.clone()))?.manifest.workloads.clone() { if w.volume.len() > 0u64 { kinds.push(vessel.db.engine(w.clone())) } }
+        assert kinds == [if a.name == "umami" { "postgres" } else { "sqlite" }]
+    }
+}
+
 test "apps do not share a host port" {
     let ports: Vec<u64> = []
     for a in vessel.apps.catalog() {

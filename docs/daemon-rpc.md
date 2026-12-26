@@ -113,7 +113,7 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
 | `app.logs` | `AppQuery` with `lines=200` | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
 | `app.restart` | `RestartRequest {server, project, environment="production", workload, idempotency_key=""}` | `JobRow` | same as `app.logs`; a job like `deploy` |
-| `db.list` | `{server=""}` | `{"databases":[{server, project, environment, workload, kind, image, active_release, status}...]}` | observer+ |
+| `db.list` | `{server=""}` | `{"databases":[{server, project, environment, workload, kind, image, active_release, status}...]}`; `kind` is `sqlite` for an app with a SQLite file | observer+ |
 | `db.create` | `{kind, name, server, project, environment="production", memory="", inventory}` | `{job, new_key}` | administrator; a job like `deploy` |
 | `db.connect` | `{server, project, environment="production", database, workload, name="DATABASE_URL", replace=false}` | `ChangeResult` | deployment_agent (non-production), administrator; the address is not in the reply |
 | `backup.targets` | `{server=""}` | `{"targets":[{server, name, kind, endpoint, region, bucket, path, state, error}...]}` | observer+; `state` is `setup`, `ready` or `failed` |

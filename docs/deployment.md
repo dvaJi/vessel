@@ -56,12 +56,12 @@ Two workflows live in `.github/workflows/`:
 
 ### `ci.yml` — pull requests, `master` and every night
 
-- **When:** on pull requests, on pushes to `master`, every night and by hand. The nightly run and one started by hand (`gh workflow run ci.yml --ref BRANCH`) do the full set, with the ready-made apps and all four kinds of database. A branch without a pull request does not run by itself. A new push to a pull request cancels the run of the push before.
+- **When:** on pull requests, on pushes to `master`, every night and by hand. The nightly run and one started by hand (`gh workflow run ci.yml --ref BRANCH`) do the full set, with the ready-made apps and all kinds of database. A branch without a pull request does not run by itself. A new push to a pull request cancels the run of the push before.
 - **`check`**: installs Clang and Blood 0.0.23 (`.github/actions/setup-blood`, shared with the release), relocks and fetches packages for Linux, runs `blood check`, `blood lint`, `blood test`.
 - **`build`** (beside `check`): builds `vessel.main`, smoke-runs `vessel help` and keeps the binary for the jobs below.
 - **`integration`** (needs `build`): runs `scripts/e2e-linux.sh` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), `scripts/e2e-relay.py`, `scripts/e2e-settings.sh`, `scripts/e2e-sshd.sh` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user), `scripts/e2e-panel.py` and `scripts/e2e-builds.py app`, one after another.
 - **`gapless`** (needs `build`): runs `scripts/e2e-gapless.sh` on a runner of its own, because it restarts Docker and measures gaps.
-- **`databases`** (needs `build`): runs `scripts/e2e-databases.py`, split into `restores` and `crashes`; Postgres and MySQL always, MongoDB and Valkey only in the full set.
+- **`databases`** (needs `build`): runs `scripts/e2e-databases.py`, split into `restores` and `crashes`; SQLite always, the four database servers only in the full set.
 - **`apps`** (needs `build`, only in the full set): runs `scripts/e2e-apps.sh`.
 - **`builds`** (needs `build`): runs `scripts/e2e-builds.py` (`dockerfile`, `interrupted`, `railpack`) for apps of this repository, built from the real GitHub with real Docker, and `preview`, which gives the pull request itself a [preview](previews.md).
 - **`docker`** (waits for nothing): builds the Dockerfile with Buildx (`load: true`, no push) and smoke-runs `vessel help` inside the image. It reads the GHA cache; only pushes to `master` save it.
@@ -222,7 +222,7 @@ and runs the fixed argv `sops --decrypt --output <dest> <source>` (no shell) onc
 
 ### Restic backups and restore drill
 
-For databases, use the [built-in backups](databases.md). This runbook is for Vessel's own state and the volumes of other apps. A copy of a running database's volume may not be readable.
+For databases and SQLite files of apps, use the [built-in backups](databases.md). This runbook is for Vessel's own state and the volumes of other apps. A copy of a running database's volume may not be readable.
 
 Back up on the host (in production use an off-host repository; a local repository is shown for the drill):
 

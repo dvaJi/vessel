@@ -160,11 +160,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `restores` and `crashes` together check all that a run without a part checks. Postgres and MySQL stand
-        # for the two ways a restore can end when it dies: the old data stays, or the safety backup is needed.
+        # `restores` and `crashes` together check all that a run without a part checks. SQLite goes through the
+        # same jobs, bucket and schedule without a database server, so it stands for all of them until the night.
         test: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-          && '["postgres restores", "postgres crashes", "mysql restores", "mysql crashes", "mongodb restores", "mongodb crashes", "valkey restores", "valkey crashes"]'
-          || '["postgres restores", "postgres crashes", "mysql restores", "mysql crashes"]') }}
+          && '["sqlite restores", "sqlite crashes", "postgres restores", "postgres crashes", "mysql restores", "mysql crashes", "mongodb restores", "mongodb crashes", "valkey restores", "valkey crashes"]'
+          || '["sqlite restores", "sqlite crashes"]') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

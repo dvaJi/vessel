@@ -60,7 +60,7 @@ The files are readable for everyone (`0644`) inside a directory that only its ow
 
 Vessel does not look for new versions. A new Vessel release may pin newer ones, and you can deploy one yourself at any time:
 
-1. Read the app's release notes and back up its volume. Many apps change their database at the first start and cannot go back, so a rollback of the image alone may not work.
+1. Read the app's release notes and back up its data. Many apps change their database at the first start and cannot go back, so a rollback of the image alone may not work.
 2. Get the digest: `docker buildx imagetools inspect docker.io/grafana/grafana:NEW_VERSION`.
 3. `vessel deploy grafana --server hel-1 --project grafana --image docker.io/grafana/grafana:NEW_VERSION@sha256:...`
 
@@ -69,7 +69,8 @@ Do not move Umami's Postgres to another major version this way. That needs a dum
 ## Limits
 
 - Umami's Postgres can be [backed up to S3 or R2](databases.md#a-database-you-have-already) once Vessel has its password. An Umami set up with an older Vessel also needs the field `database`.
-- Volumes of the other apps are not backed up for you. See [the runbook](deployment.md#restic-backups-and-restore-drill).
+- The SQLite file of the other five can be [backed up](databases.md#an-app-that-uses-sqlite) too, with the name of the app. An app set up with an older Vessel first needs the field `sqlite`.
+- **Other files in their volumes are not in those backups:** n8n's encryption key (`config`), Forgejo's repositories, Vaultwarden's attachments and keys, plugins of Grafana. Without n8n's key the credentials in its database cannot be read. See [the runbook](deployment.md#restic-backups-and-restore-drill).
 - Forgejo has no SSH, because Vessel publishes HTTP on loopback only.
 - No email is set up. Add the app's own settings with `vessel vars set` and its passwords with `vessel secrets set`, then deploy again. See [Variables and secrets](deployment.md#variables-and-secrets).
-- `scripts/e2e-apps.sh` deploys all six with real Docker on x86-64, twice each, and checks that they work. It does not cover arm64 or Cloudflare.
+- `scripts/e2e-apps.sh` deploys all six with real Docker on x86-64, twice each, and checks that they work and where they keep their data. It does not cover arm64 or Cloudflare.

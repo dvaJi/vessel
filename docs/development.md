@@ -51,7 +51,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
 | `scripts/e2e-builds.py app\|dockerfile\|interrupted\|railpack\|preview` | `app`: a GitHub App against a stand-in (needs `age` and `openssl`). The others build `scripts/fixtures/build` from GitHub (also need Docker with Buildx, and `REPO`, `BRANCH`, `COMMIT`, `GITHUB_TOKEN`) |
-| `scripts/e2e-databases.py KIND [restores\|crashes]` | One kind of database with a real server, Restic and an S3 server (needs Docker and `age`). Without a part it runs both |
+| `scripts/e2e-databases.py KIND [restores\|crashes]` | One kind of database (`sqlite`, `postgres`, `mysql`, `mongodb`, `valkey`) with real containers, Restic and an S3 server (needs Docker and `age`). Without a part it runs both |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |
 | `README.md` | Landing page and quick start |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background proposal and evaluation |
@@ -64,7 +64,7 @@ Each Blood file starts with a one-line module comment; public entry points have 
 blood pkg lock && blood pkg fetch   # Linux: regenerate lock for this platform (see caveat below)
 blood check                         # typecheck & ownership
 blood lint                          # lint gate (blood-lint.json allows accepted rules)
-blood test                          # 160 tests; inner loop: blood test -k 'name'
+blood test                          # 165 tests; inner loop: blood test -k 'name'
 blood build vessel.main -o dist/vessel
 ```
 
@@ -118,7 +118,7 @@ Run `blood test` (45 tests, all passing on Windows x64 and Linux x86-64; Linux-o
 | `settings_tests.blood` (8) | `.env` parsing, levels, what reaches the Compose file and the start, no secret in lists/events/rows/output, rollback, failed deploy, missing key |
 | `build_tests.blood` (11) | which step of a build sees which secret, what is started, what is removed, following a branch, the GitHub connection |
 | `preview_tests.blood` (8) | what a preview gets and what not, forks and approval, limits, closing, trouble with GitHub or Cloudflare |
-| `db_tests.blood` (13) | creating, connecting and updating databases, buckets, schedules, backups, restores and what is left after a crash; no secret in argv or rows |
+| `db_tests.blood` (17) | creating, connecting and updating databases, buckets, schedules, backups, restores and what is left after a crash; no secret in argv or rows |
 | `secrets_tests.blood` (3) | unique secret task mapping + fixed `sops --decrypt --output` argv, sync/dry-run/missing-source/partial failure handling, source requirement |
 | `panel_tests.blood` (13) | sign-in, links, lockout, sessions, Cloudflare Access tokens (signed with OpenSSL), confirmation for production, host keys, ssh argv |
 | `runtime_tests.blood` (6) | live state, output without secrets, restart, role `panel` |

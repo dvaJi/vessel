@@ -11,7 +11,7 @@
 | Apps | see every app of every server, start a new one from an image, a [GitHub repository](builds.md) or a [template](apps.md) |
 | An app | build, deploy, roll back, restart, change variables and secrets, read its output |
 | An app's previews | set up [previews](previews.md) of pull requests, allow a commit of a fork, remove one, change their variables and secrets |
-| Databases | create a database, connect an app to it, set up a bucket, back up, schedule and [restore](databases.md) |
+| Databases | create a database, connect an app to it, set up a bucket, back up, schedule and [restore](databases.md), also apps that use SQLite |
 | Activity | follow builds, deploys, restarts, backups and restores |
 | Servers | add and check servers, connect them to GitHub, and the domains for new apps |
 | People | invite people, change what they may do, remove them |

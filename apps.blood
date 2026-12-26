@@ -151,6 +151,7 @@ priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.W
             readiness_timeout: 180u64,
             volume: "n8n-data",
             mount_path: "/home/node/.n8n",
+            sqlite: "database.sqlite",
             env: [
                 vessel.apps.setting("N8N_HOST", req.host.clone()),
                 vessel.apps.setting("N8N_EDITOR_BASE_URL", "${url}/"),
@@ -170,6 +171,7 @@ priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.W
             readiness_timeout: 180u64,
             volume: "uptime-kuma-data",
             mount_path: "/app/data",
+            sqlite: "kuma.db",
             env: [vessel.apps.setting("UPTIME_KUMA_DB_TYPE", "sqlite")],
             routes,
         }]
@@ -217,6 +219,7 @@ priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.W
             readiness_timeout: 180u64,
             volume: "grafana-data",
             mount_path: "/var/lib/grafana",
+            sqlite: "grafana.db",
             env: [
                 vessel.apps.setting("GF_SERVER_ROOT_URL", "${url}/"),
                 vessel.apps.setting("GF_SECURITY_COOKIE_SECURE", "true"),
@@ -236,6 +239,7 @@ priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.W
             readiness_timeout: 60u64,
             volume: "vaultwarden-data",
             mount_path: "/data",
+            sqlite: "db.sqlite3",
             env: [
                 vessel.apps.setting("DOMAIN", url.clone()),
                 vessel.apps.setting("SIGNUPS_ALLOWED", "false"),
@@ -255,6 +259,7 @@ priv fn workloads(req: vessel.apps.NewApp, host_port: u64) -> Vec<vessel.model.W
         readiness_timeout: 120u64,
         volume: "forgejo-data",
         mount_path: "/var/lib/gitea",
+        sqlite: "data/gitea.db",
         env: [
             vessel.apps.setting("FORGEJO__server__ROOT_URL", "${url}/"),
             vessel.apps.setting("FORGEJO__server__DISABLE_SSH", "true"),

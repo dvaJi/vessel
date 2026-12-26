@@ -109,6 +109,7 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 | `env` | no | `[]` | plain settings as `{"name": "LOG_LEVEL", "value": "info"}`; names `[A-Za-z_][A-Za-z0-9_]*`, each once. Values are stored in the control DB and the Compose file, so put secrets in `secrets` |
 | `command` | no | `[]` | list of arguments that replaces the image's command; its entrypoint stays |
 | `database` | no | `""` | `postgres`, `mysql`, `mongodb` or `valkey`: this workload is a [database](databases.md#a-database-you-have-already), which Vessel can back up. Needs a volume, one replica, no routes, no `_` in its name, and a version in the image's tag |
+| `sqlite` | no | `""` | path in the volume of the app's [SQLite file](databases.md#an-app-that-uses-sqlite), such as `app.db`, which Vessel can then back up. Letters, digits and `._-/`, no leading `/`. Needs a volume and one replica; not together with `database` |
 | `readiness_timeout` | no | `0` | seconds the app may take to answer `readiness`, up to 900; `0` keeps the default, about 5 s, or 30 s when the old release still serves |
 | `exposure` | no | `""` | optional; only `internal` (or empty) is valid for a workload without routes |
 | `routes` | no | `[]` | see below |

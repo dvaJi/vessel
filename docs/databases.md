@@ -2,7 +2,7 @@
 
 > **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
-Vessel creates PostgreSQL, MySQL, MongoDB and Valkey databases, backs them up to Amazon S3, Cloudflare R2 or another S3 service, and restores them. Everything here also works in the [panel](panel.md).
+Vessel creates PostgreSQL, MySQL, MongoDB and Valkey databases, backs them up to Amazon S3, Cloudflare R2 or another S3 service, and restores them. It does the same backups for [apps that use SQLite](#an-app-that-uses-sqlite). Everything here also works in the [panel](panel.md).
 
 | Kind | `KIND` | Version | Address that an app gets |
 |---|---|---|---|
@@ -44,6 +44,28 @@ v deploy api $AT --image ...            # the app gets it with its next deploy
 ### Update
 
 Deploy a newer image of the same series, for example PostgreSQL 18.7 to 18.8 or MySQL 8.4.13 to 8.4.14. The database is away for a moment. Vessel refuses another major version, another image, and a change between Alpine and Debian images, because the data would not fit. To move to a new major version, dump and load the data yourself.
+
+## An app that uses SQLite
+
+SQLite is not a server but a file in the volume of an app, so there is nothing to create or connect. Name the file in the app's [manifest](manifest.md#workload-fields), as a path **in the volume**:
+
+```json
+{ "name": "notes", "image": "...", "port": 8080, "volume": "notes-data", "mount_path": "/data", "sqlite": "app.db" }
+```
+
+This is `/data/app.db` for the app. Plan and apply; a new deploy is not needed. From then on `backup schedule`, `backup run` and `restore` take the name of the app. New manifests of the [ready-made apps](apps.md) that use SQLite have the field already.
+
+- **Only this file is backed up.** Uploads, keys and other files in the volume are not. See [the runbook](deployment.md#restic-backups-and-restore-drill) for them.
+- One file for each app. It must have one replica.
+- A backup copies the file with SQLite's own library while the app runs. An app in WAL mode keeps writing meanwhile; another one may wait for a moment.
+- A restore **stops the app**, puts the file in place in one step and starts the app again. File owner and permissions stay. If the daemon dies meanwhile, its next start brings the app back. If you ran `vessel restore` in a terminal and that was killed, start the app's container yourself with `docker start`.
+- The copy is made in a container with Python's official image, which the first backup downloads.
+
+### libSQL and Turso
+
+- **libSQL as a library, with a local file:** not tested. The field `sqlite` should work as long as the file stays readable for SQLite itself. libSQL's own additions, such as vector indexes, may not be.
+- **Turso Database** (the rewrite in Rust) is a library too, so there is no server to run. Not tested, and its experimental features can write files that SQLite cannot read.
+- **libSQL server** (`sqld`) is not a kind of database here. You can run its image as an ordinary app, without backups by Vessel. **Do not point `sqlite` at its data directory:** it keeps more than one file there.
 
 ## Set up a bucket
 
@@ -91,7 +113,7 @@ The [daemon](daemon-rpc.md) has to run for schedules, with the same `--db` that 
 
 A dump is first written to the server's disk, so there has to be room for it. A failed backup shows up as a failed job in the panel and in `v logs main-db --server hel-1 --project shop`. A scheduled backup that cannot even start, for example because its bucket is not connected, leaves no job, only a failed `backup` entry in the audit log (**Log** in the panel, or `v audit list`). Vessel does not send a message about either, so look at `v backup list` from time to time.
 
-**Not in these backups:** volumes of other apps, and Vessel's own database and key. Use the [runbook](deployment.md#restic-backups-and-restore-drill) for them.
+**Not in these backups:** volumes of other apps, the other files of an app that uses SQLite, and Vessel's own database and key. Use the [runbook](deployment.md#restic-backups-and-restore-drill) for them.
 
 ## Restore
 
@@ -99,7 +121,7 @@ A dump is first written to the server's disk, so there has to be room for it. A 
 v restore BACKUP_ID --into main-db $AT
 ```
 
-**This replaces what the database holds now.** Stop the apps that write to it, or accept that they fail for a moment. Any database of the same kind can take the backup, so you can try it in a new one first.
+**This replaces what the database holds now.** An app that uses SQLite is stopped and started for you. For the others, stop the apps that write to it, or accept that they fail for a moment. Any database of the same kind can take the backup, so you can try it in a new one first.
 
 1. Vessel backs up the present data. `--no-safety-backup` skips this, for a database that is too broken for it.
 2. It downloads the backup. If that fails, nothing has changed.
@@ -108,15 +130,16 @@ v restore BACKUP_ID --into main-db $AT
 | Kind | If loading stops half way |
 |---|---|
 | PostgreSQL, Valkey | the old data stays or comes back |
+| SQLite | the app starts again with all of the old data or all of the backup, never a mix |
 | MySQL, MongoDB | the data is incomplete and the app is marked `interrupted`. The error names the backup from step 1; restore that one, or repeat |
 
 For PostgreSQL, everything belongs to the database's own user afterwards. Rights of additional users have to be granted again.
 
 ### On a new server
 
-1. Create a database of the same kind there.
+1. Create a database of the same kind there. For SQLite, deploy the app.
 2. Add the bucket with the **old server's path and password**: `--path vessel/OLD_SERVER`, and the password as the second line of standard input. The old backups appear in the list.
-3. Restore. Connect the app and deploy it.
+3. Restore. Connect the app and deploy it; one that uses SQLite is ready.
 
 ```sh
 printf '%s\n%s\n' "$SECRET_KEY" "$PASSWORD" | v backup target add old --server hel-2 --path vessel/hel-1 --account ACCOUNT_ID --bucket shop-backups --access-key KEY_ID
@@ -151,4 +174,4 @@ Umami's own Postgres works this way. New `umami` manifests have the field alread
 - No deletion of databases from Vessel, no going back to a point in time between two backups, no replicas.
 - No upgrade to another major version.
 - Databases have no address outside the server's Docker network.
-- `scripts/e2e-databases.py` checks all four kinds every night (Postgres and MySQL on every pull request) with real database servers, Restic and rclone's S3 server on x86-64: restores that are killed half way, thinning out, and reading the backups from a second installation. It has not been run against Amazon S3 or R2 themselves, or on arm64.
+- `scripts/e2e-databases.py` checks SQLite on every pull request, and all kinds every night, with real databases, Restic and rclone's S3 server on x86-64: restores that are killed half way, thinning out, and reading the backups from a second installation. It has not been run against Amazon S3 or R2 themselves, or on arm64.

@@ -53,7 +53,7 @@
 | `backup list`, `backup target list` | Backups and schedules, or buckets | yes | observer+ |
 | `backup run`, `backup schedule` | Back up now, or regularly | yes | deployment_agent (non-prod), administrator |
 | `backup target add`, `remove` | Connect or forget a bucket | yes | administrator |
-| `restore` | Replace a database's data with a backup | yes | administrator |
+| `restore` | Replace the data of a database, or of an app that uses SQLite, with a backup | yes | administrator |
 | `secrets sync` | Decrypt unique manifest secrets via fixed-argv `sops --decrypt --output` | no | local only |
 | `audit list` | Export the audit event table as JSON | yes | administrator (`audit.list`) |
 | `rpc` | Stdin/stdout bridge to a daemon socket | no | daemon-enforced |

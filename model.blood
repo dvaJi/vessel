@@ -88,6 +88,8 @@ pub struct WorkloadSpec {
     /// Kind of database this workload is: postgres, mysql, mongodb or valkey. Vessel then waits until it
     /// answers, refuses images that cannot read its data, and can back it up.
     pub database: str = "",
+    /// SQLite file of this app, as a path in its volume. Vessel can then back it up and restore it.
+    pub sqlite: str = "",
     pub git: GitSource = GitSource {},
 }
 
@@ -449,6 +451,9 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
         }
         if w.database.len() > 0u64 {
             for issue in vessel.db.spec_issues(w.clone()) { issues.push("database '${wname}' ${issue}") }
+        }
+        if w.sqlite.len() > 0u64 {
+            for issue in vessel.db.sqlite_issues(w.clone()) { issues.push("workload '${wname}' ${issue}") }
         }
         if w.readiness_timeout > MAX_READINESS_TIMEOUT {
             issues.push("workload '${wname}' readiness_timeout must be at most ${MAX_READINESS_TIMEOUT} seconds")

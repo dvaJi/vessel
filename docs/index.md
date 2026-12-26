@@ -8,7 +8,7 @@ This directory is the documentation set for the Vessel functional MVP. Every doc
 | [CLI reference](cli.md) | Every command, flag, defaults, JSON response shapes, exit codes, idempotency and dry-run semantics | are driving `vessel` from a terminal, script or agent |
 | [Manifests and Compose](manifest.md) | Inventory and manifest JSON schemas, validation rules, generated Compose, secrets layout and hashing | are authoring `vessel-inventory.json` / `vessel.json` or debugging a validation error |
 | [Ready-made apps](apps.md) | n8n, Uptime Kuma, Umami, Grafana, Vaultwarden and Forgejo from built-in templates: setup, first sign-in, secrets, updates | want one of these apps running |
-| [Databases and backups](databases.md) | PostgreSQL, MySQL, MongoDB and Valkey: create, connect, back up to S3 or R2, restore | need a database, or backups of one |
+| [Databases and backups](databases.md) | PostgreSQL, MySQL, MongoDB and Valkey: create, connect, back up to S3 or R2, restore; the same backups for SQLite files | need a database, or backups of one |
 | [Builds from GitHub](builds.md) | Connect GitHub, build with a Dockerfile or Railpack, build every commit, secrets for builds, limits | want Vessel to build your app |
 | [Previews of pull requests](previews.md) | An address for each pull request, their variables, forks, clean-up | want to try a change before you merge it |
 | [Daemon and RPC](daemon-rpc.md) | Daemon socket lifecycle, peer-uid identity, principals, role matrix, protocol envelope, every RPC op, `vessel rpc` bridge and host wiring | are integrating an agent/CI client or running the daemon |

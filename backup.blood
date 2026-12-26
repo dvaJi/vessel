@@ -1,11 +1,14 @@
 // vessel.backup - encrypted database backups in S3 or R2, their schedule, and restoring them.
 //
-// A backup is a dump made by the database's own image, which Restic then encrypts, deduplicates and uploads.
+// A backup is a dump made by the database's own image, or for SQLite a copy made by its library. Restic then
+// encrypts, deduplicates and uploads it.
 // Both run in throw-away containers that share one volume, so a dump never passes through Vessel's memory.
 // The repository is the truth about which backups exist; the table `backups` is a copy for lists, and a new
 // server that gets the same bucket and password reads it back from there.
 namespace vessel.backup;
 
+/// Brings SQLite's own library, which the image of an app may not have.
+pub const SQLITE_IMAGE: str = "docker.io/library/python:3.14.11-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193"
 pub const RESTIC_IMAGE: str = "docker.io/restic/restic:0.20.0@sha256:93999df80d4ac6cb148e82d2ef1fe6a81996f17ff535e772723538211b31555a"
 /// Principal of scheduled backups. Reserved: `principal add` refuses it.
 pub const SCHEDULER: str = "scheduler"
@@ -134,6 +137,8 @@ struct Detail {
     snapshot: str = "",
     source_db: str = "",
     skip_safety: bool = false,
+    /// Of a restore: `recover` needs it even when the manifest has changed meanwhile.
+    engine: str = "",
 }
 
 @derive(std.Json, std.Eq)
@@ -297,7 +302,7 @@ pub fn next_after(now: i64, every: str, hour: i64, weekday: i64) -> i64 {
 
 pub fn set_plan(req: vessel.backup.PlanRequest, principal: str, role: str) -> vessel.backup.BackupList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     vessel.backup.require(role.clone(), "backup.plan", req.environment.clone())?
-    let w: vessel.model.WorkloadSpec = vessel.db.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
+    let w: vessel.model.WorkloadSpec = vessel.backup.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
     let place: str = vessel.deploy.job_target(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())
     let now: i64 = vessel.store.now_ns()
     let detail: str = "off"
@@ -309,8 +314,7 @@ pub fn set_plan(req: vessel.backup.PlanRequest, principal: str, role: str) -> ve
         for n in [req.keep_daily, req.keep_weekly, req.keep_monthly] { if n < 0i64 || n > 1000i64 { fail vessel.err.VError.BadRequest { message: "keep 0..1000 daily, weekly and monthly backups" } } }
         if req.keep_daily == 0i64 { fail vessel.err.VError.BadRequest { message: "keep at least one daily backup" } }
         // Found out now, not at three in the morning.
-        vessel.backup.require_ident(w.clone())?
-        if !vessel.backup.has_password(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), vessel.db.access(w).admin_secret)? { fail vessel.backup.no_password(req.workload.clone()) }
+        vessel.backup.require_access(w, req.server.clone(), req.project.clone(), req.environment.clone())?
         let t: vessel.backup.store.TargetRow = vessel.backup.ready_target(req.server.clone(), req.target.clone())?
         vessel.backup.store.put_plan(vessel.backup.store.PlanRow { server: req.server.clone(), project: req.project.clone(), environment: req.environment.clone(), workload: req.workload.clone(), target: t.name.clone(), every: req.every.clone(), hour: req.hour, weekday: req.weekday, keep_daily: req.keep_daily, keep_weekly: req.keep_weekly, keep_monthly: req.keep_monthly, next_run: vessel.backup.next_after(now, req.every.clone(), req.hour, req.weekday) })?
         detail = "${req.every} to ${t.name}, keep ${req.keep_daily}/${req.keep_weekly}/${req.keep_monthly}"
@@ -374,6 +378,20 @@ priv fn require_ident(w: vessel.model.WorkloadSpec) fails { vessel.err.VError } 
     }
 }
 
+/// The stored spec of a workload that has something to back up.
+priv fn load(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db } fails { vessel.err.VError } {
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(server, project, environment, workload.clone())?
+    if vessel.db.engine(w.clone()).len() == 0u64 { fail vessel.err.VError.BadRequest { message: "'${workload}' has nothing to back up; its manifest needs the field \"database\", or \"sqlite\" with the file of the app" } }
+    w
+}
+
+/// Fails when a job could not sign in to the database. A SQLite file has no users.
+priv fn require_access(w: vessel.model.WorkloadSpec, server: str, project: str, environment: str) needs { sql.Db } fails { vessel.err.VError } {
+    if w.database.len() == 0u64 { return }
+    vessel.backup.require_ident(w.clone())?
+    if !vessel.backup.has_password(server, project, environment, w.name.clone(), vessel.db.access(w.clone()).admin_secret)? { fail vessel.backup.no_password(w.name.clone()) }
+}
+
 /// The release that runs a database, once it can be dumped or loaded.
 priv fn running(server: str, project: str, environment: str, workload: str) -> vessel.store.ReleaseRow needs { sql.Db } fails { vessel.err.VError } {
     let p = match vessel.store.get_placement(server, project, environment, workload.clone())? { Option.Some(p) => p, Option.None => fail vessel.err.VError.NotFound { what: "database '${workload}'" } }
@@ -383,9 +401,8 @@ priv fn running(server: str, project: str, environment: str, workload: str) -> v
 /// `kind` is `manual` or `scheduled`.
 pub fn prepare(req: vessel.backup.RunRequest, kind: str, principal: str, role: str) -> (vessel.deploy.JobWork, vessel.store.JobRow) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     vessel.backup.require(role.clone(), "backup.run", req.environment.clone())?
-    let w: vessel.model.WorkloadSpec = vessel.db.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
-    vessel.backup.require_ident(w.clone())?
-    if !vessel.backup.has_password(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), vessel.db.access(w).admin_secret)? { fail vessel.backup.no_password(req.workload.clone()) }
+    let w: vessel.model.WorkloadSpec = vessel.backup.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
+    vessel.backup.require_access(w, req.server.clone(), req.project.clone(), req.environment.clone())?
     let target: str = req.target.clone()
     if target.len() == 0u64 {
         match vessel.backup.store.plan(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())? { Option.Some(p) => target = p.target.clone(), Option.None => () }
@@ -401,9 +418,8 @@ pub fn prepare(req: vessel.backup.RunRequest, kind: str, principal: str, role: s
 
 pub fn prepare_restore(req: vessel.backup.RestoreRequest, principal: str, role: str) -> (vessel.deploy.JobWork, vessel.store.JobRow) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     vessel.backup.require(role.clone(), "restore", req.environment.clone())?
-    let w: vessel.model.WorkloadSpec = vessel.db.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
-    vessel.backup.require_ident(w.clone())?
-    if !vessel.backup.has_password(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone(), vessel.db.access(w.clone()).admin_secret)? { fail vessel.backup.no_password(req.workload.clone()) }
+    let w: vessel.model.WorkloadSpec = vessel.backup.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
+    vessel.backup.require_access(w.clone(), req.server.clone(), req.project.clone(), req.environment.clone())?
     let found: Vec<vessel.backup.store.BackupRow> = []
     if req.snapshot.len() >= 8u64 {
         for b in vessel.backup.store.backups(req.server.clone())? { if b.snapshot.starts_with(req.snapshot.clone()) { found.push(b.clone()) } }
@@ -411,13 +427,14 @@ pub fn prepare_restore(req: vessel.backup.RestoreRequest, principal: str, role: 
     if found.len() == 0u64 { fail vessel.err.VError.NotFound { what: "backup '${vessel.deploy.clip(req.snapshot.clone(), 64u64)}'" } }
     let b: vessel.backup.store.BackupRow = found[0].clone()
     for other in found { if other.snapshot != b.snapshot { fail vessel.err.VError.BadRequest { message: "several backups start with '${req.snapshot}'; give more of the id" } } }
-    if b.engine != w.database { fail vessel.err.VError.Conflict { message: "that backup is from ${b.engine} and '${req.workload}' is ${w.database}" } }
+    let kind: str = vessel.db.engine(w)
+    if b.engine != kind { fail vessel.err.VError.Conflict { message: "that backup is from ${b.engine} and '${req.workload}' is ${kind}" } }
     let t: vessel.backup.store.TargetRow = vessel.backup.ready_target(req.server.clone(), b.target.clone())?
     let rel: vessel.store.ReleaseRow = vessel.backup.running(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
     let place: str = vessel.deploy.job_target(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())
     let open: Vec<str> = vessel.store.open_jobs(place.clone(), vessel.store.now_ns())?
     if open.len() > 0u64 { fail vessel.err.VError.Conflict { message: "'${req.workload}' is busy: a ${open[0]} is under way" } }
-    let work = vessel.deploy.JobWork { job_id: 0i64, kind: vessel.backup.JOB_RESTORE.clone(), server: req.server.clone(), project: req.project.clone(), environment: req.environment.clone(), workload: req.workload.clone(), release: rel.id, image: rel.image.clone(), principal: principal.clone(), role: role.clone(), detail: std.json.encode(Detail { target: t.name.clone(), snapshot: b.snapshot.clone(), source_db: b.db.clone(), skip_safety: req.skip_safety }) }
+    let work = vessel.deploy.JobWork { job_id: 0i64, kind: vessel.backup.JOB_RESTORE.clone(), server: req.server.clone(), project: req.project.clone(), environment: req.environment.clone(), workload: req.workload.clone(), release: rel.id, image: rel.image.clone(), principal: principal.clone(), role: role.clone(), detail: std.json.encode(Detail { target: t.name.clone(), snapshot: b.snapshot.clone(), source_db: b.db.clone(), skip_safety: req.skip_safety, engine: b.engine.clone() }) }
     vessel.backup.record(work, place)?
 }
 
@@ -510,10 +527,16 @@ priv fn restic(job: vessel.backup.Job, step: str, args: Vec<str>, with_volume: b
     vessel.backup.container("${job.name}-${step}", job.label.clone(), options, shown, job.keys.clone(), vessel.backup.RESTIC_IMAGE.clone(), args, timeout_ns, run)
 }
 
-/// Runs one of the scripts below in the database's own image, next to it.
+/// Runs one of the scripts below in the database's own image, next to it. Those for SQLite run in an image
+/// that has its library, with the app's volume and without a network.
 priv fn script(job: vessel.backup.Job, step: str, text: str, source_db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db } fails { vessel.err.VError } {
     let k: vessel.deploy.JobWork = job.work.clone()
-    let a: vessel.db.Access = vessel.db.access(vessel.db.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?)
+    let w: vessel.model.WorkloadSpec = vessel.backup.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?
+    if w.database.len() == 0u64 {
+        let options: Vec<str> = ["--network", "none", "-v", "vessel-${k.project}-${k.environment}-${w.volume}:/vol", "-v", "${job.name}:/work", "--entrypoint", "python3"]
+        return vessel.backup.container("${job.name}-${step}", job.label.clone(), options, [vessel.settings.NamedValue { name: "F", value: w.sqlite.clone() }], [], vessel.backup.SQLITE_IMAGE.clone(), ["-I", "-c", text.clone()], vessel.backup.LONG_NS, run)
+    }
+    let a: vessel.db.Access = vessel.db.access(w)
     let pw: str = vessel.db.password(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone(), a.admin_secret.clone(), run)?
     let net: str = "vessel-${k.project}-${k.environment}"
     let shown: Vec<vessel.settings.NamedValue> = [
@@ -627,7 +650,75 @@ const VALKEY_HEAL: str = r#"live REPLICAOF NO ONE | grep -q OK
 live CONFIG SET masterauth "" | grep -q OK
 "#
 
+/// The file is opened by its owner, so that nothing this leaves beside it locks the app out. The copy holds
+/// everything up to one moment. An app that uses a write-ahead log goes on writing meanwhile, others wait.
+/// `quick_check` leaves out what needs functions that only the app has.
+const SQLITE_HEAD: str = r#"import os, shutil, sqlite3, sys
+f = "/vol/" + os.environ["F"]
+new = f + ".vessel-new"
+def sound(path):
+    c = sqlite3.connect(path)
+    said = c.execute("PRAGMA quick_check(1)").fetchone()[0]
+    c.close()
+    if said != "ok": sys.exit("the database is damaged: " + said)
+def gone(path):
+    if os.path.lexists(path): os.unlink(path)
+"#
+
+const SQLITE_DUMP: str = r#"if not os.path.isfile(f): sys.exit("the volume has no file " + os.environ["F"])
+if not os.path.getsize(f): sys.exit("the file " + os.environ["F"] + " is empty")
+s = os.stat(f)
+os.chown("/work", s.st_uid, s.st_gid)
+os.setgroups([])
+os.setgid(s.st_gid)
+os.setuid(s.st_uid)
+try:
+    c = sqlite3.connect(f, timeout=60)
+    c.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    d = sqlite3.connect("/work/dump")
+    c.backup(d)
+    d.close()
+    c.close()
+    sound("/work/dump")
+except sqlite3.Error as e: sys.exit(str(e))"#
+
+const SQLITE_CHECK: str = r#"try: sound("/work/dump")
+except sqlite3.Error as e: sys.exit(str(e))"#
+
+/// The app is stopped. The backup is written beside the file and takes its name in one step. Before that the
+/// old file takes in its write-ahead log, which must not stay behind: SQLite would play it into the new one.
+const SQLITE_RESTORE: str = r#"home = os.path.dirname(f)
+if not os.path.isdir(home): sys.exit("the volume has no directory for " + os.environ["F"])
+s = os.stat(f if os.path.isfile(f) else home)
+gone(new)
+with open("/work/dump", "rb") as a, open(new, "xb") as b:
+    shutil.copyfileobj(a, b, 1 << 20)
+    os.fchown(b.fileno(), s.st_uid, s.st_gid)
+    os.fchmod(b.fileno(), s.st_mode & 0o777 if os.path.isfile(f) else 0o600)
+    b.flush()
+    os.fsync(b.fileno())
+    with open("/work/inode", "w") as i: i.write(str(os.fstat(b.fileno()).st_ino))
+if os.path.isfile(f):
+    try:
+        c = sqlite3.connect(f, timeout=10, isolation_level=None)
+        if c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]: sys.exit("another program uses the database")
+        c.execute("BEGIN EXCLUSIVE")
+        c.execute("COMMIT")
+        c.close()
+    except sqlite3.Error as e:
+        if "locked" in str(e): sys.exit("another program uses the database")
+        # Too broken to open: that is what a restore is for.
+for end in ("-wal", "-shm", "-journal"): gone(f + end)
+os.replace(new, f)
+d = os.open(home, os.O_RDONLY)
+os.fsync(d)"#
+
+/// Also says when the load died after its last step, so that nobody is told that the old data is there.
+const SQLITE_HEAL: str = r#"gone(new)
+if os.path.isfile("/work/inode") and os.path.isfile(f) and open("/work/inode").read() == str(os.stat(f).st_ino): print("swapped")"#
+
 priv fn dump_script(engine: str) -> str {
+    if engine == vessel.db.SQLITE { return "${vessel.backup.SQLITE_HEAD}${vessel.backup.SQLITE_DUMP}" }
     if engine == vessel.db.POSTGRES { return vessel.backup.PG_DUMP.clone() }
     if engine == vessel.db.MYSQL { return vessel.backup.MYSQL_DUMP.clone() }
     if engine == vessel.db.MONGODB { return "${vessel.backup.MONGO_HEAD}${vessel.backup.MONGO_DUMP}" }
@@ -636,12 +727,14 @@ priv fn dump_script(engine: str) -> str {
 
 /// Looks at a downloaded backup before anything is removed for it. "" when the restore itself does.
 priv fn check_script(engine: str) -> str {
+    if engine == vessel.db.SQLITE { return "${vessel.backup.SQLITE_HEAD}${vessel.backup.SQLITE_CHECK}" }
     if engine == vessel.db.MYSQL { return vessel.backup.MYSQL_CHECK.clone() }
     if engine == vessel.db.MONGODB { return "${vessel.backup.MONGO_HEAD}${vessel.backup.MONGO_CHECK}" }
     ""
 }
 
 priv fn restore_script(engine: str) -> str {
+    if engine == vessel.db.SQLITE { return "${vessel.backup.SQLITE_HEAD}${vessel.backup.SQLITE_RESTORE}" }
     if engine == vessel.db.POSTGRES { return "${vessel.backup.PG_HEAD}${vessel.backup.PG_HEAL}${vessel.backup.PG_RESTORE}" }
     if engine == vessel.db.MYSQL { return vessel.backup.MYSQL_RESTORE.clone() }
     if engine == vessel.db.MONGODB { return "${vessel.backup.MONGO_HEAD}${vessel.backup.MONGO_RESTORE}" }
@@ -650,6 +743,7 @@ priv fn restore_script(engine: str) -> str {
 
 /// Gives a database back to its apps after a restore that failed. "" for those that have nothing to undo.
 priv fn heal_script(engine: str) -> str {
+    if engine == vessel.db.SQLITE { return "${vessel.backup.SQLITE_HEAD}${vessel.backup.SQLITE_HEAL}" }
     if engine == vessel.db.POSTGRES { return "${vessel.backup.PG_HEAD}${vessel.backup.PG_HEAL}" }
     if engine == vessel.db.VALKEY { return "${vessel.backup.VALKEY_HEAD}${vessel.backup.VALKEY_HEAL}" }
     ""
@@ -699,17 +793,17 @@ priv fn refresh(job: vessel.backup.Job, run: (vessel.exec.RunSpec) -> vessel.exe
 /// Dumps and uploads. Sets the job's `snapshot`. Returns (stage that failed or "", why).
 priv fn take(mut job: vessel.backup.Job, kind: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let k: vessel.deploy.JobWork = job.work.clone()
-    let w: vessel.model.WorkloadSpec = vessel.db.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?
+    let w: vessel.model.WorkloadSpec = vessel.backup.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?
     vessel.backup.progress(job.clone(), "dump")?
     let vol: vessel.exec.RunResult = vessel.backup.make_volume(job.clone(), run)
     if !vol.ok { return ("dump", "cannot create a volume: ${vessel.backup.reason(vol)}") }
     let at: i64 = vessel.store.now_ns()
-    let dumped: vessel.exec.RunResult = vessel.backup.script(job.clone(), "dump", vessel.backup.dump_script(w.database.clone()), "", run)?
+    let dumped: vessel.exec.RunResult = vessel.backup.script(job.clone(), "dump", vessel.backup.dump_script(vessel.db.engine(w.clone())), "", run)?
     job.log = "${job.log}dump: ${vessel.deploy.step_line(dumped.clone())}\n"
     if !dumped.ok { return ("dump", vessel.backup.reason(dumped)) }
     vessel.backup.progress(job.clone(), "upload")?
     let args: Vec<str> = ["backup", "/work/dump", "--host", k.server.clone(), "--quiet", "--json", "--retry-lock", "2m"]
-    for t in ["project=${k.project}", "environment=${k.environment}", "database=${k.workload}", "engine=${w.database}", "db=${vessel.db.access(w).db}", "kind=${kind}", "at=${at}"] { args.push("--tag"); args.push(t.clone()) }
+    for t in ["project=${k.project}", "environment=${k.environment}", "database=${k.workload}", "engine=${vessel.db.engine(w.clone())}", "db=${if w.database.len() > 0u64 { vessel.db.access(w.clone()).db } else { w.sqlite.clone() }}", "kind=${kind}", "at=${at}"] { args.push("--tag"); args.push(t.clone()) }
     let sent: vessel.exec.RunResult = vessel.backup.restic(job.clone(), "upload", args, true, vessel.backup.LONG_NS, run)
     job.log = "${job.log}upload: ${vessel.deploy.step_line(sent.clone())}\n"
     if !sent.ok { return ("upload", vessel.backup.reason(sent)) }
@@ -779,9 +873,78 @@ priv fn execute_backup(mut job: vessel.backup.Job, kind: str, run: (vessel.exec.
     ("", "")
 }
 
+/// Containers of the release that a job works on. None when the app was never started or was removed.
+priv fn containers(rel: vessel.store.ReleaseRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<str> fails { vessel.err.VError } {
+    let res: vessel.exec.RunResult = run(vessel.exec.compose_ids(rel.compose_path.clone(), vessel.deploy.service_of(rel.clone())))
+    if !res.ok { fail vessel.err.VError.Execution { message: "cannot list the containers of the app: ${vessel.backup.reason(res)}" } }
+    let ids: Vec<str> = []
+    for line in res.stdout.split("\n") { if line.trim().len() > 0u64 { ids.push(line.trim().clone()) } }
+    ids
+}
+
+priv fn docker(what: str, ids: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult {
+    let argv: Vec<str> = ["docker", what.clone()]
+    if what == "stop" { argv.push("-t"); argv.push("30") }
+    for id in ids { argv.push(id.clone()) }
+    run(vessel.exec.RunSpec { argv, timeout_ns: vessel.backup.SHORT_NS * 2u64 })
+}
+
+/// Starts an app that a restore had stopped. Returns what is wrong, or "".
+priv fn start_app(rel: vessel.store.ReleaseRow, w: vessel.model.WorkloadSpec, ids: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Clock } {
+    let res: vessel.exec.RunResult = vessel.backup.docker("start", ids, run)
+    if !res.ok { return "the app does not start: ${vessel.backup.reason(res)}" }
+    let (problem, _) = vessel.deploy.check_started(rel, w, run)
+    problem
+}
+
+/// Puts a downloaded SQLite file in the place of the app's own. The app must not have it open, so it is
+/// stopped for that moment, and it starts again whatever happens.
+priv fn swap(mut job: vessel.backup.Job, w: vessel.model.WorkloadSpec, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let rel: vessel.store.ReleaseRow = match vessel.store.get_release(job.work.release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "release ${job.work.release}" } }
+    let ids: Vec<str> = vessel.backup.containers(rel.clone(), run)?
+    if ids.len() == 0u64 { return ("load", "nothing was changed: the app has no container; deploy it first") }
+    // From here on a daemon that starts after a crash has to start the app too; see `recover`.
+    vessel.backup.progress(job.clone(), "load")?
+    let stopped: vessel.exec.RunResult = vessel.backup.docker("stop", ids.clone(), run)
+    job.log = "${job.log}stop: ${vessel.deploy.step_line(stopped.clone())}\n"
+    let why: str = ""
+    let swapped: bool = false
+    if stopped.ok {
+        // Nothing in here may leave early: the app is down.
+        why = try {
+            let loaded: vessel.exec.RunResult = vessel.backup.script(job.clone(), "load", vessel.backup.restore_script(vessel.db.SQLITE.clone()), "", run)?
+            job.log = "${job.log}load: ${vessel.deploy.step_line(loaded.clone())}\n"
+            if loaded.ok {
+                ""
+            } else {
+                let healed: vessel.exec.RunResult = vessel.backup.script(job.clone(), "heal", vessel.backup.heal_script(vessel.db.SQLITE.clone()), "", run)?
+                job.log = "${job.log}heal: ${vessel.deploy.step_line(healed.clone())}\n"
+                swapped = healed.stdout.trim() == "swapped"
+                vessel.backup.reason(loaded)
+            }
+        } catch { e => vessel.err.detail(e.clone()).message }
+    } else {
+        why = "the app does not stop: ${vessel.backup.reason(stopped)}"
+    }
+    let problem: str = vessel.backup.start_app(rel, w, ids, run)
+    job.log = "${job.log}start: ${if problem.len() == 0u64 { "ok" } else { problem.clone() }}\n"
+    let after: str = if problem.len() > 0u64 { "; ${problem}" } else { "" }
+    if swapped { return ("load", "the backup is in place, but it may not have reached the disk: ${why}${after}") }
+    if why.len() > 0u64 {
+        return ("load", "the app keeps the data from before: ${why}${after}")
+    }
+    if problem.len() > 0u64 {
+        let back: str = if job.snapshot.len() > 0u64 { "; restore ${vessel.deploy.clip(job.snapshot.clone(), 12u64)} to get the data from before" } else { "" }
+        return ("start", "the backup is in place, but ${problem}${back}")
+    }
+    vessel.backup.mark(job.work.clone(), "deployed")?
+    ("", "")
+}
+
 priv fn execute_restore(mut job: vessel.backup.Job, detail: vessel.backup.Detail, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let k: vessel.deploy.JobWork = job.work.clone()
-    let engine: str = vessel.db.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?.database.clone()
+    let w: vessel.model.WorkloadSpec = vessel.backup.load(k.server.clone(), k.project.clone(), k.environment.clone(), k.workload.clone())?
+    let engine: str = vessel.db.engine(w.clone())
     if !detail.skip_safety {
         let (_, why) = vessel.backup.take(mut job, "safety", run)?
         vessel.backup.drop_volume(job.clone(), run)
@@ -801,6 +964,7 @@ priv fn execute_restore(mut job: vessel.backup.Job, detail: vessel.backup.Detail
         job.log = "${job.log}check: ${vessel.deploy.step_line(checked.clone())}\n"
         if !checked.ok { return ("check", "nothing was changed: ${vessel.backup.reason(checked)}") }
     }
+    if engine == vessel.db.SQLITE { return vessel.backup.swap(mut job, w, run)? }
     let wipes: bool = vessel.backup.destructive(engine.clone())
     vessel.backup.progress(job.clone(), "load")?
     if wipes { vessel.backup.mark(k.clone(), "interrupted")? }
@@ -860,6 +1024,21 @@ priv fn finish(work: vessel.deploy.JobWork, stage: str, why: str, snapshot: str,
     vessel.store.insert_event(at, work.principal.clone(), work.role.clone(), work.kind.clone(), row.target.clone(), if ok { "ok" } else { "failed" }, if ok { vessel.deploy.clip(snapshot, 12u64) } else { stage })?
 }
 
+/// Starts an app whose SQLite file was being replaced when the daemon died. `sweep` has removed the container
+/// that did it, and the file is whole: it changes in one step. Returns what is wrong, or "".
+priv fn start_again(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let detail: vessel.backup.Detail = match vessel.model.decode_json<vessel.backup.Detail>(work.detail.clone()) { Result.Ok(d) => d, Result.Err(e) => fail e }
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+    let rel: vessel.store.ReleaseRow = match vessel.store.get_release(work.release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "release ${work.release}" } }
+    // Only removes half a copy, which harms nobody, so the app starts even when this fails.
+    let _ = try {
+        let job: vessel.backup.Job = vessel.backup.open(work.clone(), detail.target.clone(), run)?
+        defer vessel.backup.drop_volume(job.clone(), run)
+        vessel.backup.script(job.clone(), "heal", vessel.backup.heal_script(vessel.db.SQLITE.clone()), "", run)?.ok
+    } catch { _ => false }
+    vessel.backup.start_app(rel.clone(), w, vessel.backup.containers(rel, run)?, run)
+}
+
 /// Ends a job that an earlier run of the daemon left behind, and frees a database that it was restoring.
 pub fn recover(row: vessel.store.JobRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let known: vessel.deploy.JobResult = match vessel.model.decode_json<vessel.deploy.JobResult>(row.result.clone()) { Result.Ok(v) => v, Result.Err(_) => vessel.deploy.JobResult {} }
@@ -867,9 +1046,19 @@ pub fn recover(row: vessel.store.JobRow, run: (vessel.exec.RunSpec) -> vessel.ex
     // `record` keeps the detail where other jobs keep the hash of their request.
     let work = vessel.deploy.JobWork { job_id: row.id, kind: row.kind.clone(), server: place.get_cloned(0u64) ?? "", project: place.get_cloned(1u64) ?? "", environment: place.get_cloned(2u64) ?? "", workload: place.get_cloned(3u64) ?? "", release: known.release, image: known.image.clone(), principal: row.principal.clone(), role: row.role.clone(), detail: row.payload_hash.clone() }
     let why: str = vessel.deploy.INTERRUPTED.clone()
-    if row.kind == vessel.backup.JOB_RESTORE && row.state == "running" && row.stage == "load" {
+    let loading: bool = row.kind == vessel.backup.JOB_RESTORE && row.state == "running" && row.stage == "load"
+    let kind: str = match vessel.model.decode_json<vessel.backup.Detail>(work.detail.clone()) { Result.Ok(d) => d.engine.clone(), Result.Err(_) => "" }
+    if loading && kind == vessel.db.SQLITE {
+        let problem: str = try { vessel.backup.start_again(work.clone(), run)? } catch { e => vessel.err.detail(e.clone()).message }
+        why = "${why}; the app has all of its data from before, or all of the backup"
+        vessel.backup.mark(work.clone(), if problem.len() > 0u64 { "interrupted" } else { "deployed" })?
+        if problem.len() > 0u64 {
+            why = "${why}, but ${problem}"
+        }
+    } else if loading {
         let healed: bool = try {
             let detail: vessel.backup.Detail = match vessel.model.decode_json<vessel.backup.Detail>(work.detail.clone()) { Result.Ok(d) => d, Result.Err(e) => fail e }
+            // A job of an older Vessel does not say the engine.
             let heal: str = vessel.backup.heal_script(vessel.db.load(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?.database.clone())
             if heal.len() == 0u64 {
                 false
