@@ -79,7 +79,10 @@ class Vessel:
 
     def __call__(self, *args, input=None, check=True):
         r = sh(BIN, "--db", f"{self.dir}/vessel.db", "--state-dir", f"{self.dir}/state", "--inventory", f"{self.dir}/inv.json", *args, input=input, check=check)
-        return json.loads(r.stdout)
+        out = json.loads(r.stdout)
+        if "error" in out and not out.get("ok", True):
+            fail(f"{' '.join(args)}: {out['error']}")
+        return out
 
     def sql(self, text, *params):
         with sqlite3.connect(f"{self.dir}/vessel.db", timeout=30) as db:
@@ -191,7 +194,7 @@ def when_loading(what):
 
 threading.Thread(target=watch_args, daemon=True).start()
 sh("docker", "volume", "create", "vessel-e2edb-s3")
-sh("docker", "run", "--rm", "-v", "vessel-e2edb-s3:/data", "--entrypoint", "mkdir", RCLONE, "-p", "/data/bk")
+sh("docker", "run", "--rm", "-v", "vessel-e2edb-s3:/data", "--entrypoint", "mkdir", RCLONE, "-p", "/data/backups")
 sh("docker", "run", "-d", "--name", S3, "-v", "vessel-e2edb-s3:/data", "-e", f"RCLONE_AUTH_KEY=\"{KEY},{SECRET}\"", RCLONE, "serve", "s3", "--addr", ":8080", "/data")
 ADDR = sh("docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", S3).stdout.strip()
 
@@ -207,7 +210,7 @@ if not passwords or any(not re.fullmatch("[0-9a-f]{64}", p) for p in passwords) 
 write(v, "main", "first")
 ok("a database is created, answers and stores data")
 
-TARGET = ["backup", "target", "add", "s3", "--server", "here", "--endpoint", f"http://{ADDR}:8080", "--bucket", "bk", "--access-key", KEY]
+TARGET = ["backup", "target", "add", "s3", "--server", "here", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--access-key", KEY]
 began = time.time()
 bad = v(*TARGET, input="wrong-secret-key-1234567890\n", check=False)
 if bad["job"]["state"] != "failed" or "signature" not in bad["job"]["result"] or time.time() - began > 100:
@@ -346,10 +349,10 @@ daemon.kill()
 daemon.wait()
 
 two = Vessel("two", "there", "e2edb2")
-r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "bk", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\nnot-the-password\n", check=False)
+r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\nnot-the-password\n", check=False)
 if "another password" not in r["job"]["result"]:
     fail(r)
-r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "bk", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\n{repo_password}\n")
+r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\n{repo_password}\n")
 if big not in [b["snapshot"] for b in two("backup", "list")["backups"]]:
     fail("the second installation does not see the backups")
 two("db", "create", KIND, "fresh", *two.at)
