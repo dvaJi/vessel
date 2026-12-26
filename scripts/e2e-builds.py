@@ -2,13 +2,14 @@
 """Builds from GitHub.
 
     python3 scripts/e2e-builds.py dist/vessel app
-    REPO=owner/name BRANCH=main COMMIT=sha GITHUB_TOKEN=... python3 scripts/e2e-builds.py dist/vessel dockerfile|railpack
+    REPO=owner/name BRANCH=main COMMIT=sha GITHUB_TOKEN=... python3 scripts/e2e-builds.py dist/vessel dockerfile|railpack|preview
 
+`preview` also takes PR=number, an open pull request with COMMIT as its newest one; without it that part is skipped.
 `app` needs age and openssl: it is a GitHub App against a stand-in for GitHub that checks every signature.
 The other two need age and Docker with Compose and Buildx, and build the apps in scripts/fixtures/build from
 the real GitHub.
 """
-import atexit, base64, hashlib, http.server, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request
+import atexit, base64, hashlib, http.server, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 BIN, MODE = os.path.realpath(sys.argv[1]), sys.argv[2]
 TMP = tempfile.mkdtemp(prefix="vessel-build.")
@@ -16,7 +17,7 @@ DIR = f"{TMP}/v"
 SECRET, RUNTIME = "npm-secret-1234567890", "runtime-secret-1234567890"
 AT = dict(server="local", project="e2ebuild")
 seen_args, stop = set(), threading.Event()
-daemon = None
+daemon = proxy = None
 
 
 def sh(*argv, input=None, check=True, timeout=900):
@@ -42,8 +43,9 @@ def check(what, good, detail=""):
 
 def cleanup():
     stop.set()
-    if daemon and daemon.poll() is None:
-        daemon.kill()
+    for p in (daemon, proxy):
+        if p and p.poll() is None:
+            p.kill()
     if MODE != "app":
         for c in sh("docker", "ps", "-aq", "--filter", "label=vessel.project=e2ebuild", check=False).stdout.split():
             sh("docker", "rm", "-fv", c, check=False)
@@ -52,7 +54,7 @@ def cleanup():
             subprocess.run(["docker", "buildx", "rm", b.removeprefix("buildx_buildkit_").removesuffix("0")], env=env, capture_output=True)
         for i in sh("docker", "image", "ls", "-q", "vessel.local/build", check=False).stdout.split():
             sh("docker", "image", "rm", "-f", i, check=False)
-        sh("docker", "network", "rm", "vessel-e2ebuild-production", check=False)
+        sh("docker", "network", "rm", "vessel-e2ebuild-production", "vessel-e2ebuild-preview", check=False)
     shutil.rmtree(TMP, ignore_errors=True)
 
 
@@ -180,6 +182,9 @@ class GitHub(http.server.BaseHTTPRequestHandler):
                 return self.say(200, {"id": 42, "slug": "vessel-e2e"})
             if path == "/app/installations":
                 return self.say(200, [{"id": 7, "account": {"login": "ann", "type": "User"}, "suspended_at": None}])
+            if path == "/app/installations/7/access_tokens" and json.loads(body)["permissions"] == {"pull_requests": "read", "metadata": "read"}:
+                # An App from before previews. It still has to get its other tokens.
+                return self.say(422, {"message": "The permissions requested are not granted to this installation."})
             if path == "/app/installations/7/access_tokens" and json.loads(body)["permissions"] == {"contents": "read", "metadata": "read"}:
                 return self.say(201, {"token": "ghs_installation_token_1", "expires_at": "2030-01-01T00:00:00Z"})
             if path == "/repos/ann/shop/installation":
@@ -215,6 +220,13 @@ def github_app():
     check("a token is used more than once", GitHub.count["/app/installations/7/access_tokens"] == before + 1, GitHub.count)
     check("a repository without the App", "installations/new" in rpc("github.branches", want=False, repo="ann/secret"))
     ok("repositories and branches, with one short-lived token")
+    vessel("zone", "add", "example.com")
+    add_app({"name": "web", "port": 8080, "git": {"repo": "ann/shop", "branch": "trunk", "previews": {"host": "pr-{pr}.example.com"}}})
+    until("previews were looked for", lambda: rpc("preview.list", workload="web", **AT)["checked_at"], 90)
+    e = rpc("preview.list", workload="web", **AT)["error"]
+    check("an App without the right to read pull requests says so", "Pull requests: read" in e, e)
+    check("and still reads code", rpc("github.branches", repo="ann/shop")["branches"] == ["trunk", "feat/x"])
+    ok("an App without the new permission keeps building, and says what previews need")
     vessel("github", "disconnect")
     check("nothing is left", sql("SELECT count(*) FROM meta WHERE key LIKE 'github.%' AND value != ''")[0][0] == 0)
     s = vessel("github", "connect", "--app-id", "42", "--api", api, input=open(f"{TMP}/key.pem").read())
@@ -390,6 +402,65 @@ def ending(commit):
     ok("the next build works, and one that takes too long ends")
 
 
+def previews():
+    """Previews of pull requests. This very pull request is one."""
+    global proxy
+    token, pr, commit, port = os.environ["GITHUB_TOKEN"], int(os.environ.get("PR") or 0), os.environ["COMMIT"], 18099
+    proxy = subprocess.Popen([BIN, "proxy", "run", "--state-dir", f"{DIR}/state"], stdout=open(f"{DIR}/proxy.log", "a"), stderr=subprocess.STDOUT)
+    until("the proxy runs", lambda: os.path.exists(f"{DIR}/state/proxy/control.sock"), 10)
+    vessel("proxy", "enable")
+    vessel("zone", "add", "example.com")
+    add_app(app("web", "dockerfile", previews={"host": "pr-{pr}-e2e.example.com", "exposure": "public", "port": port, "limit": 20}))
+    production = "production-secret-1234567890"
+    for environment, build, run in (("production", production, production), ("preview", SECRET, RUNTIME)):
+        at = ["--server", "local", "--project", "e2ebuild", "--workload", "web", "--env", environment]
+        vessel("secrets", "set", "NPM_TOKEN", "--build", *at, input=build)
+        vessel("secrets", "set", "RUNTIME_ONLY", *at, input=run)
+    # A pull request that ended long ago, as if it had been open at the last look.
+    sql("INSERT INTO previews(server, project, environment, workload, pr, name, host, exposure, repo, title, author, fork, head, built, state, updated_at) VALUES('local', 'e2ebuild', 'production', 'web', 11, 'web-pr-11', 'pr-11-e2e.example.com', 'public', ?, '', '', 0, ?, ?, 'open', 0)", os.environ["REPO"], "0" * 40, "0" * 40)
+    vessel("github", "connect", input=token)
+    listed = lambda: {p["preview"]["pr"]: p for p in rpc("preview.list", workload="web", **AT)["previews"]}
+    until("the closed pull request is noticed", lambda: 11 not in listed() and rpc("preview.list", workload="web", **AT)["checked_at"], 150)
+    check("GitHub was asked", not rpc("preview.list", workload="web", **AT)["error"], rpc("preview.list", workload="web", **AT))
+    ok("the preview of a closed pull request goes")
+    if not pr:
+        print("SKIPPED: this run belongs to no pull request", flush=True)
+        return nothing_leaked(token, SECRET, RUNTIME, production)
+
+    def get(host):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Host": host}), timeout=10) as r:
+                return r.status, dict(l.split("=", 1) for l in r.read().decode().splitlines() if "=" in l)
+        except urllib.error.HTTPError as e:
+            return e.code, {}
+
+    def settled():
+        p = listed().get(pr)
+        if p and p["status"] == "failed":
+            fail(f"the preview: {p}\n{rpc('build.log', job=p['build'])['text'][-3000:]}")
+        return p and p["status"] == "running"
+    until("this pull request has a preview", settled, 300)
+    p, (status, said) = listed()[pr], get(f"pr-{pr}-e2e.example.com")
+    check("it is this commit", p["preview"]["head"] == p["preview"]["built"] == commit, p)
+    check("the preview answers at its address, with values of its own", status == 200 and said["runtime"] == RUNTIME and said["secret"] == hashlib.sha256(SECRET.encode()).hexdigest(), said)
+    check("another address leads nowhere", get("pr-0-e2e.example.com")[0] == 404)
+    of = ["--filter", "label=vessel.environment=preview", "--filter", f"label=vessel.workload=web-pr-{pr}"]
+    c = json.loads(sh("docker", "inspect", *sh("docker", "ps", "-q", *of).stdout.split()).stdout)[0]
+    check("nothing of production is in it", production not in json.dumps(c) and list(c["NetworkSettings"]["Networks"]) == ["vessel-e2ebuild-preview"] and c["HostConfig"]["Memory"] == 512 << 20, c)
+    ok("this pull request runs at an address of its own")
+
+    rpc("preview.remove", workload="web", pr=pr, **AT)
+    until("it is removed", lambda: listed()[pr]["status"] == "stopped", 150)
+    check("nothing of it is left", not sh("docker", "ps", "-aq", *of).stdout and c["Config"]["Image"] not in sh("docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}").stdout)
+    try:
+        gone = get(f"pr-{pr}-e2e.example.com")[0]
+    except OSError:
+        gone = 0  # Nobody listens any more after the last one.
+    check("its address leads nowhere", gone in (0, 404), gone)
+    ok("a preview is removed with everything it had")
+    nothing_leaked(token, SECRET, RUNTIME, production)
+
+
 def foreign_commit():
     req = urllib.request.Request(f"https://api.github.com/repos/{os.environ['REPO']}/pulls/11", headers={"authorization": f"Bearer {os.environ['GITHUB_TOKEN']}", "user-agent": "vessel-e2e"})
     try:
@@ -401,5 +472,5 @@ def foreign_commit():
 atexit.register(cleanup)
 threading.Thread(target=watch_args, daemon=True).start()
 start()
-github_app() if MODE == "app" else real(MODE)
+{"app": github_app, "preview": previews}.get(MODE, lambda: real(MODE))()
 print(f"e2e-builds {MODE}: PASS")
