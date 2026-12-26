@@ -108,3 +108,16 @@ test "daemon answers the first line at once when more bytes follow it" {
         }
     }
 }
+
+test "a command that runs out of time keeps what it wrote" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.SystemProcess } {
+        let base: Vec<str> = ["PATH=/usr/bin:/bin"]
+        let slow = vessel.exec.live_run_in(base, vessel.exec.RunSpec { argv: ["sh", "-c", "echo out; echo why >&2; sleep 20"], timeout_ns: 500_000_000u64 })
+        assert !slow.ok && slow.timed_out && slow.stdout == "out\n" && slow.stderr == "why\n"
+        let done = vessel.exec.live_run_in(base, vessel.exec.RunSpec { argv: ["sh", "-c", "echo $$A; exit 3"], env: ["A=b"], timeout_ns: 5_000_000_000u64 })
+        assert !done.timed_out && done.exit_code == 3i64 && done.stdout == "b\n"
+        let missing = vessel.exec.live_run_in(base, vessel.exec.RunSpec { argv: ["/no/such/command"], timeout_ns: 500_000_000u64 })
+        assert !missing.ok && missing.error.len() > 0u64
+    }
+}
