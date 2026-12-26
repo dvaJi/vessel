@@ -299,7 +299,12 @@ def more(web, first, commit):
         print("SKIPPED: no commit outside the branch to test with", flush=True)
 
     vessel("builds", "limits", "--memory", "512m")
-    j = wait(rpc("build", workload="hungry", commit=commit, **AT), "failed")
+    hungry = rpc("build", workload="hungry", commit=commit, **AT)
+    while rpc("job.get", id=hungry["id"])["state"] in ("queued", "running"):
+        time.sleep(0.2)
+    limits = json.loads(sh("docker", "inspect", *builders()).stdout)[0]["HostConfig"]
+    check("the new limit counts", limits["Memory"] == limits["MemorySwap"] == 512 << 20, limits)
+    j = wait(hungry, "failed")
     check("a hungry build ends", "needs more memory than its limit of 512m" in j["result"], j)
     check("the app did not notice", page()["greeting"] == "hello, you")
     ok("a build that wants too much memory ends alone")
@@ -326,7 +331,8 @@ def more(web, first, commit):
     check("the first build runs again", page()["greeting"] == "hello, you" and first["image"] in sh("docker", "ps", "--format", "{{.Image}}").stdout)
     sh("docker", "image", "rm", second["image"])
     r = vessel("rollback", "web", "--server", "local", "--project", "e2ebuild", "--to", str(new), want=1)
-    check("an image that is gone", "build that commit again" in json.dumps(r), r)
+    j = vessel("job", "get", str(r["job_id"]))
+    check("an image that is gone", "build that commit again" in j["result"], j)
     check("the app still runs", page()["greeting"] == "hello, you")
     ok("rollback, and a rollback to an image that is gone")
 

@@ -1,3 +1,3 @@
-# Wants far more memory than the test allows a build.
+# Wants far more memory than the test allows a build: `tail` keeps a line without an end.
 FROM busybox:1.37
-RUN head -c 1500000000 /dev/zero | tail -c 1400000000 | wc -c
+RUN head -c 3000000000 /dev/zero | tail -n 1 > /dev/null
