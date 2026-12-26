@@ -1,14 +1,14 @@
 # Vessel, Gocker, Dokploy and Coolify
 
-As of 25 December 2026. **Choose one of the other three if you want a finished panel.** Vessel is a pre-alpha MVP with far fewer features. It is meant for agents and CI that deploy ready-made images, with small roles, digests and an audit trail.
+As of 26 December 2026. **Choose one of the other three if you want a finished panel.** Vessel is a pre-alpha MVP with fewer features. It is meant for agents, CI and small teams, with small roles, digests and an audit trail.
 
 ## What each one does
 
 | | Vessel | Gocker 0.3 | Dokploy | Coolify |
 |---|---|---|---|---|
 | Made for | agents, CI and terminals | people, in a web panel | people and teams, in a web panel | people and teams, in a web panel |
-| Web page | yes, an optional panel; no builds, databases or backups yet | full panel | full panel | full panel |
-| Builds from Git | no, images only | yes | yes | yes |
+| Web page | yes, an optional panel | full panel | full panel | full panel |
+| Builds from Git | yes (GitHub only; Dockerfile or Railpack) | yes | yes | yes |
 | Preview for pull requests | no | yes | yes (automatic for GitHub) | yes |
 | Update without a gap | yes, for apps without volumes, with the optional proxy | yes, for apps without volumes | yes, with a Swarm health check | rolling; not for Compose, and not guaranteed |
 | Goes back when a deploy fails | yes | yes | not checked | not checked |
@@ -19,8 +19,8 @@ As of 25 December 2026. **Choose one of the other three if you want a finished p
 | Variables per environment | yes | yes | yes | yes, with a separate set for previews |
 | Secrets that nobody can read back | yes, encrypted with `age` | yes, encrypted | not checked; can use an external secret manager | yes, a variable can be locked |
 | Ready-made apps | 6 templates | yes | yes | yes |
-| Managed databases | no | yes | yes | yes |
-| Database backups to S3 | no, Restic runbook | yes | yes | yes |
+| Managed databases | yes (PostgreSQL, MySQL, MongoDB, Valkey) | yes | yes | yes |
+| Database backups to S3 | yes (encrypted; S3 or R2) | yes | yes | yes |
 | Several servers | one panel over SSH, with a daemon on each | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
 | Who may do what | 5 fixed roles by OS user, 3 for people in the panel | people, roles, API keys | owner, admin, member; custom roles are Enterprise | teams with roles |
 | For assistants | MCP server, JSON CLI, JSON RPC over SSH | MCP server, CLI, API | MCP server, CLI, API | MCP server, CLI, API |
@@ -53,4 +53,4 @@ Something wrong or out of date? Please open an issue.
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

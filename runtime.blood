@@ -156,6 +156,7 @@ pub fn prepare_restart(req: vessel.runtime.RestartRequest, principal: str, role:
         Option.Some(r) => r,
         Option.None => fail vessel.err.VError.Conflict { message: "'${req.workload}' has no active release to restart; deploy it first" },
     }
+    vessel.db.require_no_restore(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())?
     let target: str = vessel.deploy.job_target(req.server.clone(), req.project.clone(), req.environment.clone(), req.workload.clone())
     let hash: str = "restart|${target}"
     if req.idempotency_key.len() > 0u64 {

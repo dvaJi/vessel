@@ -1,0 +1,424 @@
+// vessel.db - databases: what each kind needs to run, creating one, and giving an app its address.
+//
+// A database is an ordinary workload with the field `database`. This module knows the rest: the pinned image,
+// how to tell that it answers, which images can read its data, and where its password is.
+namespace vessel.db;
+
+pub const POSTGRES: str = "postgres"
+pub const MYSQL: str = "mysql"
+pub const MONGODB: str = "mongodb"
+pub const VALKEY: str = "valkey"
+
+pub const POSTGRES_IMAGE: str = "docker.io/library/postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
+pub const MYSQL_IMAGE: str = "docker.io/library/mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea"
+pub const MONGODB_IMAGE: str = "docker.io/library/mongo:8.0.40@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c"
+pub const VALKEY_IMAGE: str = "docker.io/valkey/valkey:9.1.5-alpine@sha256:c2047d12bffb8c00e1aafbb2b64322250bc3ca09a3da7e0cb740d678969e94bc"
+
+/// The first start creates the data files, which takes MySQL more than a minute on a small server.
+pub const START_SECONDS: u64 = 300u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateRequest {
+    pub kind: str,
+    pub name: str,
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub memory: str = "",
+    pub inventory: vessel.model.Inventory,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CreateResult {
+    pub job: vessel.store.JobRow,
+    /// Set by the first secret of a server; see `vessel.settings.ChangeResult`.
+    pub new_key: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub database: str,
+    /// App that gets the address.
+    pub workload: str,
+    pub name: str = "DATABASE_URL",
+    /// Overwrites a setting of that name.
+    pub replace: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ListRequest {
+    pub server: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DatabaseView {
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub kind: str,
+    pub image: str,
+    pub active_release: i64,
+    pub status: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DatabaseList {
+    pub databases: Vec<vessel.db.DatabaseView>,
+}
+
+/// How to reach a database: who signs in, with which secret, to which database in it.
+@derive(std.Eq)
+pub struct Access {
+    pub user: str,
+    pub db: str,
+    /// Name of the secret with that user's password.
+    pub secret: str,
+    /// User and secret for dumps and restores. The same as above except for MySQL.
+    pub admin: str,
+    pub admin_secret: str,
+}
+
+pub fn known(kind: str) -> bool {
+    kind == vessel.db.POSTGRES || kind == vessel.db.MYSQL || kind == vessel.db.MONGODB || kind == vessel.db.VALKEY
+}
+
+/// What a manifest gets wrong about a database, each to be read after its name.
+pub fn spec_issues(w: vessel.model.WorkloadSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    if !vessel.db.known(w.database.clone()) { out.push("must be postgres, mysql, mongodb or valkey, not '${w.database}'") }
+    if w.volume.len() == 0u64 { out.push("needs a volume") }
+    if w.replicas != 1u64 { out.push("must have one replica") }
+    if w.routes.len() > 0u64 { out.push("cannot have routes; only apps of the same environment reach it") }
+    if w.name.contains("_") { out.push("must not have '_' in its name, which is also its host name") }
+    if w.image.len() > 0u64 && vessel.db.series(w.database.clone(), w.image.clone()).len() == 0u64 { out.push("needs an image with a version, such as postgres:18.7-alpine@sha256:...") }
+    out
+}
+
+priv fn setting(name: str, value: str) -> vessel.model.EnvVar {
+    vessel.model.EnvVar { name: name.clone(), value: value.clone() }
+}
+
+/// Reads its password from standard input, so that no argument shows it. `sh -c` runs as root and the
+/// entrypoint then changes to the user of the server.
+const VALKEY_START: str = r#"exec docker-entrypoint.sh valkey-server - --appendonly yes --dir /data <<EOF
+requirepass $(cat /run/secrets/VALKEY_PASSWORD)
+EOF"#
+
+/// The workload that `db.create` makes. `kind` must be known.
+pub fn template(kind: str, name: str, memory: str) -> vessel.model.WorkloadSpec {
+    let w = vessel.model.WorkloadSpec { name: name.clone(), image: "", volume: "${name}-data", memory: memory.clone(), exposure: "internal", database: kind.clone() }
+    if kind == vessel.db.POSTGRES {
+        w.image = vessel.db.POSTGRES_IMAGE.clone()
+        // Since version 18 the image keeps its data in a directory of the version below this one.
+        w.mount_path = "/var/lib/postgresql"
+        w.env = [vessel.db.setting("POSTGRES_USER", "app"), vessel.db.setting("POSTGRES_DB", "app"), vessel.db.setting("POSTGRES_PASSWORD_FILE", "/run/secrets/POSTGRES_PASSWORD")]
+        w.secrets = ["POSTGRES_PASSWORD"]
+    } else if kind == vessel.db.MYSQL {
+        w.image = vessel.db.MYSQL_IMAGE.clone()
+        w.mount_path = "/var/lib/mysql"
+        w.env = [
+            vessel.db.setting("MYSQL_USER", "app"),
+            vessel.db.setting("MYSQL_DATABASE", "app"),
+            vessel.db.setting("MYSQL_PASSWORD_FILE", "/run/secrets/MYSQL_PASSWORD"),
+            vessel.db.setting("MYSQL_ROOT_PASSWORD_FILE", "/run/secrets/MYSQL_ROOT_PASSWORD"),
+        ]
+        w.secrets = ["MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD"]
+    } else if kind == vessel.db.MONGODB {
+        w.image = vessel.db.MONGODB_IMAGE.clone()
+        w.mount_path = "/data/db"
+        w.env = [vessel.db.setting("MONGO_INITDB_ROOT_USERNAME", "app"), vessel.db.setting("MONGO_INITDB_DATABASE", "app"), vessel.db.setting("MONGO_INITDB_ROOT_PASSWORD_FILE", "/run/secrets/MONGO_PASSWORD")]
+        w.secrets = ["MONGO_PASSWORD"]
+    } else {
+        w.image = vessel.db.VALKEY_IMAGE.clone()
+        w.mount_path = "/data"
+        w.command = ["sh", "-c", vessel.db.VALKEY_START.clone()]
+        w.secrets = ["VALKEY_PASSWORD"]
+    }
+    w
+}
+
+priv fn env_of(w: vessel.model.WorkloadSpec, name: str, fallback: str) -> str {
+    for e in w.env { if e.name == name { return e.value.clone() } }
+    fallback.clone()
+}
+
+/// The secret behind a `..._FILE` variable, if it is one of the workload's own.
+priv fn secret_of(w: vessel.model.WorkloadSpec, variable: str, fallback: str) -> str {
+    let name: str = vessel.db.env_of(w.clone(), variable, "/run/secrets/${fallback}").replace("/run/secrets/", "")
+    if w.secrets.contains(name.clone()) { name } else { "" }
+}
+
+pub fn access(w: vessel.model.WorkloadSpec) -> vessel.db.Access {
+    if w.database == vessel.db.POSTGRES {
+        let user: str = vessel.db.env_of(w.clone(), "POSTGRES_USER", "postgres")
+        let secret: str = vessel.db.secret_of(w.clone(), "POSTGRES_PASSWORD_FILE", "POSTGRES_PASSWORD")
+        return Access { user: user.clone(), db: vessel.db.env_of(w, "POSTGRES_DB", user.clone()), secret: secret.clone(), admin: user, admin_secret: secret }
+    }
+    if w.database == vessel.db.MYSQL {
+        return Access {
+            user: vessel.db.env_of(w.clone(), "MYSQL_USER", "root"),
+            db: vessel.db.env_of(w.clone(), "MYSQL_DATABASE", ""),
+            secret: vessel.db.secret_of(w.clone(), "MYSQL_PASSWORD_FILE", "MYSQL_PASSWORD"),
+            admin: "root",
+            admin_secret: vessel.db.secret_of(w, "MYSQL_ROOT_PASSWORD_FILE", "MYSQL_ROOT_PASSWORD"),
+        }
+    }
+    if w.database == vessel.db.MONGODB {
+        let user: str = vessel.db.env_of(w.clone(), "MONGO_INITDB_ROOT_USERNAME", "")
+        let secret: str = vessel.db.secret_of(w.clone(), "MONGO_INITDB_ROOT_PASSWORD_FILE", "MONGO_PASSWORD")
+        return Access { user: user.clone(), db: vessel.db.env_of(w, "MONGO_INITDB_DATABASE", "app"), secret: secret.clone(), admin: user, admin_secret: secret }
+    }
+    let secret: str = vessel.db.secret_of(w, "VALKEY_PASSWORD_FILE", "VALKEY_PASSWORD")
+    Access { user: "default", db: "0", secret: secret.clone(), admin: "default", admin_secret: secret }
+}
+
+/// Image name without tag and digest, and without the parts that Docker adds by itself.
+pub fn repository(image: str) -> str {
+    let name: str = (image.split("@").get_cloned(0u64) ?? "").clone()
+    let parts: Vec<str> = name.split("/")
+    let last: str = parts.get_cloned(parts.len() - 1u64) ?? ""
+    let out: str = ""
+    for i in 0..parts.len() {
+        let part: str = if i + 1u64 == parts.len() { last.split(":").get_cloned(0u64) ?? "" } else { parts[i].clone() }
+        let implied: bool = i + 1u64 < parts.len() && ((i == 0u64 && (part == "docker.io" || part == "index.docker.io")) || part == "library")
+        if !implied { out = if out.len() == 0u64 { part.clone() } else { "${out}/${part}" } }
+    }
+    out
+}
+
+pub fn tag(image: str) -> str {
+    let name: str = image.split("@").get_cloned(0u64) ?? ""
+    let parts: Vec<str> = name.split("/")
+    let last: str = parts.get_cloned(parts.len() - 1u64) ?? ""
+    last.split(":").get_cloned(1u64) ?? ""
+}
+
+/// The part of the version that decides whether an image can read existing data, or "" without a version.
+/// PostgreSQL and Valkey change their files with the first number, MySQL and MongoDB with the first two.
+pub fn series(kind: str, image: str) -> str {
+    let text: str = vessel.db.tag(image)
+    // Images with extensions carry both versions: `0.8.1-pg18`.
+    if kind == vessel.db.POSTGRES && text.contains("pg") {
+        let parts: Vec<str> = text.split("pg")
+        text = parts.get_cloned(parts.len() - 1u64) ?? ""
+    }
+    let wanted: u64 = if kind == vessel.db.MYSQL || kind == vessel.db.MONGODB { 2u64 } else { 1u64 }
+    let numbers: Vec<str> = (text.split("-").get_cloned(0u64) ?? "").split(".")
+    let out: str = ""
+    for i in 0u64..wanted {
+        let n: str = numbers.get_cloned(i) ?? ""
+        if n.len() == 0u64 { return "" }
+        for j in 0..n.len() { if n.byte(j) < '0' || n.byte(j) > '9' { return "" } }
+        out = if i == 0u64 { n } else { "${out}.${n}" }
+    }
+    out
+}
+
+/// Fails when `image` could not read what the database has stored, or when a restore is under way.
+pub fn require_deployable(w: vessel.model.WorkloadSpec, p: vessel.store.PlacementRow, image: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if w.database.len() == 0u64 { return }
+    vessel.db.require_no_restore(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())?
+    let current: str = w.image.clone()
+    if p.active_release > 0i64 {
+        match vessel.store.get_release(p.active_release)? { Option.Some(rel) => current = rel.image.clone(), Option.None => () }
+    }
+    let was: str = vessel.db.series(w.database.clone(), current.clone())
+    let next: str = vessel.db.series(w.database.clone(), image.clone())
+    if next.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "a database needs an image with a version, such as NAME:18.7@sha256:..." } }
+    if vessel.db.repository(current.clone()) != vessel.db.repository(image.clone()) {
+        fail vessel.err.VError.Conflict { message: "'${w.name}' runs '${vessel.db.repository(current)}'; another image may not be able to read its data. Make a new database and restore a backup into it" }
+    }
+    if was.len() > 0u64 && was != next {
+        fail vessel.err.VError.Conflict { message: "'${w.name}' has the data of version ${was} and ${next} cannot take it over. Only updates within ${was} are possible" }
+    }
+    // The two families sort text in different ways, which silently breaks existing indexes.
+    if vessel.db.tag(current).contains("alpine") != vessel.db.tag(image).contains("alpine") {
+        fail vessel.err.VError.Conflict { message: "'${w.name}' cannot change between the alpine image and the other one: they sort text differently" }
+    }
+}
+
+pub fn require_no_restore(server: str, project: str, environment: str, workload: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let target: str = vessel.deploy.job_target(server, project, environment, workload.clone())
+    if vessel.store.open_jobs(target, vessel.store.now_ns())?.contains("restore") {
+        fail vessel.err.VError.Conflict { message: "a backup is being restored into '${workload}'; wait until it is done" }
+    }
+}
+
+/// Fails when one of `names` is the password of a database that has it in its files already. The server only
+/// reads it on its first start, so a new value would lock everybody out. `workload` "" is the environment.
+pub fn require_free_names(server: str, project: str, environment: str, workload: str, names: Vec<str>, rows: Vec<vessel.store.SettingRow>) needs { sql.Db } fails { vessel.err.VError } {
+    for row in vessel.store.list_workloads(server.clone(), project.clone(), environment.clone())? {
+        if workload.len() > 0u64 && row.name != workload { continue }
+        let w: vessel.model.WorkloadSpec = match vessel.model.decode_json<vessel.model.WorkloadSpec>(row.spec.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+        if w.database.len() == 0u64 || vessel.store.list_releases(server.clone(), project.clone(), environment.clone(), row.name.clone())?.len() == 0u64 { continue }
+        for s in vessel.settings.effective(rows.clone(), row.name.clone()) {
+            // The first value is welcome: it moves a password from a file on the server into Vessel.
+            if (workload.len() > 0u64 || s.workload.len() == 0u64) && w.secrets.contains(s.name.clone()) && names.contains(s.name.clone()) {
+                fail vessel.err.VError.Conflict { message: "'${s.name}' is the password of the database '${row.name}', which keeps the one it was created with" }
+            }
+        }
+    }
+}
+
+/// Succeeds once the database takes connections from outside. The images start a private server while they
+/// create the data files, so each check goes where that one does not listen.
+pub fn ping(compose_path: str, w: vessel.model.WorkloadSpec) -> vessel.exec.RunSpec {
+    let script: str = if w.database == vessel.db.POSTGRES {
+        r#"pg_isready -q -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}""#
+    } else if w.database == vessel.db.MYSQL {
+        "mysqladmin ping -h 127.0.0.1 --silent"
+    } else if w.database == vessel.db.MONGODB {
+        r#"mongosh --quiet --host "$(hostname)" --eval 'db.runCommand({ping:1}).ok' | grep -q 1"#
+    } else {
+        r#"export VALKEYCLI_AUTH="$(cat "/run/secrets/$1")" REDISCLI_AUTH="$(cat "/run/secrets/$1")"; valkey-cli -h 127.0.0.1 ping | grep -q PONG"#
+    }
+    vessel.exec.RunSpec {
+        argv: ["docker", "compose", "-f", compose_path.clone(), "exec", "-T", w.name.clone(), "sh", "-c", script, "sh", vessel.db.access(w.clone()).secret],
+        timeout_ns: 20_000_000_000u64,
+    }
+}
+
+/// 64 random hex digits.
+pub fn random_hex(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let res: vessel.exec.RunResult = run(vessel.exec.RunSpec { argv: ["od", "-An", "-v", "-N32", "-tx1", "/dev/urandom"], timeout_ns: 5_000_000_000u64 })
+    let out: str = res.stdout.replace(" ", "").replace("\n", "")
+    let good: bool = res.ok && out.len() == 64u64
+    for i in 0..out.len() { let c: u8 = out.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { good = false } }
+    if !good { fail vessel.err.VError.Execution { message: "cannot read random numbers for a password" } }
+    out
+}
+
+/// Records a new database and prepares its first deploy. After a failure the same call goes on where it
+/// stopped, with the passwords it has: the data files may exist by then and only open with those.
+pub fn prepare_create(req: vessel.db.CreateRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (vessel.deploy.Prepared, str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "db.create") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot create databases" } }
+    if !vessel.db.known(req.kind.clone()) { fail vessel.err.VError.BadRequest { message: "unknown database '${req.kind}'; use postgres, mysql, mongodb or valkey" } }
+    if !vessel.model.valid_name(req.name.clone()) || req.name.len() > 40u64 || req.name.contains("_") {
+        fail vessel.err.VError.BadRequest { message: "a database name has at most 40 lowercase letters, digits and '-'" }
+    }
+    let spec: vessel.model.WorkloadSpec = vessel.db.template(req.kind.clone(), req.name.clone(), req.memory.clone())
+    let target: str = vessel.deploy.job_target(req.server.clone(), req.project.clone(), req.environment.clone(), req.name.clone())
+    for row in vessel.store.list_workloads(req.server.clone(), req.project.clone(), req.environment.clone())? {
+        let w: vessel.model.WorkloadSpec = match vessel.model.decode_json<vessel.model.WorkloadSpec>(row.spec.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+        if row.name != req.name {
+            if w.volume == spec.volume { fail vessel.err.VError.Conflict { message: "'${row.name}' uses the volume '${w.volume}' already" } }
+            continue
+        }
+        if w.database != req.kind { fail vessel.err.VError.Conflict { message: "'${req.name}' exists already in '${req.project}/${req.environment}'" } }
+        match vessel.store.get_placement(req.server.clone(), req.project.clone(), req.environment.clone(), req.name.clone())? {
+            Option.Some(p) => if p.active_release > 0i64 { fail vessel.err.VError.Conflict { message: "the database '${req.name}' runs already" } },
+            Option.None => (),
+        }
+        if vessel.store.open_jobs(target.clone(), vessel.store.now_ns())?.len() > 0u64 { fail vessel.err.VError.Conflict { message: "'${req.name}' is being created right now" } }
+        // A newer Vessel may pin a newer version, but the files belong to the one that was tried first.
+        let memory: str = spec.memory.clone()
+        spec = w
+        if memory.len() > 0u64 { spec.memory = memory }
+    }
+    // Needs `age`, so it comes before anything is recorded.
+    let (public, new_key) = vessel.settings.recipient(state_dir.clone(), run)?
+    let manifest = vessel.model.Manifest { project: req.project.clone(), environment: req.environment.clone(), destination: req.server.clone(), workloads: [spec.clone()] }
+    let plan = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest, inventory: req.inventory.clone() }, principal.clone(), role.clone())?
+    let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: plan.plan_id }, principal.clone(), role.clone(), { op => vessel.edge.memory_provider(op) })?
+    let stored: Vec<vessel.store.SettingRow> = vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())?
+    let next: Vec<vessel.store.SettingRow> = []
+    let at: i64 = vessel.store.now_ns()
+    for name in spec.secrets {
+        let have: bool = false
+        for s in stored { if s.workload == req.name && s.name == name && s.deleted == 0i64 && s.secret == 1i64 { have = true } }
+        if !have {
+            let value: str = vessel.settings.encrypt(public.clone(), vessel.db.random_hex(run)?, run)?
+            next.push(vessel.store.SettingRow { workload: req.name.clone(), name: name.clone(), secret: 1i64, value, deleted: 0i64, updated_at: at, updated_by: principal.clone() })
+        }
+    }
+    if next.len() > 0u64 { vessel.store.put_settings(req.server.clone(), req.project.clone(), req.environment.clone(), next)? }
+    vessel.store.insert_event(at, principal.clone(), role.clone(), "db.create", target, "ok", req.kind.clone())?
+    let deploy = vessel.deploy.DeployRequest { server: req.server.clone(), project: req.project.clone(), environment: req.environment.clone(), workload: req.name.clone(), image: spec.image.clone() }
+    (vessel.deploy.prepare_deploy(deploy, principal, role, state_dir)?, new_key)
+}
+
+/// Letters, digits, `-`, `_`, `.` and `~` stay; everything else becomes `%XX`.
+pub fn percent(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let hex: str = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c / 16u8).to_u64()))
+            out.push_byte(hex.byte((c % 16u8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn url(w: vessel.model.WorkloadSpec, password: str) -> str {
+    let a: vessel.db.Access = vessel.db.access(w.clone())
+    let who: str = "${vessel.db.percent(a.user.clone())}:${vessel.db.percent(password)}@${w.name}"
+    let db: str = vessel.db.percent(a.db.clone())
+    if w.database == vessel.db.POSTGRES { return "postgresql://${who}:5432/${db}" }
+    if w.database == vessel.db.MYSQL { return "mysql://${who}:3306/${db}" }
+    if w.database == vessel.db.MONGODB { return "mongodb://${who}:27017/${db}?authSource=admin" }
+    "redis://${who}:6379/0"
+}
+
+/// The stored spec of a database; fails for any other workload.
+pub fn load(server: str, project: str, environment: str, workload: str) -> vessel.model.WorkloadSpec needs { sql.Db } fails { vessel.err.VError } {
+    let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(server, project, environment, workload.clone())?
+    if w.database.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "'${workload}' is not a database; its manifest needs the field \"database\"" } }
+    w
+}
+
+/// Decrypts the password that Vessel has under `secret` for this database.
+pub fn password(server: str, project: str, environment: str, workload: str, secret: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    for s in vessel.settings.effective(vessel.store.list_settings(server, project, environment)?, workload.clone()) {
+        if s.name == secret && s.secret == 1i64 {
+            return vessel.settings.unlock([vessel.settings.NamedValue { name: secret.clone(), value: s.value.clone() }], run)?[0].value.clone()
+        }
+    }
+    fail vessel.err.VError.Conflict { message: "Vessel does not have the password of '${workload}'. If it is in a file on the server, store it once with: vessel secrets set ${if secret.len() > 0u64 { secret.clone() } else { "NAME" }} --workload ${workload}" }
+}
+
+/// Stores the address of a database, password included, as a secret of one app. The app gets it with its
+/// next deploy. The address never leaves the server.
+pub fn connect(req: vessel.db.ConnectRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.settings.ChangeResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "db.connect") || !vessel.policy.env_allowed(role.clone(), "db.connect", req.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot connect apps to databases in '${req.environment}'" }
+    }
+    let w: vessel.model.WorkloadSpec = vessel.db.load(req.server.clone(), req.project.clone(), req.environment.clone(), req.database.clone())?
+    if req.workload.len() == 0u64 || req.workload == req.database { fail vessel.err.VError.BadRequest { message: "name the app that gets the address" } }
+    if !req.replace {
+        for s in vessel.settings.effective(vessel.store.list_settings(req.server.clone(), req.project.clone(), req.environment.clone())?, req.workload.clone()) {
+            if s.name == req.name { fail vessel.err.VError.Conflict { message: "'${req.workload}' has '${req.name}' already; choose another name or replace it" } }
+        }
+    }
+    let pw: str = vessel.db.password(req.server.clone(), req.project.clone(), req.environment.clone(), req.database.clone(), vessel.db.access(w.clone()).secret, run)?
+    let set = vessel.settings.SetRequest {
+        server: req.server.clone(),
+        project: req.project.clone(),
+        environment: req.environment.clone(),
+        workload: req.workload.clone(),
+        secret: true,
+        values: [vessel.settings.NamedValue { name: req.name.clone(), value: vessel.db.url(w, pw) }],
+    }
+    vessel.settings.set(set, principal, role, state_dir, run)?
+}
+
+pub fn list(req: vessel.db.ListRequest, role: str) -> vessel.db.DatabaseList needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "db.list") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot list databases" } }
+    let databases: Vec<vessel.db.DatabaseView> = []
+    for p in vessel.store.list_placements(req.server.clone())? {
+        let w: vessel.model.WorkloadSpec = vessel.deploy.load_spec(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())?
+        if w.database.len() > 0u64 {
+            let image: str = match vessel.store.get_release(p.active_release)? { Option.Some(r) => r.image.clone(), Option.None => w.image.clone() }
+            databases.push(DatabaseView { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), kind: w.database.clone(), image, active_release: p.active_release, status: p.status.clone() })
+        }
+    }
+    DatabaseList { databases }
+}

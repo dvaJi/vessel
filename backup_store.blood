@@ -1,0 +1,143 @@
+// vessel.backup.store - rows of the three backup tables: where backups go, when they run, and which exist.
+namespace vessel.backup.store;
+
+/// The keys and the repository password are encrypted. No Show: they must not end up in a message.
+@derive(sql.Row, Eq)
+pub struct TargetRow {
+    pub server: str,
+    pub name: str,
+    /// s3 or r2; only the panel makes a difference.
+    pub kind: str,
+    pub endpoint: str,
+    pub r#region: str,
+    pub bucket: str,
+    pub path: str,
+    pub access_key: str,
+    pub secret_key: str,
+    pub password: str,
+    /// setup, ready or failed.
+    pub state: str,
+    pub error: str,
+    pub updated_at: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct PlanRow {
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub target: str,
+    /// 6h, daily or weekly.
+    pub every: str,
+    /// Hour of the day in UTC.
+    pub hour: i64,
+    /// 0 is Sunday. Only for weekly.
+    pub weekday: i64,
+    pub keep_daily: i64,
+    pub keep_weekly: i64,
+    pub keep_monthly: i64,
+    pub next_run: i64,
+}
+
+/// One snapshot in a repository. The repository is what counts; this is a copy for lists.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct BackupRow {
+    pub server: str,
+    pub target: str,
+    pub snapshot: str,
+    /// Server that made it: another one when a repository was taken over.
+    pub source: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub engine: str,
+    /// Name of the database inside the server.
+    pub db: str,
+    /// scheduled, manual or safety.
+    pub kind: str,
+    pub at: i64,
+    pub size: i64,
+}
+
+const TARGET: str = "SELECT server, name, kind, endpoint, region, bucket, path, access_key, secret_key, password, state, error, updated_at FROM backup_targets"
+const PLAN: str = "SELECT server, project, environment, workload, target, every, hour, weekday, keep_daily, keep_weekly, keep_monthly, next_run FROM backup_plans"
+const BACKUP: str = "SELECT server, target, snapshot, source, project, environment, workload, engine, db, kind, at, size FROM backups"
+
+priv fn failed(e: sql.Error) -> vessel.err.VError {
+    vessel.err.VError.Storage { message: std.text.show(e) }
+}
+
+priv fn change(text: str, params: Vec<sql.Val>) -> u64 needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.exec(text, params)?.to_u64() } catch { e => fail vessel.backup.store.failed(e) }
+}
+
+/// `server` "" lists every server.
+pub fn targets(server: str) -> Vec<TargetRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<TargetRow>("${vessel.backup.store.TARGET} WHERE ? = '' OR server = ? ORDER BY server, name", [sql.text(server), sql.text(server)])? } catch { e => fail vessel.backup.store.failed(e) }
+}
+
+pub fn target(server: str, name: str) -> Option<TargetRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_opt<TargetRow>("${vessel.backup.store.TARGET} WHERE server = ? AND name = ?", [sql.text(server), sql.text(name)])? } catch { e => fail vessel.backup.store.failed(e) }
+}
+
+pub fn put_target(t: TargetRow) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.backup.store.change(
+        "INSERT OR REPLACE INTO backup_targets(server, name, kind, endpoint, region, bucket, path, access_key, secret_key, password, state, error, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(t.server.clone()), sql.text(t.name.clone()), sql.text(t.kind.clone()), sql.text(t.endpoint.clone()), sql.text(t.r#region.clone()), sql.text(t.bucket.clone()), sql.text(t.path.clone()), sql.text(t.access_key.clone()), sql.text(t.secret_key.clone()), sql.text(t.password.clone()), sql.text(t.state.clone()), sql.text(t.error.clone()), sql.int(t.updated_at)],
+    )?
+}
+
+pub fn set_target_state(server: str, name: str, state: str, error: str) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.backup.store.change("UPDATE backup_targets SET state = ?, error = ? WHERE server = ? AND name = ?", [sql.text(state), sql.text(error), sql.text(server), sql.text(name)])?
+}
+
+pub fn remove_target(server: str, name: str) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.backup.store.change("DELETE FROM backups WHERE server = ? AND target = ?", [sql.text(server), sql.text(name)])?
+    let _ = vessel.backup.store.change("DELETE FROM backup_targets WHERE server = ? AND name = ?", [sql.text(server), sql.text(name)])?
+}
+
+pub fn plans(server: str) -> Vec<PlanRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<PlanRow>("${vessel.backup.store.PLAN} WHERE ? = '' OR server = ? ORDER BY server, project, environment, workload", [sql.text(server), sql.text(server)])? } catch { e => fail vessel.backup.store.failed(e) }
+}
+
+pub fn due(now: i64) -> Vec<PlanRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<PlanRow>("${vessel.backup.store.PLAN} WHERE next_run <= ? ORDER BY next_run", [sql.int(now)])? } catch { e => fail vessel.backup.store.failed(e) }
+}
+
+pub fn plan(server: str, project: str, environment: str, workload: str) -> Option<PlanRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<PlanRow>("${vessel.backup.store.PLAN} WHERE server = ? AND project = ? AND environment = ? AND workload = ?", [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)])?
+    } catch { e => fail vessel.backup.store.failed(e) }
+}
+
+pub fn put_plan(p: PlanRow) needs { sql.Db } fails { vessel.err.VError } {
+    let _ = vessel.backup.store.change(
+        "INSERT OR REPLACE INTO backup_plans(server, project, environment, workload, target, every, hour, weekday, keep_daily, keep_weekly, keep_monthly, next_run) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(p.server.clone()), sql.text(p.project.clone()), sql.text(p.environment.clone()), sql.text(p.workload.clone()), sql.text(p.target.clone()), sql.text(p.every.clone()), sql.int(p.hour), sql.int(p.weekday), sql.int(p.keep_daily), sql.int(p.keep_weekly), sql.int(p.keep_monthly), sql.int(p.next_run)],
+    )?
+}
+
+pub fn remove_plan(server: str, project: str, environment: str, workload: str) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    vessel.backup.store.change("DELETE FROM backup_plans WHERE server = ? AND project = ? AND environment = ? AND workload = ?", [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)])? > 0u64
+}
+
+/// Newest first.
+pub fn backups(server: str) -> Vec<BackupRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<BackupRow>("${vessel.backup.store.BACKUP} WHERE ? = '' OR server = ? ORDER BY at DESC, snapshot", [sql.text(server), sql.text(server)])? } catch { e => fail vessel.backup.store.failed(e) }
+}
+
+/// Makes the copy equal to what the repository of one target holds.
+pub fn replace_backups(server: str, target: str, rows: Vec<BackupRow>) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.tx_write({ mut tx =>
+            let _ = tx.exec(vessel.store.bound("DELETE FROM backups WHERE server = ? AND target = ?", [sql.text(server.clone()), sql.text(target.clone())]))?
+            for b in rows {
+                let _ = tx.exec(vessel.store.bound(
+                    "INSERT OR REPLACE INTO backups(server, target, snapshot, source, project, environment, workload, engine, db, kind, at, size) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [sql.text(server.clone()), sql.text(target.clone()), sql.text(b.snapshot.clone()), sql.text(b.source.clone()), sql.text(b.project.clone()), sql.text(b.environment.clone()), sql.text(b.workload.clone()), sql.text(b.engine.clone()), sql.text(b.db.clone()), sql.text(b.kind.clone()), sql.int(b.at), sql.int(b.size)],
+                ))?
+            }
+        })?
+    } catch { e => fail vessel.backup.store.failed(e) }
+}

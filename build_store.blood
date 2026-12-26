@@ -1,0 +1,91 @@
+// vessel.build.store - rows of the two tables for builds: what was built, and which branches are watched.
+namespace vessel.build.store;
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct BuildRow {
+    /// Id of the build's job.
+    pub job: i64,
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub repo: str,
+    pub branch: str,
+    pub commit_id: str,
+    pub message: str,
+    pub author: str,
+    pub builder: str,
+    pub image: str,
+    /// Docker's id of the image; "" when there is none, or when it was removed.
+    pub image_id: str,
+    /// Job that started the image, or 0.
+    pub deploy_job: i64,
+    pub created_at: i64,
+}
+
+/// What the last look at a branch brought.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct WatchRow {
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    /// REPO@BRANCH that `head` belongs to.
+    pub source: str,
+    pub head: str,
+    pub checked_at: i64,
+    pub error: str,
+}
+
+const BUILD: str = "SELECT job, server, project, environment, workload, repo, branch, commit_id, message, author, builder, image, image_id, deploy_job, created_at FROM builds"
+const HERE: str = "WHERE server = ? AND project = ? AND environment = ? AND workload = ?"
+
+priv fn failed(e: sql.Error) -> vessel.err.VError {
+    vessel.err.VError.Storage { message: std.text.show(e) }
+}
+
+priv fn change(text: str, params: Vec<sql.Val>) needs { sql.Db } fails { vessel.err.VError } {
+    try { let _ = sql.exec(text, params)? } catch { e => fail vessel.build.store.failed(e) }
+}
+
+pub fn put(b: BuildRow) needs { sql.Db } fails { vessel.err.VError } {
+    vessel.build.store.change(
+        "INSERT OR REPLACE INTO builds(job, server, project, environment, workload, repo, branch, commit_id, message, author, builder, image, image_id, deploy_job, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.int(b.job), sql.text(b.server.clone()), sql.text(b.project.clone()), sql.text(b.environment.clone()), sql.text(b.workload.clone()), sql.text(b.repo.clone()), sql.text(b.branch.clone()), sql.text(b.commit_id.clone()), sql.text(b.message.clone()), sql.text(b.author.clone()), sql.text(b.builder.clone()), sql.text(b.image.clone()), sql.text(b.image_id.clone()), sql.int(b.deploy_job), sql.int(b.created_at)],
+    )?
+}
+
+pub fn get(job: i64) -> Option<BuildRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_opt<BuildRow>("${BUILD} WHERE job = ?", [sql.int(job)])? } catch { e => fail vessel.build.store.failed(e) }
+}
+
+/// Newest first.
+pub fn list(server: str, project: str, environment: str, workload: str, limit: i64) -> Vec<BuildRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_as<BuildRow>("${BUILD} ${HERE} ORDER BY job DESC LIMIT ?", [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload), sql.int(limit)])?
+    } catch { e => fail vessel.build.store.failed(e) }
+}
+
+/// The build that made an image, if it was for this very app.
+pub fn of_image(server: str, project: str, environment: str, workload: str, image: str) -> Option<BuildRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<BuildRow>("${BUILD} ${HERE} AND image = ?", [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload), sql.text(image)])?
+    } catch { e => fail vessel.build.store.failed(e) }
+}
+
+pub fn forget_image(job: i64) needs { sql.Db } fails { vessel.err.VError } {
+    vessel.build.store.change("UPDATE builds SET image_id = '' WHERE job = ?", [sql.int(job)])?
+}
+
+pub fn watch(server: str, project: str, environment: str, workload: str) -> Option<WatchRow> needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        sql.query_opt<WatchRow>("SELECT server, project, environment, workload, source, head, checked_at, error FROM git_watch ${HERE}", [sql.text(server), sql.text(project), sql.text(environment), sql.text(workload)])?
+    } catch { e => fail vessel.build.store.failed(e) }
+}
+
+pub fn put_watch(w: WatchRow) needs { sql.Db } fails { vessel.err.VError } {
+    vessel.build.store.change(
+        "INSERT OR REPLACE INTO git_watch(server, project, environment, workload, source, head, checked_at, error) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        [sql.text(w.server.clone()), sql.text(w.project.clone()), sql.text(w.environment.clone()), sql.text(w.workload.clone()), sql.text(w.source.clone()), sql.text(w.head.clone()), sql.int(w.checked_at), sql.text(w.error.clone())],
+    )?
+}
