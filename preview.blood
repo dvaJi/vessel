@@ -149,7 +149,9 @@ pub fn list(a: vessel.build.AppName, role: str) -> vessel.preview.PreviewList ne
             Option.None => (),
         }
         if p.state == vessel.preview.store.STOPPED { status = "stopped" } else if p.state != vessel.preview.store.OPEN { status = "closing" } else if !vessel.preview.may_build(p.clone()) { status = "approval" }
-        previews.push(PreviewView { preview: p.clone(), status, build })
+        let shown: vessel.preview.store.PreviewRow = p.clone()
+        shown.edge = ""
+        previews.push(PreviewView { preview: shown, status, build })
     }
     let seen: Seen = vessel.preview.last_look(a)?
     PreviewList { spec: w.git.previews.clone(), previews, checked_at: seen.at, error: seen.error.clone() }
@@ -199,12 +201,13 @@ priv fn refresh(a: vessel.build.AppName, w: vessel.model.WorkloadSpec, run: (ves
     let pulls: Vec<vessel.github.Pull> = vessel.github.pulls(w.git.repo.clone(), run)?
     let rows: Vec<vessel.preview.store.PreviewRow> = vessel.preview.store.of_app(a.server.clone(), a.project.clone(), a.environment.clone(), a.workload.clone())?
     let known: Vec<i64> = []
+    let edge: str = vessel.preview.edge_now(a.clone())?
     for p in rows {
         known.push(p.pr)
         if p.state == vessel.preview.store.CLOSING || p.state == vessel.preview.store.STOPPING { continue }
         let now: Option<vessel.github.Pull> = Option.None
         for x in pulls { if x.number == p.pr { now = Option.Some(x.clone()) } }
-        let same: bool = p.repo == w.git.repo && p.host == vessel.model.preview_host(w.git.previews.clone(), p.pr) && p.exposure == w.git.previews.exposure
+        let same: bool = p.repo == w.git.repo && p.host == vessel.model.preview_host(w.git.previews.clone(), p.pr) && p.exposure == w.git.previews.exposure && (p.edge.len() == 0u64 || p.edge == edge)
         // Not in the list is no proof: there may be more pull requests than Vessel reads.
         let x: vessel.github.Pull = if !same { vessel.github.Pull { number: p.pr, title: "", author: "", open: false, head: "", fork: false } } else { match now { Option.Some(x) => x.clone(), Option.None => vessel.github.pull(w.git.repo.clone(), p.pr, run)? } }
         let next: vessel.preview.store.PreviewRow = p.clone()
@@ -224,14 +227,16 @@ priv fn refresh(a: vessel.build.AppName, w: vessel.model.WorkloadSpec, run: (ves
         vessel.preview.save(vessel.preview.store.PreviewRow {
             server: a.server.clone(), project: a.project.clone(), environment: a.environment.clone(), workload: a.workload.clone(), pr: x.number, name: vessel.preview.name_of(a.workload.clone(), x.number),
             host: vessel.model.preview_host(w.git.previews.clone(), x.number), exposure: w.git.previews.exposure.clone(), repo: w.git.repo.clone(), title: x.title.clone(), author: x.author.clone(),
-            fork: if x.fork { 1i64 } else { 0i64 }, head: x.head.clone(), approved: "", approved_by: "", built: "", state: vessel.preview.store.OPEN.clone(), error: "", access_app_id: "", updated_at: 0i64,
+            fork: if x.fork { 1i64 } else { 0i64 }, head: x.head.clone(), approved: "", approved_by: "", built: "", state: vessel.preview.store.OPEN.clone(), error: "", edge: "", updated_at: 0i64,
         })?
     }
 }
 
-priv fn edge_op(kind: str, p: vessel.preview.store.PreviewRow, target: str) -> vessel.edge.EdgeOp needs { sql.Db } fails { vessel.err.VError } {
-    let text: str = vessel.store.get_meta("${EDGE}${vessel.preview.key(vessel.preview.app_of(p.clone()))}")?
-    let r: vessel.model.PlanRoute = match vessel.model.decode_json<vessel.model.PlanRoute>(text) { Result.Ok(r) => r, Result.Err(_) => fail vessel.err.VError.Conflict { message: "apply a plan with the previews first" } }
+/// What an address of this app needs today, as JSON.
+priv fn edge_now(a: vessel.build.AppName) -> str needs { sql.Db } fails { vessel.err.VError } { vessel.store.get_meta("${EDGE}${vessel.preview.key(a)}")? }
+
+priv fn edge_op(kind: str, p: vessel.preview.store.PreviewRow, target: str) -> vessel.edge.EdgeOp fails { vessel.err.VError } {
+    let r: vessel.model.PlanRoute = match vessel.model.decode_json<vessel.model.PlanRoute>(p.edge.clone()) { Result.Ok(r) => r, Result.Err(_) => fail vessel.err.VError.Conflict { message: "apply a plan with the previews first" } }
     vessel.edge.EdgeOp { kind: kind.clone(), host: p.host.clone(), zone: r.zone.clone(), target: target.clone(), project: p.project.clone(), environment: vessel.preview.store.ENVIRONMENT.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: "http://127.0.0.1:${r.host_port}", cover: r.host.replace("{pr}", "*") }
 }
 
@@ -244,20 +249,21 @@ priv fn publish(mut p: vessel.preview.store.PreviewRow, edge: (vessel.edge.EdgeO
         }
         Option.None => (),
     }
+    // Kept with the preview, so that it goes the way it came.
+    p.edge = vessel.preview.edge_now(vessel.preview.app_of(p.clone()))?
+    vessel.preview.save(p.clone())?
     let access: str = ""
     if p.exposure == vessel.model.EXPOSURE_ACCESS {
-        let made = edge(vessel.preview.edge_op(vessel.edge.OP_ENSURE_ACCESS, p.clone(), p.name.clone())?)
-        if !made.ok { fail vessel.err.VError.Execution { message: "cannot protect ${p.host}: ${made.error}" } }
-        access = made.id.clone()
-        // One that was there before is somebody else's, and stays when the preview goes.
-        if made.made { p.access_app_id = made.id.clone(); vessel.preview.save(p.clone())? }
+        let found = edge(vessel.preview.edge_op(vessel.edge.OP_ENSURE_ACCESS, p.clone(), p.name.clone())?)
+        if !found.ok { fail vessel.err.VError.Execution { message: "cannot protect ${p.host}: ${found.error}" } }
+        access = found.id.clone()
     }
     let dns = edge(vessel.preview.edge_op(vessel.edge.OP_ENSURE_DNS, p.clone(), p.server.clone())?)
     if !dns.ok { fail vessel.err.VError.Execution { message: "cannot make the address ${p.host}: ${dns.error}" } }
     vessel.store.upsert_route(p.host.clone(), "/", p.exposure.clone(), p.project.clone(), vessel.preview.store.ENVIRONMENT.clone(), p.name.clone(), p.server.clone(), "", access, dns.id.clone(), "active", vessel.store.now_ns())?
 }
 
-/// Takes the address away: first the name, then the protection. Safe to repeat.
+/// Takes the address away. Safe to repeat.
 priv fn unpublish(mut p: vessel.preview.store.PreviewRow, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let mine: bool = match vessel.store.get_route(p.host.clone())? { Option.Some(r) => r.server == p.server && r.environment == vessel.preview.store.ENVIRONMENT && r.workload == p.name && r.state == "active", Option.None => false }
     if mine {
@@ -265,10 +271,8 @@ priv fn unpublish(mut p: vessel.preview.store.PreviewRow, edge: (vessel.edge.Edg
         if !dns.ok { fail vessel.err.VError.Execution { message: "cannot remove the address ${p.host}: ${dns.error}" } }
         vessel.store.clear_route_dns(p.host.clone(), vessel.store.now_ns())?
     }
-    if p.access_app_id.len() > 0u64 {
-        let gone = edge(vessel.preview.edge_op(vessel.edge.OP_REMOVE_ACCESS, p.clone(), p.access_app_id.clone())?)
-        if !gone.ok { fail vessel.err.VError.Execution { message: "cannot remove the protection of ${p.host}: ${gone.error}" } }
-        p.access_app_id = ""
+    if p.edge.len() > 0u64 {
+        p.edge = ""
         vessel.preview.save(p.clone())?
     }
 }

@@ -116,21 +116,22 @@ fn cf_fake_cover(mut asked: Vec<str>, rules: str, spec: vessel.exec.RunSpec) -> 
     cf_fake_new(spec)
 }
 
-test "an Access application for all previews is used as it is, and one without rules stops" {
+test "an Access application for all previews is used as it is, and without it nothing starts" {
     let op: vessel.edge.EdgeOp = access_op()
     op.host = "pr-7-api.example.com"
     op.cover = "pr-*-api.example.com"
     let asked: Vec<str> = []
     let used = vessel.edge.cloudflare_op(op.clone(), "/etc/vessel/cf.conf", { spec => cf_fake_cover(mut asked, r#"{"success":true,"result":[{"id":"team"}]}"#, spec) })
-    assert used.ok && used.id == "app-all" && !used.made
+    assert used.ok && used.id == "app-all"
     assert asked == ["GET apps?domain=pr-%2A-api.example.com", "GET apps/app-all/policies"]
     let empty = vessel.edge.cloudflare_op(op.clone(), "/etc/vessel/cf.conf", { spec => cf_fake_cover(mut asked, r#"{"success":true,"result":[]}"#, spec) })
     assert !empty.ok && empty.error.contains("has no policy")
     let broken = vessel.edge.cloudflare_op(op.clone(), "/etc/vessel/cf.conf", { spec => cf_fake_fail(spec) })
     assert !broken.ok
     op.cover = "pr-*-other.example.com"
-    let own = vessel.edge.cloudflare_op(op, "/etc/vessel/cf.conf", { spec => cf_fake_cover(mut asked, "", spec) })
-    assert own.ok && own.id == "app-1" && own.made
+    asked.clear()
+    let none = vessel.edge.cloudflare_op(op, "/etc/vessel/cf.conf", { spec => cf_fake_cover(mut asked, "", spec) })
+    assert !none.ok && none.error.contains("make an Access application for pr-*-other.example.com") && asked.len() == 1u64
 }
 
 test "cloudflare ensure_dns creates, reuses, or refuses conflicting records" {

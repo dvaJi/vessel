@@ -81,7 +81,7 @@ docker ps -a --filter label=vessel.environment=preview
 docker rm -f $(docker ps -aq --filter label=vessel.environment=preview --filter label=vessel.workload=web-pr-12)
 ```
 
-Databases in the environment `preview` have the same first label, so look before you remove. Then delete the DNS record and the Access application of the address in Cloudflare.
+Databases in the environment `preview` have the same first label, so look before you remove. Then delete the DNS record of the address in Cloudflare.
 
 ## Images that Vessel built
 

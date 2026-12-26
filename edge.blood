@@ -6,8 +6,6 @@ pub const OP_ENSURE_ROUTE: str = "ensure_route"
 pub const OP_ENSURE_DNS: str = "ensure_dns"
 pub const OP_REMOVE_ROUTE: str = "remove_route"
 pub const OP_REMOVE_DNS: str = "remove_dns"
-/// `target` is the id of the Access application.
-pub const OP_REMOVE_ACCESS: str = "remove_access"
 
 pub const CF_API_BASE: str = "https://api.cloudflare.com/client/v4"
 
@@ -24,8 +22,8 @@ pub struct EdgeOp {
     pub zone_id: str = "",
     pub tunnel_id: str = "",
     pub service: str = "",
-    /// For `ensure_access`: an application with a wildcard, such as `pr-*-shop.example.com`, that protects
-    /// the host as well when somebody made it.
+    /// For `ensure_access`: the application with a wildcard, such as `pr-*-shop.example.com`, that has to
+    /// protect the host. Vessel makes none then.
     pub cover: str = "",
 }
 
@@ -34,8 +32,6 @@ pub struct EdgeOutcome {
     pub ok: bool,
     pub id: str = "",
     pub error: str = "",
-    /// Set when `ensure_access` made the application, and did not find one.
-    pub made: bool = false,
 }
 
 pub fn memory_provider(op: vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome {
@@ -164,8 +160,9 @@ priv fn cf_call(method: str, url: str, body: str, config_path: str, run: (vessel
     vessel.edge.CfReply { ok: false, body: res.stdout.clone(), error: "${reason}: ${detail}" }
 }
 
-/// The application with a wildcard for `op.cover`, or no id when there is none. Its rules are somebody's own,
-/// so Vessel adds none; without any it could be a mere bookmark, which protects nothing.
+/// The application with a wildcard for `op.cover`. Who may come in is for people to say, and nobody could do
+/// that for each preview, so Vessel makes no application and no policy here. One without any policy could be
+/// a mere bookmark, which protects nothing.
 priv fn find_cover(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.EdgeOutcome {
     let apps_url: str = "${vessel.edge.CF_API_BASE}/accounts/${op.account_id}/access/apps"
     let listed: vessel.edge.CfReply = vessel.edge.cf_call("GET", "${apps_url}?domain=${op.cover.replace("*", "%2A")}", "", config_path.clone(), run)
@@ -187,7 +184,7 @@ priv fn find_cover(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec.R
         if policies.result.len() == 0u64 { return vessel.edge.failure("the Access application for ${op.cover} has no policy; add one in Cloudflare") }
         return vessel.edge.EdgeOutcome { ok: true, id: app.id.clone(), error: "" }
     }
-    vessel.edge.EdgeOutcome { ok: true, error: "" }
+    vessel.edge.failure("make an Access application for ${op.cover} in Cloudflare, with a policy for the people who may open previews")
 }
 
 /// Cloudflare edge provider.
@@ -214,10 +211,7 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
         if !vessel.edge.valid_cf_id(op.account_id.clone()) {
             return vessel.edge.failure("cloudflare ensure_access needs a valid account id (inventory zone.account)")
         }
-        if op.cover.len() > 0u64 {
-            let found: vessel.edge.EdgeOutcome = vessel.edge.find_cover(op.clone(), config_path.clone(), run)
-            if !found.ok || found.id.len() > 0u64 { return found }
-        }
+        if op.cover.len() > 0u64 { return vessel.edge.find_cover(op.clone(), config_path.clone(), run) }
         let apps_url: str = "${vessel.edge.CF_API_BASE}/accounts/${op.account_id}/access/apps"
         let list_url: str = "${apps_url}?domain=${op.host}"
         let listed: vessel.edge.CfReply = vessel.edge.cf_call("GET", list_url, "", config_path.clone(), run)
@@ -233,11 +227,9 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
             return vessel.edge.failure(msg)
         }
         let app_id: str = ""
-        let made: bool = false
         // Only one for this very host: any other would leave it open.
         for app in apps.result { if app_id.len() == 0u64 && app.domain == op.host { app_id = app.id.clone() } }
         if app_id.len() == 0u64 {
-            made = true
             let body: str = "{\"name\":\"${op.host}\",\"domain\":\"${op.host}\",\"type\":\"self_hosted\",\"session_duration\":\"24h\"}"
             let created: vessel.edge.CfReply = vessel.edge.cf_call("POST", apps_url.clone(), body, config_path.clone(), run)
             if !created.ok {
@@ -284,7 +276,7 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
                 return vessel.edge.failure(msg)
             }
         }
-        return vessel.edge.EdgeOutcome { ok: true, id: app_id.clone(), error: "", made }
+        return vessel.edge.EdgeOutcome { ok: true, id: app_id.clone(), error: "" }
     }
 
     if op.kind == vessel.edge.OP_ENSURE_ROUTE {
@@ -382,17 +374,6 @@ pub fn cloudflare_op(op: vessel.edge.EdgeOp, config_path: str, run: (vessel.exec
             return vessel.edge.failure(msg)
         }
         return vessel.edge.EdgeOutcome { ok: true, id: rec.id.clone(), error: "" }
-    }
-
-    if op.kind == vessel.edge.OP_REMOVE_ACCESS {
-        if !vessel.edge.valid_cf_id(op.account_id.clone()) || !vessel.edge.valid_cf_id(op.target.clone()) {
-            return vessel.edge.failure("cloudflare remove_access needs a valid account id and application id")
-        }
-        let url: str = "${vessel.edge.CF_API_BASE}/accounts/${op.account_id}/access/apps/${op.target}"
-        let deleted: vessel.edge.CfReply = vessel.edge.cf_call("DELETE", url, "", config_path.clone(), run)
-        // One that is gone already is what was wanted.
-        if !deleted.ok && !deleted.error.contains("404") { return vessel.edge.failure("cloudflare remove_access: ${deleted.error}") }
-        return vessel.edge.EdgeOutcome { ok: true, id: op.target.clone(), error: "" }
     }
 
     if op.kind == vessel.edge.OP_REMOVE_ROUTE {

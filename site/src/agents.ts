@@ -137,7 +137,7 @@ Roles and capabilities (checked before payload decode on mutating ops):
 | Role | Allowed ops | Environment rule |
 | --- | --- | --- |
 | observer | status, servers.list, routes.list, job.get, logs, history, settings.list, db.list, backup.list, backup.targets, build.list, preview.list, builder.get, github.status | none |
-| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset, db.connect, backup.run, backup.plan, build, build.log, build.auto, preview.remove | not production |
+| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset, db.connect, backup.run, backup.plan, build, build.log, build.auto, preview.remove | not production, except preview.remove |
 | production_ci | reads + deploy, rollback, build | production requires a digest or a build of this server; cannot plan/apply |
 | edge_operator | reads + plan.create, apply | none |
 | administrator | everything, including audit.list, db.create, backup.target.set, backup.target.remove, restore, builder.set and the other github.* ops | none |

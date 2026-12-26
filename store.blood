@@ -392,7 +392,7 @@ CREATE TABLE IF NOT EXISTS previews(
     built TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL,
     error TEXT NOT NULL DEFAULT '',
-    access_app_id TEXT NOT NULL DEFAULT '',
+    edge TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(server, project, environment, workload, pr)
 );

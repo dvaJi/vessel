@@ -57,10 +57,10 @@ priv fn fake(mut h: Hub, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult nee
 
 /// Edge that writes down what it is asked.
 priv fn edge(mut seen: Vec<str>, bad: str, op: vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome {
-    seen.push("${op.kind} ${op.host} ${op.target}")
-    assert op.cover == "pr-*-shop.example.com"
+    seen.push("${op.kind} ${op.host} ${op.target}${if op.zone_id == "z1" { "" } else { " in ${op.zone_id} of ${op.account_id}" }}")
+    assert op.cover == "pr-*-shop.${op.zone}"
     if op.kind == bad { return vessel.edge.failure("no") }
-    vessel.edge.EdgeOutcome { ok: true, id: "id-${op.kind}", made: op.kind == "ensure_access" }
+    vessel.edge.EdgeOutcome { ok: true, id: "id-${op.kind}" }
 }
 
 priv fn app(v: vessel.model.PreviewSpec) -> vessel.model.WorkloadSpec {
@@ -73,7 +73,7 @@ priv fn app(v: vessel.model.PreviewSpec) -> vessel.model.WorkloadSpec {
 
 priv fn apply(w: vessel.model.WorkloadSpec) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     let m = vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: [w.clone()] }
-    let inventory = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", tunnel_id: "t1" }], zones: [vessel.model.ZoneSpec { name: "example.com", account: "a1", zone_id: "z1" }] }
+    let inventory = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "ssh-hel.example.net", tunnel_id: "t1" }], zones: [vessel.model.ZoneSpec { name: "example.com", account: "a1", zone_id: "z1" }, vessel.model.ZoneSpec { name: "example.org", account: "a2", zone_id: "z2" }] }
     let plan = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m, inventory }, "ann", "administrator")?
     let _ = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: plan.plan_id }, "ann", "administrator", { op => vessel.edge.memory_provider(op) })?
 }
@@ -200,7 +200,7 @@ test "a preview goes when its pull request is closed, and not before" {
         h.calls.clear()
         assert minute(mut h, mut seen)? == 1u64 && statuses()? == ""
         assert all(h.calls.clone()).contains("docker image rm vessel.local/build:")
-        assert seen.contains("remove_dns pr-12-shop.example.com hel-1") && seen.contains("remove_access pr-12-shop.example.com id-ensure_access")
+        assert seen.contains("remove_dns pr-12-shop.example.com hel-1")
         assert vessel.store.get_placement("hel-1", "shop", "preview", "web-pr-12")? is Option.None && vessel.store.get_route("pr-12-shop.example.com")? is Option.None
         assert !read("/state/proxy/routes.json").contains("pr-12")
         // The app itself is as it was.
@@ -258,6 +258,21 @@ test "trouble with one preview holds up no other" {
         let _ = minute(mut h, mut seen)?
         assert statuses()? == ""
         match vessel.store.get_route("pr-12-shop.example.com")? { Option.Some(r) => assert r.project == "other", Option.None => assert false }
+    }
+}
+
+test "an address that moves to another zone is removed from the old one" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        let h = Hub { pulls: [(12i64, C1, "ann/shop")] }
+        let seen: Vec<str> = []
+        setup(mut h)?
+        let _ = minute(mut h, mut seen)?
+        apply(app(vessel.model.PreviewSpec { host: "pr-{pr}-shop.example.org" }))?
+        seen.clear()
+        let _ = minute(mut h, mut seen)?
+        let _ = minute(mut h, mut seen)?
+        assert seen == ["remove_dns pr-12-shop.example.com hel-1", "ensure_access pr-12-shop.example.org web-pr-12 in z2 of a2", "ensure_dns pr-12-shop.example.org hel-1 in z2 of a2"]
+        assert statuses()? == "12:running" && vessel.store.get_route("pr-12-shop.example.com")? is Option.None
     }
 }
 

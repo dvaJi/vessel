@@ -100,7 +100,7 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `build.auto` | `{server, project, environment="production", workload, auto}` | same as `build.list` | deployment_agent (non-production), administrator |
 | `preview.list` | `{server, project, environment="production", workload}` | `{spec, previews: [{preview, status, build}...], checked_at, error}` | observer+; names the app, not the preview |
 | `preview.approve` | the same and `{pr, commit}` | same as `preview.list` | administrator; `commit` in full, and the newest one |
-| `preview.remove` | the same and `{pr}` | same as `preview.list` | deployment_agent (non-production), administrator |
+| `preview.remove` | the same and `{pr}` | same as `preview.list` | deployment_agent, also for an app in production, administrator |
 | `builder.get`, `builder.set` | `{memory="2g", cpus=0, minutes=45, cache="10g"}` | the same | read: observer+; change: administrator |
 | `github.status` | `{check=false}` | `{kind, name, install_url, accounts, at, by, error, new_key}` | observer+; `kind` is `app`, `token` or empty. Only `check` asks GitHub |
 | `github.app` | `{code}` or `{app_id, key}`, and `api=""` | same as `github.status` | administrator; `code` comes from [GitHub's manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) |

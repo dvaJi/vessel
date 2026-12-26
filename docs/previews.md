@@ -29,7 +29,7 @@ You need an app that is [built from GitHub](builds.md) and a tunnel with `cloudf
 
    The first rule that fits wins. Vessel makes the DNS record of each preview itself, so the daemon needs [`--provider cloudflare`](deployment.md#cloudflare-edge-provider).
 
-4. **Say who may open them.** In Cloudflare, make one Access application for `pr-*-shop.example.com` with a policy for your team. Vessel uses it for all previews. Without it, Vessel makes an application for each preview that lets in everyone who can sign in at your Cloudflare Access.
+4. **Say who may open them.** In Cloudflare, make one Access application for exactly `pr-*-shop.example.com`, your address with `*` for the number, and add a policy for your team. It counts for all previews, and they wait until it exists. **Do not delete it while previews run:** they would be open to everyone. A wider one, such as `*.example.com`, is not recognized. If everyone may see your previews, set `"exposure": "public"` instead.
 
 5. **Turn it on** in the [manifest](manifest.md#previews), then `plan` and `apply`:
 
@@ -84,7 +84,7 @@ v previews approve web 13 COMMIT --server hel-1 --project shop
 |---|---|
 | The pull request is closed or merged | address, container, images and settings of the preview go |
 | `v previews remove web 12 …` | the same, until its next commit |
-| You change the address or who may open it | old previews go, new ones come |
+| You change the address, its port or who may open it | old previews go, new ones come; forks need approval again |
 | You remove `git.previews` and apply | all go |
 
 Vessel removes nothing just because GitHub does not answer: it asks about each missing pull request first. A removal that fails is tried again after 10 minutes.

@@ -39,20 +39,20 @@ pub struct PreviewRow {
     pub state: str,
     /// Why it does not go on, or "".
     pub error: str,
-    /// Protection at Cloudflare that Vessel made for it, or "".
-    pub access_app_id: str,
+    /// Zone, account and tunnel that its address was made with, as JSON: the app may have others by now.
+    pub edge: str,
     pub updated_at: i64,
 }
 
-const ALL: str = "SELECT server, project, environment, workload, pr, name, host, exposure, repo, title, author, fork, head, approved, approved_by, built, state, error, access_app_id, updated_at FROM previews"
+const ALL: str = "SELECT server, project, environment, workload, pr, name, host, exposure, repo, title, author, fork, head, approved, approved_by, built, state, error, edge, updated_at FROM previews"
 
 priv fn failed(e: sql.Error) -> vessel.err.VError { vessel.err.VError.Storage { message: std.text.show(e) } }
 
 pub fn put(p: PreviewRow) needs { sql.Db } fails { vessel.err.VError } {
     try {
         let _ = sql.exec(
-            "INSERT OR REPLACE INTO previews(server, project, environment, workload, pr, name, host, exposure, repo, title, author, fork, head, approved, approved_by, built, state, error, access_app_id, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [sql.text(p.server.clone()), sql.text(p.project.clone()), sql.text(p.environment.clone()), sql.text(p.workload.clone()), sql.int(p.pr), sql.text(p.name.clone()), sql.text(p.host.clone()), sql.text(p.exposure.clone()), sql.text(p.repo.clone()), sql.text(p.title.clone()), sql.text(p.author.clone()), sql.int(p.fork), sql.text(p.head.clone()), sql.text(p.approved.clone()), sql.text(p.approved_by.clone()), sql.text(p.built.clone()), sql.text(p.state.clone()), sql.text(p.error.clone()), sql.text(p.access_app_id.clone()), sql.int(p.updated_at)],
+            "INSERT OR REPLACE INTO previews(server, project, environment, workload, pr, name, host, exposure, repo, title, author, fork, head, approved, approved_by, built, state, error, edge, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [sql.text(p.server.clone()), sql.text(p.project.clone()), sql.text(p.environment.clone()), sql.text(p.workload.clone()), sql.int(p.pr), sql.text(p.name.clone()), sql.text(p.host.clone()), sql.text(p.exposure.clone()), sql.text(p.repo.clone()), sql.text(p.title.clone()), sql.text(p.author.clone()), sql.int(p.fork), sql.text(p.head.clone()), sql.text(p.approved.clone()), sql.text(p.approved_by.clone()), sql.text(p.built.clone()), sql.text(p.state.clone()), sql.text(p.error.clone()), sql.text(p.edge.clone()), sql.int(p.updated_at)],
         )?
     } catch { e => fail vessel.preview.store.failed(e) }
 }

@@ -844,7 +844,7 @@ function setPreviews(a, spec) {
   ask('Previews of ' + a.workload, [
     p('', 'Vessel builds every open pull request of ', code(spec.git.repo), ' and gives it an address. A fork waits until an administrator allowed its commit.'),
     field('host', 'Address', { className: 'code', value: now ? now.host : 'pr-{pr}-' + a.workload.replace(/_/g, '-') + '.' + zone, placeholder: 'empty for no previews' }, '{pr} becomes the number. Empty turns previews off and removes them.'),
-    field('exposure', 'Who may open them', { tag: 'select', value: now ? now.exposure : 'access', options: [['access', 'only people that Cloudflare Access lets in'], ['public', 'everyone']] }, 'With Access: everyone who can sign in there, unless you make one application in Cloudflare for this address with * instead of {pr}. Its rules then count for all previews.'),
+    field('exposure', 'Who may open them', { tag: 'select', value: now ? now.exposure : 'access', options: [['access', 'only people that Cloudflare Access lets in'], ['public', 'everyone']] }, 'For Access, make one application in Cloudflare for this address, with * instead of {pr}. Its policy says who may open previews. They wait until it exists.'),
     el('div', { className: 'pair' }, field('limit', 'How many at once', { type: 'number', min: 1, max: 20, required: true, value: String(now ? now.limit : 5) }),
       field('memory', 'Memory of each', { value: now ? now.memory : '', placeholder: spec.memory || '512m', pattern: '[0-9]+[kmg]' }),
       field('port', 'Port on the server', { type: 'number', min: 1, max: 65535, required: true, value: String(now ? now.port : 8099) }, 'All previews share it.')),

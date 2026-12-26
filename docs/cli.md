@@ -33,7 +33,7 @@
 | `builds auto` | Build every new commit, or stop that | yes | deployment_agent (non-prod), administrator |
 | `builds limits` | Memory, processors, time and cache for builds | yes | read: observer+; change: administrator |
 | `previews list` | [Previews](previews.md) of an app's pull requests | yes | observer+ |
-| `previews remove` | Take one down until its next commit | yes | deployment_agent (non-prod), administrator |
+| `previews remove` | Take one down until its next commit | yes | deployment_agent, administrator |
 | `previews approve` | Allow one commit of a fork | yes | administrator |
 | `github connect`, `disconnect`, `repos`, `branches` | The server's connection to GitHub | yes | administrator |
 | `github status` | Whether it is connected | yes | observer+ |
