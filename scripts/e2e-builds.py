@@ -15,7 +15,6 @@ TMP = tempfile.mkdtemp(prefix="vessel-build.")
 DIR = f"{TMP}/v"
 SECRET, RUNTIME = "npm-secret-1234567890", "runtime-secret-1234567890"
 AT = dict(server="local", project="e2ebuild")
-PORT = 18473
 seen_args, stop = set(), threading.Event()
 daemon = None
 
@@ -229,8 +228,11 @@ def github_app():
 # ---- real builds
 
 
-def page(port=PORT):
-    text = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10).read().decode()
+def page():
+    # An app without an address gets a private port.
+    ports = sh("docker", "ps", "--filter", "label=vessel.project=e2ebuild", "--filter", "label=vessel.workload=web", "--format", "{{.Ports}}").stdout.split("->")[0].strip()
+    check("the app has a port on this machine only", ports.startswith("127.0.0.1:"), ports)
+    text = urllib.request.urlopen(f"http://{ports}/", timeout=10).read().decode()
     return dict(l.split("=", 1) for l in text.splitlines() if "=" in l)
 
 
@@ -239,14 +241,14 @@ def add_app(*workloads):
     vessel("apply", "--plan", str(vessel("plan", "--file", f"{TMP}/m.json")["plan_id"]))
 
 
-def app(name, directory, port, **more):
-    return {"name": name, "port": 8080, "host_port": port, "readiness": "/", "git": {"repo": os.environ["REPO"], "branch": os.environ["BRANCH"], "path": f"scripts/fixtures/build/{directory}", **more}}
+def app(name, directory, **more):
+    return {"name": name, "port": 8080, "readiness": "/", "git": {"repo": os.environ["REPO"], "branch": os.environ["BRANCH"], "path": f"scripts/fixtures/build/{directory}", **more}}
 
 
 def real(kind):
     token, commit = os.environ["GITHUB_TOKEN"], os.environ["COMMIT"]
-    web = app("web", {"dockerfile": "dockerfile", "railpack": "node"}[kind], PORT)
-    add_app(web, app("hungry", "hungry", PORT + 1))
+    web = app("web", {"dockerfile": "dockerfile", "railpack": "node"}[kind])
+    add_app(web, app("hungry", "hungry"))
     s = vessel("github", "connect", input=token)
     check("connected", s["kind"] == "token" and not s["error"], s)
     at = ["--server", "local", "--project", "e2ebuild", "--workload", "web"]
