@@ -54,24 +54,31 @@ Outputs: a single native executable (`vessel` / `vessel.exe`) with CLI, `rpc` an
 
 Two workflows live in `.github/workflows/`:
 
-### `ci.yml` — pull requests and pushes
+### `ci.yml` — pull requests, `master` and every night
 
-- **`linux-x64`** (`ubuntu-24.04`): installs Clang/lld/curl/git, installs Blood 0.0.23 via `install.sh --version 0.0.23`, relocks and fetches packages for Linux, runs `blood check`, `blood lint`, `blood test`, builds `vessel.main`, and smoke-runs `vessel help`. It then runs `scripts/e2e-linux.sh dist/vessel` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), installs `openssh-server`, and runs `sudo bash scripts/e2e-sshd.sh dist/vessel` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user).
-- **`builds`** (needs `linux-x64`): runs `scripts/e2e-builds.py`: two apps of this repository built from the real GitHub with real Docker, and a GitHub App against a stand-in.
-- **`docker`** (needs `linux-x64`): builds the Dockerfile with Buildx (`load: true`, no push, GHA cache) and smoke-runs `vessel help` inside the image.
+- **When:** on pull requests, on pushes to `master`, every night and by hand. The nightly run and one started by hand (`gh workflow run ci.yml --ref BRANCH`) do the full set, with the ready-made apps and all four kinds of database. A branch without a pull request does not run by itself. A new push to a pull request cancels the run of the push before.
+- **`check`**: installs Clang and Blood 0.0.23 (`.github/actions/setup-blood`, shared with the release), relocks and fetches packages for Linux, runs `blood check`, `blood lint`, `blood test`.
+- **`build`** (beside `check`): builds `vessel.main`, smoke-runs `vessel help` and keeps the binary for the jobs below.
+- **`integration`** (needs `build`): runs `scripts/e2e-linux.sh` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), `scripts/e2e-relay.py`, `scripts/e2e-settings.sh`, `scripts/e2e-sshd.sh` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user), `scripts/e2e-panel.py` and `scripts/e2e-builds.py app`, one after another.
+- **`gapless`** (needs `build`): runs `scripts/e2e-gapless.sh` on a runner of its own, because it restarts Docker and measures gaps.
+- **`databases`** (needs `build`): runs `scripts/e2e-databases.py`, split into `restores` and `crashes`; Postgres and MySQL always, MongoDB and Valkey only in the full set.
+- **`apps`** (needs `build`, only in the full set): runs `scripts/e2e-apps.sh`.
+- **`builds`** (needs `build`): runs `scripts/e2e-builds.py` (`dockerfile`, `interrupted`, `railpack`) for apps of this repository, built from the real GitHub with real Docker.
+- **`docker`** (waits for nothing): builds the Dockerfile with Buildx (`load: true`, no push) and smoke-runs `vessel help` inside the image. It reads the GHA cache; only pushes to `master` save it.
 
 ### `release.yml` — tags `v*` only
 
 Triggered by pushing a tag like `v0.1.0` (`git tag v0.1.0 && git push origin v0.1.0`).
 
 - **`build-linux`** matrix on `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` (arm64): installs Blood 0.0.23, relocks/fetches, runs check, lint and the full test suite, builds `dist/vessel-linux-<arch>`, runs `scripts/e2e-linux.sh` on the built binary, packages `vessel-linux-<arch>.tar.gz`, and uploads it as an artifact. If your account does not have arm64-hosted runners, remove the `ubuntu-24.04-arm` entry from the matrix and build arm64 elsewhere.
-- **`docker`**: logs into GHCR with `GITHUB_TOKEN`, computes `ghcr.io/<lowercase-owner>/vessel`, builds a multi-architecture image (`linux/amd64,linux/arm64`) with `BLOOD_VERSION=0.0.23` and pushes `:<tag>` and `:latest`.
+- **`docker`** (beside `build-linux`): builds the image for `linux/amd64` and `linux/arm64`, each on a runner of that architecture, and pushes both to `ghcr.io/<lowercase-owner>/vessel` by digest, without a tag.
+- **`image`** (needs `build-linux` and `docker`): joins the two digests into one multi-architecture image and tags it `:<tag>` and `:latest`. If a test failed, no tag moves.
 - **`release`**: downloads both archives, writes `SHA256SUMS.txt`, and creates/updates a GitHub release with the archives and checksums using `gh release create`.
 
 Notes and validation status:
 
 - The workflows ran on GitHub Actions for `master` and `v0.0.1` (Blood 0.0.22): CI `linux-x64` passed check/lint/45 tests/build, both e2e scripts, and the Docker image build/smoke; the release matrix passed on `ubuntu-24.04` and `ubuntu-24.04-arm` (tests, `e2e-linux.sh`, binary packaging) and pushed multi-arch `ghcr.io/dvaji/vessel:v0.0.1` + `:latest`. The first release run's publish job failed because `download-artifact` tried to fetch Buildx's internal `dockerbuild` artifact; the fix (`pattern: vessel-linux-*`) is in `45810a2`, and the v0.0.1 assets (`vessel-linux-x64.tar.gz`, `vessel-linux-arm64.tar.gz`, `SHA256SUMS.txt`) were published from that run's artifacts. Future tags run the fixed publish job end-to-end.
-- `actions/checkout@v4`, `actions/upload-artifact@v4`, `actions/download-artifact@v4`, `docker/setup-buildx-action@v3`, `docker/setup-qemu-action@v3`, `docker/login-action@v3`, and `docker/build-push-action@v6` are used; pin them to commit SHAs if your organization requires immutable action references.
+- `actions/checkout@v4`, `actions/upload-artifact@v4`, `actions/download-artifact@v4`, `docker/setup-buildx-action@v3`, `docker/login-action@v3`, and `docker/build-push-action@v6` are used; pin them to commit SHAs if your organization requires immutable action references.
 - Windows binaries are not built in CI (the workflows cover Linux x64/arm64); Blood 0.0.23 publishes an experimental Windows zip and local Windows builds are verified (see [Development guide](development.md)).
 
 ### Cutting a release manually (no GitHub Actions)

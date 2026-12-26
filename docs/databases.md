@@ -151,4 +151,4 @@ Umami's own Postgres works this way. New `umami` manifests have the field alread
 - No deletion of databases from Vessel, no going back to a point in time between two backups, no replicas.
 - No upgrade to another major version.
 - Databases have no address outside the server's Docker network.
-- `scripts/e2e-databases.py` checks all four kinds in CI with real database servers, Restic and rclone's S3 server on x86-64: restores that are killed half way, thinning out, and reading the backups from a second installation. It has not been run against Amazon S3 or R2 themselves, or on arm64.
+- `scripts/e2e-databases.py` checks all four kinds every night (Postgres and MySQL on every pull request) with real database servers, Restic and rclone's S3 server on x86-64: restores that are killed half way, thinning out, and reading the backups from a second installation. It has not been run against Amazon S3 or R2 themselves, or on arm64.

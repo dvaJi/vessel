@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Databases and backups with real servers, real Restic and an S3 server.
 
-    python3 scripts/e2e-databases.py dist/vessel postgres|mysql|mongodb|valkey
+    python3 scripts/e2e-databases.py dist/vessel postgres|mysql|mongodb|valkey [restores|crashes]
 
 Needs Docker with Compose and age. Creates a database, connects an app, backs up, restores, breaks restores
 half way, thins out old backups, and in the end reads the backups from a second installation that has nothing
 but the bucket and the password.
+
+`restores` does only the restores and the schedule, `crashes` only the rest. Without a part it does both.
 """
 import atexit, json, os, re, shutil, signal, sqlite3, subprocess, sys, tempfile, threading, time
 
 BIN, KIND = os.path.realpath(sys.argv[1]), sys.argv[2]
+PART = sys.argv[3] if len(sys.argv) > 3 else ""
+if PART not in ("", "restores", "crashes"):
+    sys.exit(f"unknown part: {PART}")
+RESTORES, CRASHES = PART != "crashes", PART != "restores"
 RCLONE = "rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134"
 APP = "traefik/whoami:v1.11.0"
 KEY, SECRET = "E2EACCESSKEY12345678", "e2e-secret-key-1234567890abcdef"
@@ -196,6 +202,7 @@ threading.Thread(target=watch_args, daemon=True).start()
 sh("docker", "volume", "create", "vessel-e2edb-s3")
 sh("docker", "run", "--rm", "-v", "vessel-e2edb-s3:/data", "--entrypoint", "mkdir", RCLONE, "-p", "/data/backups")
 sh("docker", "run", "-d", "--name", S3, "-v", "vessel-e2edb-s3:/data", "-e", f"RCLONE_AUTH_KEY=\"{KEY},{SECRET}\"", RCLONE, "serve", "s3", "--addr", ":8080", "/data")
+seen_args.clear()  # The S3 server above gets its key from this test, not from Vessel.
 ADDR = sh("docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", S3).stdout.strip()
 
 v = Vessel("one", "here", "e2edb")
@@ -211,16 +218,19 @@ write(v, "main", "first")
 ok("a database is created, answers and stores data")
 
 TARGET = ["backup", "target", "add", "s3", "--server", "here", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--access-key", KEY]
-began = time.time()
-bad = v(*TARGET, input="wrong-secret-key-1234567890\n", check=False)
-if bad["job"]["state"] != "failed" or "signature" not in bad["job"]["result"] or time.time() - began > 100:
-    fail(f"a wrong key: {time.time() - began:.0f}s {bad}")
-repo_password = bad["password"]
+if CRASHES:
+    began = time.time()
+    bad = v(*TARGET, input="wrong-secret-key-1234567890\n", check=False)
+    if bad["job"]["state"] != "failed" or "signature" not in bad["job"]["result"] or time.time() - began > 100:
+        fail(f"a wrong key: {time.time() - began:.0f}s {bad}")
+    repo_password = bad["password"]
 good = v(*TARGET, input=SECRET + "\n")
-if good["job"]["state"] != "done" or good["password"] or len(repo_password) != 64:
+if not CRASHES:
+    repo_password = good["password"]  # The first attempt makes it, whether it connects or not.
+if good["job"]["state"] != "done" or CRASHES and good["password"] or len(repo_password) != 64:
     fail(good)
 secrets = passwords + [SECRET, repo_password]
-ok("a wrong key is reported soon, the right one connects")
+ok("a wrong key is reported soon, the right one connects" if CRASHES else "the right key connects")
 
 # An app, and a second database that comes from a manifest with a password and names of its own.
 spec = json.loads(v.sql("SELECT spec FROM workloads WHERE name = 'main'")[0][0])
@@ -231,104 +241,108 @@ for e in other["env"]:
         e["value"] = "second_db"
 open(f"{TMP}/m.json", "w").write(json.dumps({"project": "e2edb", "destination": "here", "workloads": [other, {"name": "web", "image": APP, "port": 80, "host_port": 18491, "routes": [{"host": "web.example.com", "exposure": "public"}]}]}))
 v("apply", "--plan", str(v("plan", "--file", f"{TMP}/m.json")["plan_id"]))
-for i, name in enumerate(other["secrets"]):
-    v("secrets", "set", name, *v.at, "--workload", "other", input=f"otherpassword{i}x")
-    secrets.append(f"otherpassword{i}x")
-if v("deploy", "other", *v.at, "--image", other["image"])["state"] != "done":
-    fail("the second database")
-write(v, "other", "of the other")
+if RESTORES:
+    for i, name in enumerate(other["secrets"]):
+        v("secrets", "set", name, *v.at, "--workload", "other", input=f"otherpassword{i}x")
+        secrets.append(f"otherpassword{i}x")
+    if v("deploy", "other", *v.at, "--image", other["image"])["state"] != "done":
+        fail("the second database")
+    write(v, "other", "of the other")
 
 v.start()
-v.rpc("db.connect", server="here", project="e2edb", database="main", workload="web")
-v.rpc("db.connect", want=False, server="here", project="e2edb", database="main", workload="web")
-image = sh("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", APP, check=False).stdout.strip()
-if not image:
-    sh("docker", "pull", "-q", APP)
-    image = sh("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", APP).stdout.strip()
-v.wait(v.rpc("deploy", image=image, **v.place("web")))
-page = sh("curl", "-fsS", "--retry", "10", "--retry-all-errors", "http://127.0.0.1:18491/?env=true").stdout
-url = re.search(r"^DATABASE_URL=(\S+)", page, re.M)[1]
-if Q["client"]:
-    got = sh("docker", "run", "--rm", "--network", "vessel-e2edb-production", "-e", f"URL={url}", "--entrypoint", "sh", spec["image"], "-c", Q["client"]).stdout.strip()
-else:
-    user, pw, host, port, db = re.fullmatch(r"mysql://(.+):(.+)@(.+):(\d+)/(.+)", url).groups()
-    got = sh("docker", "run", "--rm", "--network", "vessel-e2edb-production", "-e", f"MYSQL_PWD={pw}", "--entrypoint", "mysql", spec["image"], "-N", "-B", "-h", host, "-P", port, "-u", user, db, "-e", "SELECT v FROM t WHERE id = 1").stdout.strip()
-if got != "first":
-    fail(f"the address of the app leads to '{got}'")
-seen_args.clear()  # The two clients above are this test's own.
-ok("an app reaches the database with the address it was given")
+if CRASHES:
+    v.rpc("db.connect", server="here", project="e2edb", database="main", workload="web")
+    v.rpc("db.connect", want=False, server="here", project="e2edb", database="main", workload="web")
+    image = sh("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", APP, check=False).stdout.strip()
+    if not image:
+        sh("docker", "pull", "-q", APP)
+        image = sh("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", APP).stdout.strip()
+    v.wait(v.rpc("deploy", image=image, **v.place("web")))
+    page = sh("curl", "-fsS", "--retry", "10", "--retry-all-errors", "http://127.0.0.1:18491/?env=true").stdout
+    url = re.search(r"^DATABASE_URL=(\S+)", page, re.M)[1]
+    if Q["client"]:
+        got = sh("docker", "run", "--rm", "--network", "vessel-e2edb-production", "-e", f"URL={url}", "--entrypoint", "sh", spec["image"], "-c", Q["client"]).stdout.strip()
+    else:
+        user, pw, host, port, db = re.fullmatch(r"mysql://(.+):(.+)@(.+):(\d+)/(.+)", url).groups()
+        got = sh("docker", "run", "--rm", "--network", "vessel-e2edb-production", "-e", f"MYSQL_PWD={pw}", "--entrypoint", "mysql", spec["image"], "-N", "-B", "-h", host, "-P", port, "-u", user, db, "-e", "SELECT v FROM t WHERE id = 1").stdout.strip()
+    if got != "first":
+        fail(f"the address of the app leads to '{got}'")
+    seen_args.clear()  # The two clients above are this test's own.
+    ok("an app reaches the database with the address it was given")
 
-first = v.backup("main")
-write(v, "main", "second")
-_, result = v.restore("main", first)
-reads(v, "main", "first", "after a restore")
-v.restore("main", result["snapshot"])
-reads(v, "main", "second", "after a restore of the safety backup")
-v.restore("other", first)
-reads(v, "other", "first", "after a restore into a database with another name")
-if v("deploy", "main", *v.at, "--image", spec["image"])["state"] != "done":
-    fail("deploying a restored database again")
-reads(v, "main", "second", "after a new container")
-ok("restores work, also into another database, and survive a new container")
+if RESTORES:
+    first = v.backup("main")
+    write(v, "main", "second")
+    _, result = v.restore("main", first)
+    reads(v, "main", "first", "after a restore")
+    v.restore("main", result["snapshot"])
+    reads(v, "main", "second", "after a restore of the safety backup")
+    v.restore("other", first)
+    reads(v, "other", "first", "after a restore into a database with another name")
+    if v("deploy", "main", *v.at, "--image", spec["image"])["state"] != "done":
+        fail("deploying a restored database again")
+    reads(v, "main", "second", "after a new container")
+    ok("restores work, also into another database, and survive a new container")
 
-for w in ("main", "other"):
-    v.rpc("backup.plan", keep_daily=1, keep_weekly=0, keep_monthly=0, **v.place(w))
-for round in range(2):
-    v.sql("UPDATE backup_plans SET next_run = 0")
-    for _ in range(600):
-        rows = v.sql("SELECT state, result FROM jobs WHERE principal = 'scheduler' ORDER BY id")
-        if len(rows) == 2 * (round + 1) and all(r[0] in ("done", "failed") for r in rows):
-            break
-        time.sleep(0.2)
-    if len(rows) != 2 * (round + 1) or any(r[0] != "done" for r in rows):
-        fail(f"scheduled backups: {rows}")
-if len(v.listed("main", "scheduled")) != 1 or len(v.listed("other", "scheduled")) != 1 or len(v.listed("main", "manual")) != 1 or len(v.listed("main", "safety")) != 2 or len(v.listed("other", "safety")) != 1:
-    fail(f"what is kept: {v.rpc('backup.list')}")
-v.restore("other", v.listed("other", "scheduled")[0]["snapshot"])
-for w in ("main", "other"):
-    v.rpc("backup.plan", every="off", **v.place(w))  # Or the real hour could come during the rest of this test.
-ok("the schedule runs, and thins out only its own backups of each database")
+    for w in ("main", "other"):
+        v.rpc("backup.plan", keep_daily=1, keep_weekly=0, keep_monthly=0, **v.place(w))
+    for round in range(2):
+        v.sql("UPDATE backup_plans SET next_run = 0")
+        for _ in range(600):
+            rows = v.sql("SELECT state, result FROM jobs WHERE principal = 'scheduler' ORDER BY id")
+            if len(rows) == 2 * (round + 1) and all(r[0] in ("done", "failed") for r in rows):
+                break
+            time.sleep(0.2)
+        if len(rows) != 2 * (round + 1) or any(r[0] != "done" for r in rows):
+            fail(f"scheduled backups: {rows}")
+    if len(v.listed("main", "scheduled")) != 1 or len(v.listed("other", "scheduled")) != 1 or len(v.listed("main", "manual")) != 1 or len(v.listed("main", "safety")) != 2 or len(v.listed("other", "safety")) != 1:
+        fail(f"what is kept: {v.rpc('backup.list')}")
+    v.restore("other", v.listed("other", "scheduled")[0]["snapshot"])
+    for w in ("main", "other"):
+        v.rpc("backup.plan", every="off", **v.place(w))  # Or the real hour could come during the rest of this test.
+    ok("the schedule runs, and thins out only its own backups of each database")
 
-q(v, "main", Q["bulk"])
-write(v, "main", "big")
-big = v.backup("main")
-write(v, "main", "later")
-keeps = KIND in ("postgres", "valkey")
-job = v.rpc("restore", snapshot=big, **v.place("main"))
-v.rpc("deploy", want=False, image=spec["image"], **v.place("main"))
-when_loading(lambda n: sh("docker", "kill", n))
-j, result = v.wait(job, "failed")
-status = v.sql("SELECT status FROM placements WHERE workload = 'main'")[0][0]
-if keeps:
-    if "keeps the data from before" not in result["error"] or status != "deployed":
-        fail(f"{result} {status}")
-    reads(v, "main", "later", "after a restore that was killed")
-    write(v, "main", "later")  # It must take writes again.
-else:
-    if "incomplete" not in result["error"] or status != "interrupted" or not result["snapshot"]:
-        fail(f"{result} {status}")
-    v.restore("main", result["snapshot"], skip_safety=True)
-    reads(v, "main", "later", "after the safety backup of a restore that was killed")
-if v.sql("SELECT status FROM placements WHERE workload = 'main'")[0][0] != "deployed":
-    fail("the database must count as deployed again")
-ok("a restore that dies half way loses nothing")
-
-job = v.rpc("restore", snapshot=big, **v.place("main"))
-when_loading(lambda n: daemon.kill())
-daemon.wait()
-v.start()
-j, result = v.wait(job, "failed")
-if keeps:
-    reads(v, "main", "later", "after the daemon was killed in a restore")
+if CRASHES:
+    q(v, "main", Q["bulk"])
+    write(v, "main", "big")
+    big = v.backup("main")
     write(v, "main", "later")
-elif "may be incomplete" not in result["error"]:
-    fail(result)
-v.restore("main", big, skip_safety=True)
-reads(v, "main", "big", "after another restore")
-left = sh("docker", "ps", "-aq", "--filter", "label=vessel.job").stdout + sh("docker", "volume", "ls", "-q", "--filter", "label=vessel.job").stdout
-if left.strip():
-    fail(f"left behind: {left}")
-ok("a daemon that was killed in a restore cleans up and says so")
+    keeps = KIND in ("postgres", "valkey")
+    job = v.rpc("restore", snapshot=big, **v.place("main"))
+    v.rpc("deploy", want=False, image=spec["image"], **v.place("main"))
+    when_loading(lambda n: sh("docker", "kill", n))
+    j, result = v.wait(job, "failed")
+    status = v.sql("SELECT status FROM placements WHERE workload = 'main'")[0][0]
+    if keeps:
+        if "keeps the data from before" not in result["error"] or status != "deployed":
+            fail(f"{result} {status}")
+        reads(v, "main", "later", "after a restore that was killed")
+        write(v, "main", "later")  # It must take writes again.
+    else:
+        if "incomplete" not in result["error"] or status != "interrupted" or not result["snapshot"]:
+            fail(f"{result} {status}")
+        v.restore("main", result["snapshot"], skip_safety=True)
+        reads(v, "main", "later", "after the safety backup of a restore that was killed")
+    if v.sql("SELECT status FROM placements WHERE workload = 'main'")[0][0] != "deployed":
+        fail("the database must count as deployed again")
+    ok("a restore that dies half way loses nothing")
+
+    job = v.rpc("restore", snapshot=big, **v.place("main"))
+    when_loading(lambda n: daemon.kill())
+    daemon.wait()
+    v.start()
+    j, result = v.wait(job, "failed")
+    if keeps:
+        reads(v, "main", "later", "after the daemon was killed in a restore")
+        write(v, "main", "later")
+    elif "may be incomplete" not in result["error"]:
+        fail(result)
+    v.restore("main", big, skip_safety=True)
+    reads(v, "main", "big", "after another restore")
+    left = sh("docker", "ps", "-aq", "--filter", "label=vessel.job").stdout + sh("docker", "volume", "ls", "-q", "--filter", "label=vessel.job").stdout
+    if left.strip():
+        fail(f"left behind: {left}")
+    ok("a daemon that was killed in a restore cleans up and says so")
 
 v.rpc("settings.set", want=False, secret=True, values=[{"name": spec["secrets"][0], "value": "x"}], **v.place("main"))
 v.rpc("deploy", want=False, image=re.sub(r":\d+\.", ":99.", spec["image"]), **v.place("main"))
@@ -350,15 +364,16 @@ ok("no password or key in the process list, the database, the logs or the state 
 daemon.kill()
 daemon.wait()
 
-two = Vessel("two", "there", "e2edb2")
-r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\nnot-the-password\n", check=False)
-if "another password" not in r["job"]["result"]:
-    fail(r)
-r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\n{repo_password}\n")
-if big not in [b["snapshot"] for b in two("backup", "list")["backups"]]:
-    fail("the second installation does not see the backups")
-two("db", "create", KIND, "fresh", *two.at)
-two("restore", big, "--into", "fresh", *two.at)
-reads(two, "fresh", "big", "on a second installation")
-ok("a new server restores with nothing but the bucket and the password")
-print(f"e2e-databases {KIND}: ALL OK")
+if CRASHES:
+    two = Vessel("two", "there", "e2edb2")
+    r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\nnot-the-password\n", check=False)
+    if "another password" not in r["job"]["result"]:
+        fail(r)
+    r = two("backup", "target", "add", "old", "--server", "there", "--endpoint", f"http://{ADDR}:8080", "--bucket", "backups", "--path", "vessel/here", "--access-key", KEY, input=f"{SECRET}\n{repo_password}\n")
+    if big not in [b["snapshot"] for b in two("backup", "list")["backups"]]:
+        fail("the second installation does not see the backups")
+    two("db", "create", KIND, "fresh", *two.at)
+    two("restore", big, "--into", "fresh", *two.at)
+    reads(two, "fresh", "big", "on a second installation")
+    ok("a new server restores with nothing but the bucket and the password")
+print(f"e2e-databases {KIND} {PART or 'restores and crashes'}: ALL OK")
