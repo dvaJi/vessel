@@ -1,6 +1,6 @@
 # Panel
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel panel run` serves a web page where people sign in and look after the apps of one or more servers. It is optional. The command line and agents work the same with or without it.
 
@@ -156,7 +156,7 @@ Back up the whole `data` directory. Without it, add the people and servers again
 
 - **Address:** the new DNS record is made first, then the old one goes, **before** the app starts again. Add the rule in `cloudflared` first, or nobody reaches the app meanwhile. If the old record cannot be removed, the change still counts and the panel says so; open **Change** again and apply it as it is to try once more. The old Access application stays.
 - **Who may open it** cannot change for an address that exists. Give the app another address.
-- **`cloudflared` is yours:** a new address or port on the server needs a rule there, best before you press **Change**. Vessel shows which one.
+- **Without a [connection to Cloudflare](domains.md), `cloudflared` is yours:** a new address or port on the server needs a rule there, best before you press **Change**. Vessel shows which one.
 - **Volume:** another name is another volume, which starts empty. The old one stays on the server; Vessel does not move data.
 - **Databases:** only the memory limit. An app with several addresses keeps them; change those with a [manifest](manifest.md).
 - A rollback brings the old port on the server back too, so `cloudflared` has to follow. It does not bring an old address back. It uses the present health check, also for an old release.

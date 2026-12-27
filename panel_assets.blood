@@ -416,6 +416,7 @@ const pages = {
       p('muted', 'New apps get addresses under these.'),
       table(['Domain', 'Cloudflare account', 'Cloudflare zone', ''], d.zones.map((z) => [z.name, z.account ? code(z.account) : '–', z.zone_id ? code(z.zone_id) : '–',
         button('Remove', () => ask('Remove ' + z.name + '?', p('', 'Existing addresses stay as they are.'), 'Remove', async () => { await api('zone.remove', { name: z.name }); close(); again(); }), 'quiet')]), 'None yet.'),
+      section('Cloudflare'), p('muted', 'With a connection, an address works as soon as you type it: Vessel makes its tunnel rule and DNS record, Cloudflare its certificate. No port has to be open.'), d.servers.map((s) => cloudflare(s.name, d.zones, again)),
       section('GitHub'), p('muted', 'Lets a server build apps from repositories. Each server has a connection of its own.'), d.servers.map((s) => github(s.name))];
   },
 
@@ -708,7 +709,9 @@ function reviewChange(a, info, next, active, stopped, plan) {
   ask('Change ' + a.workload + '?', [
     el('ul', null, plan.actions.filter((x) => x.kind !== 'placement' && x.kind !== 'previews').map((x) => el('li', null, el('strong', null, x.target), ': ' + x.detail)), lines,
       el('li', null, rebuild ? ['build ', code(next.git.repo + '@' + next.git.branch), ' and start it'] : again ? 'start the present release again with this' : stopped ? 'it stays stopped; a deploy uses this' : 'the first ' + (next.git && next.git.repo ? 'build' : 'deploy') + ' uses this')),
-    rule ? p('note warn', 'First let cloudflared on the server send ', code(hosts.join(', ')), ' to ', code('http://127.0.0.1:' + door(next)), '. Vessel does not change its rules, and without this one nobody reaches the app.') : null,
+    // The plan names an address again when Vessel's own tunnel has to lead somewhere else.
+    rule ? byHand(a.on, p('note warn', 'First let cloudflared on the server send ', code(hosts.join(', ')), ' to ', code('http://127.0.0.1:' + door(next)), '. Vessel does not change its rules, and without this one nobody reaches the app.'),
+      hosts.every((h) => plan.actions.some((x) => x.kind === 'route' && x.target === h)) ? p('note warn', 'The address leads to the new port right away, before the app starts again.') : null) : null,
     plan.actions.some((x) => x.kind === 'unroute') ? p('note warn', 'The old address stops working right away, before the app starts again.') : null,
     next.volume !== had && had ? p('note warn', 'The app no longer sees the data in ' + had + '.' + (next.volume ? ' The volume ' + next.volume + ' starts empty, unless it exists.' : '') + ' The old volume stays on the server.') : null,
     confirmField(a.environment, a.workload),
@@ -730,7 +733,7 @@ function remove(a, info, kind) {
     p('', 'Its containers, releases' + (spec.git && spec.git.repo ? ', built images' : '') + (hosts.length ? ' and the DNS record of ' + hosts.join(', ') : '') + ' go. This cannot be undone.'),
     kind ? p('note warn', 'Apps that use this database stop working. Backups in your bucket stay, but the schedule goes.') : spec.sqlite ? p('', 'Backups in your bucket stay, but the schedule goes.') : null,
     spec.git && spec.git.previews && spec.git.previews.host ? p('', 'Its previews go too.') : null,
-    hosts.length ? p('muted', 'An Access application and the rule in cloudflared stay. Remove them yourself.') : null,
+    hosts.length ? byHand(a.on, p('muted', 'An Access application and the rule in cloudflared stay. Remove them yourself.'), p('muted', 'An Access application stays. Remove it at Cloudflare.')) : null,
     field('data', volumes.length ? 'Also delete its data' : 'Also delete its variables and secrets', { type: 'checkbox' }, volumes.length ? 'The volume ' + volumes.join(' and ') + ' with everything in it, and its own variables and secrets. Otherwise they stay on the server, and an app with the same name gets them back.' : 'Otherwise an app with the same name gets them back.'),
     field('confirm', 'Type ' + a.workload + ' to confirm', { className: 'code', required: true, pattern: a.workload.replace(/[.\-]/g, '\\$&') }),
   ], 'Remove', async (v) => {
@@ -952,7 +955,7 @@ function setPreviews(a, spec) {
     el('div', { className: 'pair' }, field('limit', 'How many at once', { type: 'number', min: 1, max: 20, required: true, value: String(now ? now.limit : 5) }),
       field('memory', 'Memory of each', { value: now ? now.memory : '', placeholder: spec.memory || '512m', pattern: '[0-9]+[kmg]' }),
       field('port', 'Port on the server', { type: 'number', min: 1, max: 65535, required: true, value: String(now ? now.port : 8099) }, 'All previews share it.')),
-    p('muted', 'Send *.' + zone + ' to this port in cloudflared, once, below your other addresses. The server also needs Vessel’s proxy.'),
+    byHand(a.on, p('muted', 'Send *.' + zone + ' to this port in cloudflared, once, below your other addresses. The server also needs Vessel’s proxy.'), p('muted', 'The server also needs Vessel’s proxy.')),
     confirmField(a.environment, a.workload),
   ], 'Save', async (v) => {
     const previews = v.host.trim() ? { host: v.host.trim(), exposure: v.exposure, port: Number(v.port), limit: Number(v.limit), memory: v.memory.trim() } : {};
@@ -1130,7 +1133,7 @@ function addServer(d, again) {
   const box = el('div');
   const arch = () => field('arch', 'Processor', { tag: 'select', options: [['amd64', 'amd64 (Intel, AMD)'], ['arm64', 'arm64']] });
   const name = () => field('name', 'Name', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' });
-  const tunnel = () => field('tunnel_id', 'Id of its Cloudflare tunnel', { className: 'code' }, 'Only when Vessel sets up addresses at Cloudflare.');
+  const tunnel = () => field('tunnel_id', 'Id of its Cloudflare tunnel', { className: 'code' }, 'Only for a tunnel that you set up yourself.');
   const draw = () => box.replaceChildren(kind.value === 'local' ? form([
     p('muted', 'The user that runs the panel needs access to the daemon\'s socket, and on this machine once:'),
     el('pre', null, 'vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid UID'),
@@ -1158,9 +1161,63 @@ function addServer(d, again) {
 
 function addDomain(again) {
   ask('Add a domain', [field('name', 'Domain', { className: 'code', required: true, placeholder: 'example.com' }),
-    p('muted', 'With both ids, a server that uses Cloudflare makes the DNS records and Access rules itself.'),
+    p('muted', 'A server that is connected to Cloudflare needs no ids. They are for one with a tunnel that you set up yourself.'),
     field('account', 'Cloudflare account id', { className: 'code' }), field('zone_id', 'Cloudflare zone id', { className: 'code' })],
   'Add', async (v) => { await api('zone.set', v); close(); again(); });
+}
+
+// ---- Cloudflare
+
+// Whether a server makes tunnel rules itself. One that is too old to know cannot.
+async function tunnelled(server) { try { return (await call(server, 'cloudflare.status')).connected; } catch (e) { if (e.code === 'signed_out') throw e; return false; } }
+
+// `note` is for a tunnel that somebody set up. On a connected server `instead` takes its place, if there is one.
+function byHand(server, note, instead) {
+  if (instead) tunnelled(server).then((yes) => { if (yes) note.replaceWith(instead); }).catch(() => {});
+  return note;
+}
+
+function cloudflare(server, zones, again) {
+  const box = el('div', { className: 'note' }, p('', el('strong', null, server), ' …'));
+  const draw = (s) => box.replaceChildren(...[
+    p('', el('strong', null, server), ' ', s.connected ? state(s.error ? 'problem' : 'connected', s.error ? 'bad' : 'ok') : state('not connected', 'muted')),
+    s.connected ? p('muted', 'Tunnel ', code(s.tunnel_name), ' for ' + s.domains.join(', ') + ', by ' + who(s.by) + ', ', when(s.at), '.') : null,
+    s.error ? p('bad', s.error) : null,
+    el('div', { className: 'row' },
+      s.connected ? button('Check', () => check(true)) : button('Connect', () => connectCloudflare(server, zones, again), 'main'),
+      // With the token it has.
+      s.connected ? button('Look for new domains', async (e) => { e.target.disabled = true; try { await keepDomains(await call(server, 'cloudflare.connect', {}), zones); again(); } catch (x) { complain(x); e.target.disabled = false; } }) : null,
+      s.connected ? button('Disconnect', () => ask('Disconnect ' + server + ' from Cloudflare?', p('', 'Its tunnel goes. This only works when no address needs it any more. The token stays valid until you delete it at Cloudflare.'), 'Disconnect', async () => {
+        const r = await call(server, 'cloudflare.disconnect'); close(); draw(r); if (r.error) told('Disconnected', p('', r.error));
+      }), 'quiet') : null)].filter(Boolean));
+  const check = async (really) => { try {
+    const s = await call(server, 'cloudflare.status', { check: !!really });
+    // Connected on the command line: the forms have to know its domains too.
+    if (s.domains.some((name) => !zones.some((z) => z.name === name))) { await keepDomains(s, zones); return again(); }
+    draw(s);
+  } catch (e) { if (e.code === 'signed_out') lost(e); else box.replaceChildren(p('', el('strong', null, server)), p('bad', e.message)); } };
+  check(false);
+  return box;
+}
+
+// The forms offer the domains that the panel knows. The server has their ids itself.
+async function keepDomains(s, zones) { for (const name of s.domains) if (!zones.some((z) => z.name === name)) await api('zone.set', { name, account: '', zone_id: '' }); }
+
+function connectCloudflare(server, zones, again) {
+  ask('Connect ' + server + ' to Cloudflare', [
+    p('', 'Your domain has to be at Cloudflare. ', el('a', { href: 'https://dash.cloudflare.com/profile/api-tokens', target: '_blank', rel: 'noreferrer' }, 'Create a custom token there'), ' with these permissions:'),
+    el('ul', null, ['Account · Cloudflare Tunnel · Edit', 'Zone · Zone · Read', 'Zone · DNS · Edit'].map((x) => el('li', null, x)), el('li', null, 'Account · Access: Apps and Policies · Edit', el('span', { className: 'muted' }, ' (only for addresses that not everyone may open)'))),
+    p('muted', 'Under “Zone Resources”, choose only the domains that this server may use.'),
+    field('token', 'Token', { type: 'password', autocomplete: 'new-password', required: true }, 'It is stored encrypted on ' + server + '.'),
+    field('account', 'Account id', { className: 'code' }, 'Only when the token reaches several accounts.'),
+    field('tunnel', 'Id of a tunnel', { className: 'code' }, 'Only to use one that exists. Otherwise Vessel makes one.'),
+  ], 'Connect', async (v) => {
+    const s = await call(server, 'cloudflare.connect', { token: v.token.trim(), account: v.account.trim(), tunnel: v.tunnel.trim(), server });
+    await keepDomains(s, zones);
+    close(); again();
+    if (s.new_key) told('Back up this file', keyNote(s.new_key));
+    else if (s.error) told('Connected, but', p('bad', s.error));
+  });
 }
 
 // ---- signing in

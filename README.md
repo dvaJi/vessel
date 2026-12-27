@@ -91,7 +91,7 @@ Then turn a server into a running Vessel, with a panel to sign in to:
 sudo vessel setup --install      # installs Docker if needed, starts the services, prints a link
 ```
 
-See [Set up a server](docs/deployment.md#set-up-a-server). Or take the binary from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
+See [Set up a server](docs/deployment.md#set-up-a-server), and [Domains](docs/domains.md) to give apps an address with one token from Cloudflare. Or take the binary from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
 
 ```sh
 sudo vessel update --restart      # install the newest release and restart the services
@@ -143,7 +143,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 
 ## Current boundaries
 
-- **Cloudflare API:** the `curl` provider reconciles Access applications/policies and proxied CNAME DNS records only; cloudflared tunnel ingress mappings are expected to be pre-provisioned, and Cloudflare account/tunnel setup remains external. The default provider is still the deterministic `memory` provider.
+- **Cloudflare API:** the `curl` provider reconciles Access applications/policies and proxied CNAME DNS records only; cloudflared tunnel ingress mappings are expected to be pre-provisioned, and Cloudflare account/tunnel setup remains external. The default provider is still the deterministic `memory` provider. That is the way for a tunnel of your own; with `vessel cloudflare connect` Vessel makes the tunnel and its rules itself ([Domains](docs/domains.md)), tested against a stand-in for the API only.
 - **Updates without a gap** need the proxy service and `vessel proxy enable`, and apps with a volume always have a short gap. The first deploy of an app after enabling it has one too.
 - **Secrets and backups:** `vessel secrets sync` invokes fixed-argv `sops --decrypt --output` for unique manifest secrets (age/SOPS keys and decryption remain on the host); `vessel secrets set` stores them encrypted instead, with a key per server that you have to back up. For synced ones, Vessel only references the resulting files under `/etc/vessel/secrets/<project>/<environment>/<NAME>`. Databases have [built-in backups](docs/databases.md); those of Vessel's own state and other volumes remain external, with a verified runbook in [Deployment and releases](docs/deployment.md#secrets-backups-and-restore).
 - **Fleet SSH** transport is implemented as fixed `ssh … vessel status` argv; unreachable hosts report `status: "unknown"`, `partial: true` (verified against an unreachable host only).
@@ -166,7 +166,8 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |
 | `build*.blood`, `github.blood` | builds from GitHub |
 | `store.blood`, `model.blood`, `policy.blood`, `errors.blood`, `fleet.blood` | SQLite store (schema versioning, durable pragma), schemas/validation, role matrix, errors, inventory/fleet |
-| `*_tests.blood` | 193 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
+| `tunnel.blood` | `vessel cloudflare`: the connection, its tunnel and the tunnel's rules |
+| `*_tests.blood` | 199 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
 | `docs/` | Documentation set starting at [docs/index.md](docs/index.md) |
 | `.github/workflows/`, `Dockerfile`, `.dockerignore`, `Makefile`, `scripts/` | CI/release, container image, local tasks, Linux/sshd e2e scripts |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background design brief and technical evaluation |

@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -35,6 +35,8 @@
 | `previews list` | [Previews](previews.md) of an app's pull requests | yes | observer+ |
 | `previews remove` | Take one down until its next commit | yes | deployment_agent, administrator |
 | `previews approve` | Allow one commit of a fork | yes | administrator |
+| `cloudflare connect`, `disconnect` | The server's [connection to Cloudflare](domains.md) | yes | administrator |
+| `cloudflare status` | Whether it is connected, and its domains | yes | observer+ |
 | `github connect`, `disconnect`, `repos`, `branches` | The server's connection to GitHub | yes | administrator |
 | `github status` | Whether it is connected | yes | observer+ |
 | `rollback` | Restore a prior release (dry-run or real) | yes | same as `deploy` |
@@ -194,6 +196,17 @@ Prints the job row:
 - Exit code `0` when `state` is `done`; `1` when `state` is `failed` (the job JSON still prints; `stage` is the failed step, `result` holds the error).
 - The same `--idempotency-key` with the same request returns the stored job (no new release); a different request under the same key fails with `conflict`.
 - Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line, or `kept serving` when the old container was never stopped. Without a readiness path the line is `running: ok`. Behind the proxy there are also `switch:` and `remove release N:` lines, and the job ends about 10 seconds after traffic moved.
+
+### `vessel cloudflare`
+
+```sh
+vessel cloudflare connect [--server NAME] [--account ID] [--tunnel ID]   # standard input: a token; empty: the stored one
+vessel cloudflare status | disconnect
+```
+
+What they do: [Domains with Cloudflare](domains.md). All three print `{connected, account, tunnel_id, tunnel_name, domains, at, by, error, new_key}` and exit `1` when `error` says that something does not work. `--account` is needed when the token reaches several accounts.
+
+On a connected server, `apply`, `remove` and `daemon` need no `--provider`. `--provider memory` still asks nobody.
 
 ### `vessel build`, `vessel builds` and `vessel github`
 

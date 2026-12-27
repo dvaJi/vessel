@@ -38,6 +38,7 @@ pub struct Args {
     pub socket: str = "",
     pub labels: str = "",
     pub account: str = "",
+    pub tunnel: str = "",
     pub provider: str = "",
     pub cloudflare_config: str = "",
     pub source: str = "",
@@ -131,6 +132,8 @@ Commands:
   previews approve WORKLOAD PR COMMIT --server ALIAS ...   (builds this commit of a fork)
   previews remove WORKLOAD PR --server ALIAS ...           (until its next commit)
   builds limits [--memory 2g] [--cpus N] [--minutes 45] [--cache 10g]
+  cloudflare connect [--server NAME] [--account ID] [--tunnel ID]   (standard input: a token; empty: the stored one)
+  cloudflare status | cloudflare disconnect
   github connect [--app-id ID] [--api URL]   (standard input: a token, or the private key of the App)
   github status | github disconnect | github repos | github branches OWNER/NAME
   rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME]
@@ -229,7 +232,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
+        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--tunnel" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -254,6 +257,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--socket" { args.socket = v }
             else if t == "--labels" { args.labels = v }
             else if t == "--account" { args.account = v }
+            else if t == "--tunnel" { args.tunnel = v }
             else if t == "--provider" { args.provider = v }
             else if t == "--cloudflare-config" { args.cloudflare_config = v }
             else if t == "--source" { args.source = v }
@@ -462,30 +466,24 @@ priv fn handle_plan(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, 
     0u8
 }
 
+/// "" leaves it to the connection to Cloudflare, if there is one.
+priv fn known_provider(name: str) fails { vessel.err.VError } {
+    if name.len() > 0u64 && name != "memory" && name != "cloudflare" { fail vessel.err.VError.BadRequest { message: "unknown provider '${name}' (use memory or cloudflare)" } }
+}
+
 priv fn handle_apply(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
     if args.plan.len() == 0u64 {
         fail vessel.err.VError.BadRequest { message: "--plan is required" }
     }
     let plan_id: i64 = vessel.cli.parse_i64_arg(args.plan.clone(), "--plan")?
-    let provider: str = if args.provider.len() > 0u64 { args.provider.clone() } else { "memory".clone() }
+    vessel.cli.known_provider(args.provider.clone())?
     let cf_path: str = if args.cloudflare_config.len() > 0u64 { args.cloudflare_config.clone() } else { vessel.cli.DEFAULT_CLOUDFLARE_CONFIG.clone() }
-    let res = if provider == "cloudflare" {
-        vessel.plan.apply(
-            vessel.plan.ApplyRequest { plan_id },
-            "operator",
-            "administrator",
-            { op => vessel.edge.cloudflare_op(op, cf_path.clone(), { spec => vessel.exec.live_run(spec) }) },
-        )?
-    } else if provider == "memory" {
-        vessel.plan.apply(
-            vessel.plan.ApplyRequest { plan_id },
-            "operator",
-            "administrator",
-            { op => vessel.edge.memory_provider(op) },
-        )?
-    } else {
-        fail vessel.err.VError.BadRequest { message: "unknown provider '${provider}' (use memory or cloudflare)" }
-    }
+    let res = vessel.plan.apply(
+        vessel.plan.ApplyRequest { plan_id },
+        "operator",
+        "administrator",
+        { op => vessel.tunnel.op(op, args.provider.clone(), cf_path, { spec => vessel.exec.live_run(spec) }) },
+    )?
     let _ = vessel.cli.output(res)
     0u8
 }
@@ -535,13 +533,12 @@ priv fn handle_lifecycle(args: vessel.cli.Args, cmd: str) -> u8 needs { sql.Db, 
     let environment: str = vessel.cli.env_or_production(args.clone())
     let project: str = vessel.deploy.resolve_project(args.server.clone(), environment.clone(), workload.clone(), args.project.clone())?
     let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
-    if args.provider.len() > 0u64 && args.provider != "memory" && args.provider != "cloudflare" { fail vessel.err.VError.BadRequest { message: "unknown provider '${args.provider}' (use memory or cloudflare)" } }
-    let cloudflare: bool = args.provider == "cloudflare"
+    vessel.cli.known_provider(args.provider.clone())?
     let config: str = if args.cloudflare_config.len() > 0u64 { args.cloudflare_config.clone() } else { vessel.cli.DEFAULT_CLOUDFLARE_CONFIG.clone() }
     let prepared = if cmd == "remove" {
         vessel.lifecycle.prepare_remove(
             vessel.lifecycle.RemoveRequest { server: args.server.clone(), project, environment, workload, delete_data: args.delete_data }, who, "administrator", vessel.cli.state_dir_of(args.clone()),
-            { op => if cloudflare { vessel.edge.cloudflare_op(op, config.clone(), { spec => vessel.exec.live_run_in(base, spec) }) } else { vessel.edge.memory_provider(op) } },
+            { op => vessel.tunnel.op(op, args.provider.clone(), config, { spec => vessel.exec.live_run_in(base, spec) }) },
         )?
     } else {
         vessel.lifecycle.prepare(vessel.lifecycle.AppRequest { server: args.server.clone(), project, environment, workload }, cmd, who, "administrator")?
@@ -952,6 +949,24 @@ priv fn handle_github(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock
     0u8
 }
 
+priv fn handle_cloudflare(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    let state_dir: str = vessel.cli.state_dir_of(args.clone())
+    let status: vessel.tunnel.Status = if sub == "connect" {
+        let req = vessel.tunnel.ConnectRequest { token: vessel.cli.read_stdin()?, account: args.account.clone(), tunnel: args.tunnel.clone(), server: args.server.clone(), api: args.api.clone() }
+        vessel.tunnel.connect(req, who, "administrator", state_dir, { spec => vessel.exec.live_run(spec) })?
+    } else if sub == "disconnect" {
+        vessel.tunnel.disconnect(who, "administrator", state_dir, { spec => vessel.exec.live_run(spec) })?
+    } else if sub == "status" {
+        vessel.tunnel.status(vessel.tunnel.StatusRequest { check: true }, "administrator", { spec => vessel.exec.live_run(spec) })?
+    } else {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel cloudflare connect|status|disconnect" }
+    }
+    let _ = vessel.cli.output(status.clone())
+    if status.error.len() > 0u64 { 1u8 } else { 0u8 }
+}
+
 priv fn handle_audit(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Stdio } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(1u64) ?? ""
     if sub == "list" {
@@ -994,6 +1009,8 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_builds(args)?
     } else if cmd == "previews" {
         return vessel.cli.handle_previews(args)?
+    } else if cmd == "cloudflare" {
+        return vessel.cli.handle_cloudflare(args)?
     } else if cmd == "github" {
         return vessel.cli.handle_github(args)?
     } else if cmd == "rollback" {
@@ -1025,9 +1042,8 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         let sock: str = if args.socket.len() > 0u64 { args.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }
         let sd: str = vessel.cli.state_dir_of(args.clone())
         let db: str = if args.db.len() > 0u64 { args.db.clone() } else { vessel.cli.DEFAULT_DB.clone() }
-        let provider: str = if args.provider.len() > 0u64 { args.provider.clone() } else { "memory".clone() }
         let cf_path: str = if args.cloudflare_config.len() > 0u64 { args.cloudflare_config.clone() } else { vessel.cli.DEFAULT_CLOUDFLARE_CONFIG.clone() }
-        return vessel.daemon.serve(sock, db, sd, provider, cf_path)?
+        return vessel.daemon.serve(sock, db, sd, args.provider.clone(), cf_path)?
     }
     fail vessel.err.VError.BadRequest { message: "unknown command '${cmd}'" }
 }

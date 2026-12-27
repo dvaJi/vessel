@@ -1,6 +1,6 @@
 # Previews of pull requests
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel can give every open pull request of an app an address of its own, such as `pr-12-shop.example.com`. It builds each new commit there and removes everything when the pull request is closed or merged. Everything here also works in the [panel](panel.md).
 
@@ -10,13 +10,13 @@ Vessel can give every open pull request of an app an address of its own, such as
 
 ## Set it up
 
-You need an app that is [built from GitHub](builds.md) and a tunnel with `cloudflared`.
+You need an app that is [built from GitHub](builds.md) and a server that is [connected to Cloudflare](domains.md), or a tunnel of your own with `cloudflared`.
 
 1. **Let Vessel read pull requests.** Give your App at GitHub the permission **Pull requests: read**, and accept the change where it is installed. A token needs the same permission. Apps that the panel made before this version do not have it yet; they keep building without it.
 
 2. **Run [Vessel's proxy](deployment.md#updates-without-a-gap)** on the server and enable it. All previews share one port of it. If it ran before an update of Vessel, restart it: `systemctl restart vessel-proxy`.
 
-3. **Send the addresses to that port,** once. In the configuration of `cloudflared`, below your exact addresses:
+3. **Only with a tunnel of your own: send the addresses to that port,** once. On a connected server Vessel does it. In the configuration of `cloudflared`, below your exact addresses:
 
    ```yaml
    ingress:

@@ -1,6 +1,6 @@
 # Development guide
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-platform lock caveat, lint policy, the testing strategy, and how to extend commands/ops/providers safely.
 
@@ -53,6 +53,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
+| `scripts/e2e-cloudflare.py` | The [connection to Cloudflare](domains.md) against a stand-in for its API, with the real `cloudflared` (needs Docker, `age` and `curl`) |
 | `scripts/e2e-builds.py app\|dockerfile\|interrupted\|railpack\|preview` | `app`: a GitHub App against a stand-in (needs `age` and `openssl`). The others build `scripts/fixtures/build` from GitHub (also need Docker with Buildx, and `REPO`, `BRANCH`, `COMMIT`, `GITHUB_TOKEN`) |
 | `scripts/e2e-databases.py KIND [restores\|crashes]` | One kind of database (`sqlite`, `postgres`, `mysql`, `mongodb`, `valkey`) with real containers, Restic and an S3 server (needs Docker and `age`). Without a part it runs both |
 | `docs/` | Documentation set; start at [docs/index.md](index.md) |

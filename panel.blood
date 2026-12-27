@@ -92,7 +92,7 @@ struct Page { before_id: i64 = 0i64 }
 @derive(std.Json)
 struct Events { events: Vec<vessel.panel.store.EventRow> }
 
-priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart app.stop app.start app.remove audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore build build.list build.log build.auto builder.get builder.set github.status github.app github.token github.disconnect github.repos github.branches preview.list preview.approve preview.remove "
+priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart app.stop app.start app.remove audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore build build.list build.log build.auto builder.get builder.set github.status github.app github.token github.disconnect github.repos github.branches cloudflare.status cloudflare.connect cloudflare.disconnect preview.list preview.approve preview.remove "
 
 /// The host part of the public address, or "".
 pub fn public_host(cfg: vessel.panel.Config) -> str { cfg.public_url.replace("https://", "") }
@@ -186,7 +186,7 @@ priv fn require_server(name: str) -> vessel.panel.store.ServerRow needs { sql.Db
 priv fn ask(cfg: vessel.panel.Config, s: vessel.panel.store.ServerRow, me: vessel.panel.store.PersonRow, op: str, payload: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
     let line: str = std.json.encode(vessel.rpc.Request { id: "panel", op: op.clone(), payload: payload.clone(), actor: me.name.clone(), actor_role: me.role.clone() })
     if line.len() >= vessel.rpc.MAX_FRAME_BYTES { fail vessel.err.VError.BadRequest { message: "this is more than a server takes at once (64 KiB)" } }
-    let timeout: u64 = if op == "apply" || op == "app.remove" || op.starts_with("github.") { vessel.panel.ssh.APPLY_TIMEOUT_NS } else { vessel.panel.ssh.TIMEOUT_NS }
+    let timeout: u64 = if op == "apply" || op == "app.remove" || op.starts_with("github.") || op.starts_with("cloudflare.") { vessel.panel.ssh.APPLY_TIMEOUT_NS } else { vessel.panel.ssh.TIMEOUT_NS }
     let reply: str = vessel.panel.ssh.ask(cfg.dir.clone(), cfg.socket.clone(), s.clone(), line, timeout, run)?
     let r: vessel.rpc.Response = match vessel.model.decode_json<vessel.rpc.Response>(reply) {
         Result.Ok(r) => r,

@@ -1,0 +1,237 @@
+// Tests for vessel.tunnel: the connection to Cloudflare, its tunnel, and the rules of that tunnel. Cloudflare,
+// Docker and age are stand-ins; scripts/e2e-cloudflare.py runs the real programs against a stand-in server.
+namespace vessel.tests.tunnel;
+
+const TOKEN: str = "cf-token-never-visible"
+const ID: str = "11111111-aaaa-bbbb-cccc-222222222222"
+
+struct Cloud {
+    calls: Vec<str> = [],
+    zones: str = r#"{"id":"z1","name":"example.com","status":"active","account":{"id":"a1","name":"Ann"}},{"id":"z2","name":"later.org","status":"pending","account":{"id":"a1","name":"Ann"}}"#,
+    /// The tunnel exists.
+    tunnel: bool = false,
+    source: str = "cloudflare",
+    /// The configuration, as JSON.
+    config: str = "null",
+    /// Hosts with a record that leads to the tunnel.
+    records: Vec<str> = [],
+    /// A request that has this in it fails.
+    broken: str = "",
+    running: str = "",
+}
+
+priv fn after(spec: vessel.exec.RunSpec, flag: str) -> str {
+    for i in 1u64..spec.argv.len() { if spec.argv[i - 1u64] == flag { return spec.argv[i].clone() } }
+    ""
+}
+
+priv fn cloudflare(mut c: Cloud, method: str, path: str, body: str) -> str {
+    let tunnel: str = "{\"id\":\"${ID}\",\"name\":\"vessel-hel-1\",\"config_src\":\"${c.source}\",\"deleted_at\":${if c.tunnel { "null" } else { "\"2026-01-01\"" }}}"
+    if path.starts_with("/zones?") { return "[${c.zones}]" }
+    if path.contains("/cfd_tunnel?") { return if c.tunnel { "[${tunnel}]" } else { "[]" } }
+    if method == "POST" && path.ends_with("/cfd_tunnel") { c.tunnel = true; return tunnel.replace("\"2026-01-01\"", "null") }
+    if path.ends_with("/token") { return "\"tunnel-key-1\"" }
+    if path.ends_with("/configurations") {
+        if method == "PUT" { c.config = body.replace("{\"config\":", ""); c.config = vessel.settings.slice(c.config.clone(), 0u64, c.config.len() - 1u64) }
+        return "{\"config\":${c.config},\"version\":3}"
+    }
+    if path.contains("/dns_records?") {
+        for h in c.records { if path.ends_with("name=${h}") { return "[{\"id\":\"d-${h}\",\"name\":\"${h}\",\"content\":\"${ID}.cfargotunnel.com\",\"proxied\":true}]" } }
+        return "[]"
+    }
+    if method == "POST" && path.ends_with("/dns_records") {
+        let host: str = body.split("\"name\":\"")[1].split("\"")[0].clone()
+        c.records.push(host.clone())
+        return "{\"id\":\"d-${host}\"}"
+    }
+    if method == "DELETE" && path.contains("/dns_records/d-") {
+        let left: Vec<str> = []
+        for h in c.records { if !path.ends_with("/d-${h}") { left.push(h.clone()) } }
+        c.records = left
+        return "{}"
+    }
+    if method == "DELETE" { c.tunnel = false; return "{}" }
+    tunnel
+}
+
+priv fn world(mut c: Cloud, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    let line: str = std.text.join(spec.argv, " ")
+    // No process list and no log may show it.
+    assert !line.contains(TOKEN) && !line.contains("tunnel-key-1")
+    let out: str = ""
+    if line.starts_with("curl") && line.contains("api.cloudflare.com") {
+        let path: str = after(spec.clone(), "--url").replace("https://api.cloudflare.com/client/v4", "")
+        let method: str = after(spec.clone(), "--request")
+        assert line.contains("--config - ") && spec.stdin == "header = \"Authorization: Bearer ${TOKEN}\"\n"
+        c.calls.push("${method} ${path}")
+        if c.broken.len() > 0u64 && "${method} ${path}".contains(c.broken.clone()) {
+            return vessel.exec.RunResult { exit_code: 22i64, stdout: r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}"#, stderr: "curl: (22) The requested URL returned error: 403" }
+        }
+        out = "{\"success\":true,\"errors\":[],\"result\":${cloudflare(mut c, method, path, after(spec, "--data-binary"))}}"
+    } else {
+        c.calls.push(line.clone())
+        if line.starts_with("docker inspect") { if c.running.len() == 0u64 { return vessel.exec.RunResult { exit_code: 1i64 } }; out = "${c.running}\n" }
+        if line.starts_with("docker run") { c.running = "true ${ID} ${vessel.tunnel.IMAGE}" }
+        if line.starts_with("docker rm") { c.running = "" }
+        if line.starts_with("id ") { out = "998\n" }
+        if line.starts_with("age-keygen -o") { let _ = try { std.sys.write_text(spec.argv[2].clone(), "key")?; true } catch { _ => false } }
+        if line.starts_with("age-keygen -y") { out = "age1test\n" }
+        if line.starts_with("age -r") { out = "-----BEGIN AGE ENCRYPTED FILE-----\nsealed" }
+        if line.starts_with("age -d") { out = TOKEN.clone() }
+    }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+priv fn did(c: Cloud, what: str) -> bool { for x in c.calls { if x.contains(what.clone()) { return true } }; false }
+
+priv fn message(r: Result<vessel.tunnel.Status, vessel.err.VError>) -> str { match r { Result.Ok(_) => "no error", Result.Err(e) => vessel.err.detail(e.clone()).message } }
+
+priv fn connect(mut c: Cloud, req: vessel.tunnel.ConnectRequest) -> Result<vessel.tunnel.Status, vessel.err.VError> needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    try { Result.Ok(vessel.tunnel.connect(req, "ann", "administrator", "/state", { s => world(mut c, s) })?) } catch { e => Result.Err(e) }
+}
+
+priv fn first() -> vessel.tunnel.ConnectRequest { vessel.tunnel.ConnectRequest { token: "${TOKEN}\n", server: "hel-1" } }
+
+priv fn web(hosts: Vec<str>, port: u64) -> vessel.model.Manifest {
+    let w = vessel.model.WorkloadSpec { name: "web", image: "a/b@sha256:0000000000000000000000000000000000000000000000000000000000000001", port: 8080u64, host_port: port }
+    for h in hosts { w.routes.push(vessel.model.RouteSpec { host: h.clone(), exposure: "public" }) }
+    vessel.model.Manifest { project: "shop", destination: "hel-1", workloads: [w] }
+}
+
+/// Plans and applies with an inventory that knows nothing of Cloudflare.
+priv fn put(mut c: Cloud, m: vessel.model.Manifest, provider: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    try {
+        let plan = vessel.plan.create(vessel.plan.CreatePlanRequest { manifest: m.clone(), inventory: vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "hel-1", ssh: "hel" }] } }, "ann", "administrator")?
+        let r = vessel.plan.apply(vessel.plan.ApplyRequest { plan_id: plan.plan_id }, "ann", "administrator", { op => vessel.tunnel.op(op, provider, "/none", { s => world(mut c, s) }) })?
+        std.text.join(r.left, ";")
+    } catch { e => vessel.err.detail(e.clone()).message }
+}
+
+priv fn value(s: str) -> std.json.Value { try { std.json.Value.parse(s)? } catch { _ => std.json.Value.Null } }
+
+test "a token is enough: tunnel, cloudflared and domains, and a second time changes nothing" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let c = Cloud {}
+        let s = connect(mut c, first())
+        assert message(s.clone()) == "no error"
+        match s { Result.Ok(x) => { assert x.connected && x.tunnel_id == ID && x.tunnel_name == "vessel-hel-1" && x.domains == ["example.com"] && x.error == "" && x.new_key.len() > 0u64 }, Result.Err(_) => () }
+        assert did(c.clone(), "POST /accounts/a1/cfd_tunnel")
+        assert did(c.clone(), "--network host --user 998:998 --read-only --cap-drop ALL") && did(c.clone(), "--metrics 127.0.0.1:20240 run --token-file /key")
+        assert !vessel.store.get_meta("cloudflare.connection")?.contains(TOKEN)
+        // Again, now with the stored token: the same tunnel, and no restart.
+        c.calls.clear()
+        assert message(connect(mut c, vessel.tunnel.ConnectRequest {})) == "no error"
+        assert !did(c.clone(), "POST ") && !did(c.clone(), "docker run") && !did(c.clone(), "docker rm")
+        // Somebody deleted the tunnel at Cloudflare.
+        c.tunnel = false
+        c.calls.clear()
+        assert message(connect(mut c, vessel.tunnel.ConnectRequest { server: "hel-1" })) == "no error" && did(c.clone(), "POST /accounts/a1/cfd_tunnel")
+    }
+}
+
+test "what cannot work is said before anything is made" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let c = Cloud {}
+        assert message(connect(mut c, vessel.tunnel.ConnectRequest { server: "hel-1" })).contains("a token from Cloudflare is needed")
+        for bad in ["a b", "a\"b", "a\nurl = x"] { assert message(connect(mut c, vessel.tunnel.ConnectRequest { token: bad.clone(), server: "hel-1" })).contains("not a token") }
+        assert message(connect(mut c, vessel.tunnel.ConnectRequest { token: TOKEN.clone(), server: "hel-1", api: "https://evil.test" })).contains("always")
+        assert c.calls.len() == 0u64
+        c.zones = r#"{"id":"z2","name":"later.org","status":"pending","account":{"id":"a1"}}"#
+        assert message(connect(mut c, first())).contains("no active domain")
+        c.zones = r#"{"id":"z1","name":"example.com","status":"active","account":{"id":"a1","name":"Ann"}},{"id":"z2","name":"other.org","status":"active","account":{"id":"a2","name":"Bob"}}"#
+        assert message(connect(mut c, first())).contains("a1 (Ann), a2 (Bob)")
+        // Another machine may use the tunnel of this name.
+        c.tunnel = true
+        assert message(connect(mut c, vessel.tunnel.ConnectRequest { token: TOKEN.clone(), server: "hel-1", account: "a1" })).contains("--tunnel ${ID}")
+        c.source = "local"
+        assert message(connect(mut c, vessel.tunnel.ConnectRequest { token: TOKEN.clone(), server: "hel-1", account: "a1", tunnel: ID.clone() })).contains("rules in a file")
+        c.source = "cloudflare"
+        c.broken = "/cfd_tunnel"
+        let denied: str = message(connect(mut c, vessel.tunnel.ConnectRequest { token: TOKEN.clone(), server: "hel-1", account: "a1" }))
+        assert denied.contains("Cloudflare Tunnel: Edit") && denied.contains("10000: Authentication error")
+        assert !did(c.clone(), "POST ") && !did(c.clone(), "docker run") && vessel.store.get_meta("cloudflare.connection")? == ""
+        c.broken = ""
+        // One that somebody made stays theirs.
+        assert message(connect(mut c, vessel.tunnel.ConnectRequest { token: TOKEN.clone(), server: "hel-1", account: "a1", tunnel: ID.clone() })) == "no error" && !vessel.tunnel.load()?.made
+        for role in ["observer", "deployment_agent", "edge_operator"] { assert message(try { Result.Ok(vessel.tunnel.connect(first(), "bob", role.clone(), "/state", { s => world(mut c, s) })?) } catch { e => Result.Err(e) }).contains("cannot manage") }
+    }
+}
+
+test "an address works from its name alone, moves with its port, and goes completely" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let c = Cloud {}
+        assert message(connect(mut c, first())) == "no error"
+        c.calls.clear()
+        assert put(mut c, web(["shop.example.com"], 8081u64), "") == ""
+        assert c.config == r#"{"ingress":[{"hostname":"shop.example.com","service":"http://127.0.0.1:8081"},{"service":"http_status:404"}]}"# && c.records == ["shop.example.com"]
+        // First the rule, then the name.
+        let order: Vec<str> = []
+        for x in c.calls { if x.starts_with("PUT") { order.push("rule") }; if x.starts_with("POST") { order.push("name") } }
+        assert order == ["rule", "name"]
+        // Nothing new, nothing asked.
+        c.calls.clear()
+        assert put(mut c, web(["shop.example.com"], 8081u64), "") == "" && c.calls.len() == 0u64
+        // The name exists already, and only the port changes.
+        assert put(mut c, web(["shop.example.com"], 8082u64), "") == ""
+        assert c.config.contains("8082") && !c.config.contains("8081") && !did(c.clone(), "POST ")
+        // A port change next to an address that fails goes back.
+        c.broken = "POST /zones"
+        assert put(mut c, web(["shop.example.com", "new.example.com"], 8083u64), "").contains("new.example.com")
+        assert c.config.contains("8082") && !c.config.contains("8083") && !c.config.contains("new.example.com") && c.records == ["shop.example.com"]
+        c.broken = ""
+        // The connection is needed as long as an address is.
+        assert message(try { Result.Ok(vessel.tunnel.disconnect("ann", "administrator", "/state", { s => world(mut c, s) })?) } catch { e => Result.Err(e) }).contains("shop.example.com")
+        assert put(mut c, web([], 8082u64), "") == ""
+        assert c.config == r#"{"ingress":[{"service":"http_status:404"}]}"# && c.records.len() == 0u64 && vessel.store.list_routes()?.len() == 0u64
+        let gone = vessel.tunnel.disconnect("ann", "administrator", "/state", { s => world(mut c, s) })?
+        assert gone.error == "" && !c.tunnel && c.running == "" && vessel.store.get_meta("cloudflare.connection")? == ""
+        // Without the connection it is as before: nobody is asked.
+        c.calls.clear()
+        assert put(mut c, web([], 8082u64), "") == "" && c.calls.len() == 0u64
+    }
+}
+
+test "a tunnel with rules of somebody else outlives the connection" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let c = Cloud {}
+        assert message(connect(mut c, first())) == "no error"
+        c.config = r#"{"ingress":[{"hostname":"nas.example.com","service":"http://10.0.0.2"},{"service":"http_status:404"}]}"#
+        let r = vessel.tunnel.disconnect("ann", "administrator", "/state", { s => world(mut c, s) })?
+        assert c.tunnel && r.error.contains("still at Cloudflare") && c.running == ""
+    }
+}
+
+test "another tunnel in the inventory is not mistaken for the own one" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let c = Cloud {}
+        assert message(connect(mut c, first())) == "no error"
+        c.calls.clear()
+        let op = vessel.edge.EdgeOp { kind: vessel.edge.OP_ENSURE_DNS, host: "x.example.com", zone_id: "z1", tunnel_id: "other", service: "http://127.0.0.1:1" }
+        let r = vessel.tunnel.op(op.clone(), "", "/none", { s => world(mut c, s) })
+        assert !r.ok && r.error.contains("take tunnel_id out") && c.calls.len() == 0u64
+        op.tunnel_id = ID.clone()
+        assert vessel.tunnel.op(op, "memory", "/none", { s => world(mut c, s) }).id == "ensure_dns:x.example.com" && c.calls.len() == 0u64
+    }
+}
+
+test "the rules of others stay as they are, with everything in them" {
+    let theirs: str = r#"{"ingress":[{"hostname":"*.example.com","service":"http://10.0.0.2","originRequest":{"connectTimeout":30,"x":1.50}},{"service":"http_status:404"}],"warp-routing":{"enabled":true}}"#
+    let next: str = vessel.tunnel.changed(value(theirs), "a.example.com", "http://127.0.0.1:80", false)?
+    // Before the one with a star, which would win otherwise.
+    assert next == r#"{"ingress":[{"hostname":"a.example.com","service":"http://127.0.0.1:80"},{"hostname":"*.example.com","service":"http://10.0.0.2","originRequest":{"connectTimeout":30,"x":1.50}},{"service":"http_status:404"}],"warp-routing":{"enabled":true}}"#
+    assert vessel.tunnel.changed(value(next), "a.example.com", "http://127.0.0.1:80", false)? == ""
+    assert vessel.tunnel.changed(value(next), "a.example.com", "", true)? == theirs
+    assert vessel.tunnel.changed(value(theirs), "gone.example.com", "", true)? == ""
+    // What somebody set on Vessel's rule survives a new port.
+    let tuned: str = r#"{"ingress":[{"hostname":"a.example.com","service":"http://127.0.0.1:80","originRequest":{"noTLSVerify":true}},{"service":"http_status:404"}]}"#
+    assert vessel.tunnel.changed(value(tuned), "a.example.com", "http://127.0.0.1:81", true)? == tuned.replace(":80", ":81")
+    // Somebody's own rule for this host is neither changed nor removed.
+    let own: str = r#"{"ingress":[{"hostname":"a.example.com","service":"http://10.0.0.2"},{"service":"http_status:404"}]}"#
+    assert vessel.tunnel.changed(value(own), "a.example.com", "", true)? == ""
+    for owned in [true, false] { assert try { vessel.tunnel.changed(value(own), "a.example.com", "http://127.0.0.1:80", owned)? } catch { _ => "refused" } == "refused" }
+}

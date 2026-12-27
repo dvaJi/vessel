@@ -1,0 +1,476 @@
+// vessel.tunnel - the connection to Cloudflare: one token, and from then on a domain is just a name.
+//
+// Vessel makes a tunnel for this machine, runs cloudflared for it in a container, and keeps the tunnel's rules
+// and the DNS records in step with the addresses of the apps. Nobody has to open a port. The token is stored
+// encrypted like every secret and only travels on standard input.
+namespace vessel.tunnel;
+
+const CONNECTION: str = "cloudflare.connection"
+const LEASE: str = "cloudflare.lease"
+pub const CONTAINER: str = "vessel-tunnel"
+pub const IMAGE: str = "docker.io/cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4"
+/// Where cloudflared says whether it is connected. By itself it would listen on every address of the host.
+const METRICS: str = "127.0.0.1:20240"
+const SHORT_NS: u64 = 30_000_000_000u64
+/// The first start downloads the image.
+const PULL_NS: u64 = 120_000_000_000u64
+const MAX_PAGES: u64 = 10u64
+const READY_SECONDS: u64 = 20u64
+/// Longer than the two requests of one change can take.
+const LEASE_NS: i64 = 60_000_000_000i64
+
+/// No Show: `sealed` is encrypted, but has no business in a message.
+@derive(std.Json, std.Eq)
+pub struct Connection {
+    pub api: str = "",
+    pub account: str = "",
+    /// "" when there is no connection.
+    pub tunnel_id: str = "",
+    pub tunnel_name: str = "",
+    /// Vessel made the tunnel, so it may delete it.
+    pub made: bool = false,
+    pub zones: Vec<vessel.model.ZoneSpec> = [],
+    pub sealed: str = "",
+    pub at: i64 = 0i64,
+    pub by: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct ConnectRequest {
+    /// Empty: the one that is stored, for example after a domain was added at Cloudflare.
+    pub token: str = "",
+    /// Only when the token reaches several accounts.
+    pub account: str = "",
+    /// A tunnel that exists already and is managed at Cloudflare.
+    pub tunnel: str = "",
+    /// Names the new tunnel.
+    pub server: str = "",
+    pub api: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct StatusRequest {
+    /// Looks at the running cloudflared, too.
+    pub check: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Status {
+    pub connected: bool = false,
+    pub account: str = "",
+    pub tunnel_id: str = "",
+    pub tunnel_name: str = "",
+    pub domains: Vec<str> = [],
+    pub at: i64 = 0i64,
+    pub by: str = "",
+    /// What does not work, or "".
+    pub error: str = "",
+    /// Set by the first secret of a server, like everywhere else.
+    pub new_key: str = "",
+}
+
+@derive(std.Json)
+struct Account { id: str, name: str = "" }
+@derive(std.Json)
+struct Zone { id: str, name: str, status: str = "", account: Account }
+@derive(std.Json)
+struct Zones { result: Vec<Zone> }
+@derive(std.Json)
+struct Tunnel { id: str, name: str = "", config_src: str = "", deleted_at: Option<str> = Option.None }
+@derive(std.Json)
+struct Tunnels { result: Vec<Tunnel> }
+@derive(std.Json)
+struct OneTunnel { result: Tunnel }
+@derive(std.Json)
+struct Text { result: str }
+
+pub fn load() -> vessel.tunnel.Connection needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.get_meta(CONNECTION.clone())?
+    if text.len() == 0u64 { return Connection {} }
+    match vessel.model.decode_json<Connection>(text) { Result.Ok(c) => c, Result.Err(_) => fail vessel.err.VError.Storage { message: "the stored connection to Cloudflare cannot be read; connect again" } }
+}
+
+priv fn save(c: vessel.tunnel.Connection) needs { sql.Db } fails { vessel.err.VError } { vessel.store.set_meta(CONNECTION.clone(), std.json.encode(c))? }
+
+/// A runner that sends requests to Cloudflare with `token`. The other commands go through as they are.
+pub fn signed(spec: vessel.exec.RunSpec, api: str, token: str) -> vessel.exec.RunSpec {
+    let out: vessel.exec.RunSpec = spec.clone()
+    out.argv = []
+    for a in spec.argv {
+        // Only a test on this machine has another address, and no HTTPS.
+        out.argv.push(if a == "=https" && api.starts_with("http://") { "=http" } else if a.starts_with(vessel.edge.CF_API_BASE) { a.replace(vessel.edge.CF_API_BASE, api) } else { a.clone() })
+    }
+    out.stdin = "header = \"Authorization: Bearer ${token}\"\n"
+    out
+}
+
+priv fn call(c: vessel.tunnel.Connection, token: str, method: str, path: str, body: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.CfReply {
+    vessel.edge.cf_call(method, "${vessel.edge.CF_API_BASE}${path}", body, "-", { spec => run(vessel.tunnel.signed(spec, c.api, token)) })
+}
+
+priv fn parsed<T: std.Json>(r: vessel.edge.CfReply, what: str) -> T fails { vessel.err.VError } {
+    if !r.ok { fail vessel.err.VError.Execution { message: "Cloudflare: ${what}: ${r.error}" } }
+    match vessel.model.decode_json<T>(r.body.clone()) { Result.Ok(v) => v, Result.Err(_) => fail vessel.err.VError.Execution { message: "Cloudflare sent something unexpected for ${what}" } }
+}
+
+priv fn checked_api(api: str) -> str fails { vessel.err.VError } {
+    if api.len() == 0u64 || api == vessel.edge.CF_API_BASE { return vessel.edge.CF_API_BASE.clone() }
+    // This machine, for tests.
+    if api.starts_with("http://127.0.0.1:") && vessel.model.only(api.replace("http://127.0.0.1:", ""), "") && api.len() < 24u64 { return api.clone() }
+    fail vessel.err.VError.BadRequest { message: "the API address is always ${vessel.edge.CF_API_BASE}" }
+}
+
+priv fn require_admin(role: str) fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "cloudflare.connect") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot manage the connection to Cloudflare" } }
+}
+
+/// The domains of one account that the token reaches.
+priv fn find_zones(c: vessel.tunnel.Connection, token: str, account: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<vessel.model.ZoneSpec> fails { vessel.err.VError } {
+    let out: Vec<vessel.model.ZoneSpec> = []
+    let accounts: Vec<str> = []
+    let named: Vec<str> = []
+    for page in 1u64..(MAX_PAGES + 1u64) {
+        let some: Vec<Zone> = vessel.tunnel.parsed<Zones>(vessel.tunnel.call(c.clone(), token.clone(), "GET", "/zones?per_page=50&page=${page}", "", run), "the domains (the token needs \"Zone: Read\")")?.result.clone()
+        for z in some {
+            if !vessel.edge.valid_cf_id(z.id.clone()) || !vessel.edge.valid_cf_id(z.account.id.clone()) || !vessel.model.valid_hostname(z.name.clone()) { continue }
+            // Any other state means that its name servers do not lead to Cloudflare yet.
+            if z.status != "active" || (account.len() > 0u64 && z.account.id != account) { continue }
+            if !accounts.contains(z.account.id.clone()) { accounts.push(z.account.id.clone()); named.push("${z.account.id} (${vessel.deploy.clip(z.account.name.clone(), 80u64)})") }
+            out.push(vessel.model.ZoneSpec { name: z.name.clone(), account: z.account.id.clone(), zone_id: z.id.clone() })
+        }
+        if some.len() < 50u64 { break }
+    }
+    if out.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "the token reaches no active domain; it needs \"Zone: Read\" and \"DNS: Edit\" for your domain" } }
+    if accounts.len() > 1u64 { fail vessel.err.VError.BadRequest { message: "the token reaches several accounts, so choose one: ${std.text.join(named, ", ")}" } }
+    out
+}
+
+priv fn usable(t: Tunnel) -> bool { !(t.deleted_at is Option.Some(_)) && vessel.edge.valid_cf_id(t.id.clone()) }
+
+/// The tunnel of this machine: the one from before, the one that was asked for, or a new one.
+priv fn find_tunnel(mut c: vessel.tunnel.Connection, before: vessel.tunnel.Connection, token: str, wanted: str, server: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    let base: str = "/accounts/${c.account}/cfd_tunnel"
+    let keep: bool = wanted.len() == 0u64 && before.account == c.account && before.tunnel_id.len() > 0u64
+    let id: str = if keep { before.tunnel_id.clone() } else { wanted.clone() }
+    if id.len() > 0u64 {
+        if !vessel.edge.valid_cf_id(id.clone()) { fail vessel.err.VError.BadRequest { message: "'${id}' is not the id of a tunnel" } }
+        let r = vessel.tunnel.call(c.clone(), token.clone(), "GET", "${base}/${id}", "", run)
+        if r.ok || !r.missing {
+            let t: Tunnel = vessel.tunnel.parsed<OneTunnel>(r, "the tunnel (the token needs \"Cloudflare Tunnel: Edit\")")?.result.clone()
+            if vessel.tunnel.usable(t.clone()) {
+                if t.config_src != "cloudflare" { fail vessel.err.VError.Conflict { message: "the tunnel '${t.name}' has its rules in a file on a machine, so Vessel cannot change them; leave --tunnel out to get a new one" } }
+                c.tunnel_id = t.id.clone()
+                c.tunnel_name = t.name.clone()
+                c.made = id == before.tunnel_id && before.made
+                return
+            }
+        }
+        if !keep { fail vessel.err.VError.NotFound { what: "tunnel '${id}' at Cloudflare" } }
+    }
+    if !vessel.model.valid_name(server.clone()) { fail vessel.err.VError.BadRequest { message: "name this server with --server: lowercase letters, digits, '-' or '_'" } }
+    let name: str = "vessel-${server}"
+    let same: Vec<Tunnel> = vessel.tunnel.parsed<Tunnels>(vessel.tunnel.call(c.clone(), token.clone(), "GET", "${base}?is_deleted=false&name=${name}", "", run), "the tunnels (the token needs \"Cloudflare Tunnel: Edit\")")?.result.clone()
+    // It may belong to another machine. Two machines on one tunnel would get each other's visitors.
+    for t in same { if t.name == name && vessel.tunnel.usable(t.clone()) { fail vessel.err.VError.Conflict { message: "there is a tunnel '${name}' at Cloudflare already. If no other machine uses it, connect with --tunnel ${t.id}; otherwise give this server another name with --server" } } }
+    let made: Tunnel = vessel.tunnel.parsed<OneTunnel>(vessel.tunnel.call(c.clone(), token, "POST", base, "{\"name\":\"${name}\",\"config_src\":\"cloudflare\"}", run), "the new tunnel (the token needs \"Cloudflare Tunnel: Edit\")")?.result.clone()
+    if !vessel.edge.valid_cf_id(made.id.clone()) { fail vessel.err.VError.Execution { message: "Cloudflare sent no id for the new tunnel" } }
+    c.tunnel_id = made.id.clone()
+    c.tunnel_name = name
+    c.made = true
+}
+
+/// Connects this machine, or brings the connection up to date. Safe to repeat.
+pub fn connect(req: vessel.tunnel.ConnectRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.tunnel.Status needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.tunnel.require_admin(role.clone())?
+    let before = vessel.tunnel.load()?
+    let token: str = req.token.trim().clone()
+    if token.len() == 0u64 {
+        if before.tunnel_id.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "a token from Cloudflare is needed" } }
+        token = vessel.tunnel.unseal(before.clone(), run)?
+    }
+    if !vessel.github.plain_token(token.clone()) { fail vessel.err.VError.BadRequest { message: "this is not a token from Cloudflare" } }
+    if req.account.len() > 0u64 && !vessel.edge.valid_cf_id(req.account.clone()) { fail vessel.err.VError.BadRequest { message: "'${req.account}' is not an account id" } }
+    let c = Connection { api: if req.api.len() == 0u64 && before.api.len() > 0u64 { before.api.clone() } else { vessel.tunnel.checked_api(req.api.clone())? } }
+    c.zones = vessel.tunnel.find_zones(c.clone(), token.clone(), if req.account.len() == 0u64 && req.token.trim().len() == 0u64 { before.account.clone() } else { req.account.clone() }, run)?
+    c.account = c.zones[0].account.clone()
+    let server: str = req.server.clone()
+    if server.len() == 0u64 {
+        let known = vessel.store.list_servers()?
+        server = if known.len() > 0u64 { known[0].alias.clone() } else { run(vessel.exec.RunSpec { argv: ["uname", "-n"], timeout_ns: SHORT_NS }).stdout.trim().clone() }
+    }
+    // Whatever can go wrong with the key goes wrong before there is a tunnel.
+    let (public, new_key) = vessel.settings.recipient(state_dir.clone(), run)?
+    c.sealed = vessel.settings.encrypt(public, token.clone(), run)?
+    vessel.tunnel.find_tunnel(mut c, before.clone(), token.clone(), req.tunnel.clone(), server, run)?
+    if before.tunnel_id.len() > 0u64 && before.tunnel_id != c.tunnel_id {
+        let using: Vec<str> = vessel.tunnel.addresses(before.tunnel_id.clone())?
+        if using.len() > 0u64 { fail vessel.err.VError.Conflict { message: "these addresses use the tunnel '${before.tunnel_name}', so remove them first: ${std.text.join(using, ", ")}" } }
+    }
+    c.at = vessel.store.now_ns()
+    c.by = principal.clone()
+    // Kept before the rest, so that a second try finds the tunnel again.
+    vessel.tunnel.save(c.clone())?
+    vessel.store.insert_event(c.at, principal, role.clone(), "cloudflare.connect", c.tunnel_name.clone(), "ok", "${c.zones.len()} domains")?
+    let key: str = vessel.tunnel.parsed<Text>(vessel.tunnel.call(c.clone(), token, "GET", "/accounts/${c.account}/cfd_tunnel/${c.tunnel_id}/token", "", run), "the key of the tunnel")?.result.clone()
+    if !vessel.github.plain_token(key.clone()) { fail vessel.err.VError.Execution { message: "Cloudflare sent no key for the tunnel" } }
+    vessel.tunnel.start(c, key, state_dir, run)?
+    let out = vessel.tunnel.status(StatusRequest { check: true }, role, run)?
+    out.new_key = new_key
+    out
+}
+
+priv fn unseal(c: vessel.tunnel.Connection, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    vessel.settings.unlock([vessel.settings.NamedValue { name: "the Cloudflare connection", value: c.sealed.clone() }], run)?[0].value.clone()
+}
+
+priv fn key_dir(state_dir: str) -> str { "${state_dir}/tunnel" }
+
+/// Runs cloudflared, unless this very one runs already and is connected: a restart would cut every visitor off.
+priv fn start(c: vessel.tunnel.Connection, key: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    let dir: str = vessel.tunnel.key_dir(state_dir)
+    let seen = run(vessel.exec.RunSpec { argv: ["docker", "inspect", "--format", "{{.State.Running}} {{index .Config.Labels \"vessel.tunnel\"}} {{.Config.Image}}", CONTAINER.clone()], timeout_ns: SHORT_NS })
+    // The key goes to cloudflared as a file: an argument or a variable could be read with `docker inspect`.
+    let written = run(vessel.exec.RunSpec { argv: ["sh", "-c", r#"umask 077; mkdir -p "$1" && cat > "$1/key.new" && mv "$1/key.new" "$1/key""#, "sh", dir.clone()], stdin: key.clone(), timeout_ns: SHORT_NS })
+    if !written.ok { fail vessel.err.VError.Storage { message: "cannot write '${dir}/key'" } }
+    if !(seen.ok && seen.stdout.trim() == "true ${c.tunnel_id} ${IMAGE}" && vessel.tunnel.ready(run)) {
+        let uid: str = vessel.update.must(["id", "-u"], SHORT_NS, "cannot find the user", run)?.trim().clone()
+        let gid: str = vessel.update.must(["id", "-g"], SHORT_NS, "cannot find the group", run)?.trim().clone()
+        // Before the old one stops.
+        let _ = vessel.update.must(["docker", "pull", "--quiet", IMAGE.clone()], PULL_NS, "cannot download cloudflared", run)?
+        if seen.ok { let _ = vessel.update.must(["docker", "rm", "-f", CONTAINER.clone()], SHORT_NS, "cannot replace the container '${CONTAINER}'", run)? }
+        let _ = vessel.update.must([
+            "docker", "run", "-d", "--name", CONTAINER.clone(), "--label", "vessel.tunnel=${c.tunnel_id}", "--restart", "unless-stopped", "--network", "host", "--user", "${uid}:${gid}",
+            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--mount", "type=bind,src=${dir}/key,dst=/key,readonly",
+            "--log-opt", "max-size=5m", "--log-opt", "max-file=2", IMAGE.clone(), "tunnel", "--no-autoupdate", "--metrics", METRICS.clone(), "run", "--token-file", "/key",
+        ], SHORT_NS, "cannot start cloudflared", run)?
+    }
+    for _ in 0u64..READY_SECONDS {
+        if vessel.tunnel.ready(run) { return }
+        let _ = run(vessel.exec.RunSpec { argv: ["sleep", "1"], timeout_ns: SHORT_NS })
+    }
+}
+
+priv fn ready(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool {
+    run(vessel.exec.RunSpec { argv: ["curl", "--disable", "-fsS", "-o", "/dev/null", "--max-time", "3", "http://${METRICS}/ready"], timeout_ns: SHORT_NS }).ok
+}
+
+pub fn status(q: vessel.tunnel.StatusRequest, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.tunnel.Status needs { sql.Db } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "cloudflare.status") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read the connection to Cloudflare" } }
+    let c = vessel.tunnel.load()?
+    let out = Status { connected: c.tunnel_id.len() > 0u64, account: c.account.clone(), tunnel_id: c.tunnel_id.clone(), tunnel_name: c.tunnel_name.clone(), at: c.at, by: c.by.clone() }
+    for z in c.zones { out.domains.push(z.name.clone()) }
+    if out.connected && q.check && !vessel.tunnel.ready(run) { out.error = "cloudflared is not connected to Cloudflare; see: docker logs ${CONTAINER}" }
+    out
+}
+
+/// Hosts whose traffic comes through the tunnel `id`.
+priv fn addresses(id: str) -> Vec<str> needs { sql.Db } fails { vessel.err.VError } {
+    let out: Vec<str> = []
+    for r in vessel.store.list_routes()? {
+        if r.dns_record_id.len() == 0u64 || r.dns_record_id.starts_with("${vessel.edge.OP_ENSURE_DNS}:") { continue }
+        // The address of a preview is in no plan. It is certainly not lost by asking for its removal.
+        if r.environment == vessel.preview.store.ENVIRONMENT { out.push(r.host.clone()); continue }
+        match vessel.plan.made_with(r.server.clone(), r.host.clone())? { Option.Some(m) => if m.tunnel_id == id { out.push(r.host.clone()) }, Option.None => () }
+    }
+    out
+}
+
+/// Ends the connection, once no address needs it. A tunnel that Vessel made goes too.
+pub fn disconnect(principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.tunnel.Status needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.tunnel.require_admin(role.clone())?
+    let c = vessel.tunnel.load()?
+    if c.tunnel_id.len() == 0u64 { return Status {} }
+    let using: Vec<str> = vessel.tunnel.addresses(c.tunnel_id.clone())?
+    if using.len() > 0u64 { fail vessel.err.VError.Conflict { message: "these addresses use it, so remove them first: ${std.text.join(using, ", ")}" } }
+    let out = Status {}
+    let there = run(vessel.exec.RunSpec { argv: ["docker", "inspect", "--format", "{{.Id}}", CONTAINER.clone()], timeout_ns: SHORT_NS })
+    if there.ok {
+        // It says goodbye to Cloudflare, which deletes no tunnel that is connected.
+        let _ = run(vessel.exec.RunSpec { argv: ["docker", "stop", CONTAINER.clone()], timeout_ns: SHORT_NS })
+        let _ = vessel.update.must(["docker", "rm", "-f", CONTAINER.clone()], SHORT_NS, "cannot remove the container '${CONTAINER}'", run)?
+    }
+    if c.made {
+        out.error = try {
+            let token: str = vessel.tunnel.unseal(c.clone(), run)?
+            let own: str = "/accounts/${c.account}/cfd_tunnel/${c.tunnel_id}"
+            if vessel.tunnel.hosts_in(vessel.tunnel.rules_of(c.clone(), token.clone(), run)?).len() > 0u64 { fail vessel.err.VError.Conflict { message: "it has rules that Vessel did not make" } }
+            let gone = vessel.tunnel.call(c.clone(), token, "DELETE", own, "", run)
+            if !gone.ok && !gone.missing { fail vessel.err.VError.Execution { message: gone.error.clone() } }
+            ""
+        } catch { e => "the tunnel '${c.tunnel_name}' is still at Cloudflare, delete it there if you do not need it: ${vessel.err.detail(e.clone()).message}" }
+    }
+    let _ = run(vessel.exec.RunSpec { argv: ["rm", "-rf", "--", vessel.tunnel.key_dir(state_dir)], timeout_ns: SHORT_NS })
+    vessel.store.set_meta(CONNECTION.clone(), "")?
+    vessel.store.insert_event(vessel.store.now_ns(), principal, role, "cloudflare.disconnect", c.tunnel_name.clone(), "ok", out.error.clone())?
+    out
+}
+
+/// What a plan needs to know about Cloudflare, from the connection. What the inventory says itself stays.
+pub fn known(inv: vessel.model.Inventory) -> vessel.model.Inventory needs { sql.Db } fails { vessel.err.VError } {
+    let c = vessel.tunnel.load()?
+    let out: vessel.model.Inventory = inv.clone()
+    if c.tunnel_id.len() == 0u64 { return out }
+    out.servers = []
+    // Vessel starts apps on its own machine only, so every server in its plans is this one.
+    for s in inv.servers { let n: vessel.model.ServerSpec = s.clone(); if n.tunnel_id.len() == 0u64 { n.tunnel_id = c.tunnel_id.clone() }; out.servers.push(n) }
+    out.zones = []
+    for z in inv.zones {
+        let n: vessel.model.ZoneSpec = z.clone()
+        for k in c.zones { if k.name == n.name && n.zone_id.len() == 0u64 { n.zone_id = k.zone_id.clone(); n.account = k.account.clone() } }
+        out.zones.push(n)
+    }
+    for k in c.zones {
+        let named: bool = false
+        for z in inv.zones { if z.name == k.name { named = true } }
+        if !named { out.zones.push(k.clone()) }
+    }
+    out
+}
+
+// ---- rules of the tunnel
+
+priv fn member(v: std.json.Value, name: str) -> Option<std.json.Value> { try { Option.Some(v.get(name)?) } catch { _ => Option.None } }
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    match vessel.tunnel.member(v, name) { Option.Some(m) => m.as_str() ?? "", Option.None => "" }
+}
+
+priv fn rules(config: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match vessel.tunnel.member(config, "ingress") {
+        Option.Some(v) => match v { std.json.Value.List { items } => { for i in 0..items.len() { out.push(items[i].clone()) } }, _ => () },
+        Option.None => (),
+    }
+    out
+}
+
+priv fn hosts_in(config: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in vessel.tunnel.rules(config) { let h: str = vessel.tunnel.field(r.clone(), "hostname"); if h.len() > 0u64 { out.push(h) } }
+    out
+}
+
+/// `v` as JSON with the member `name` set. Everything else in it stays, also what Vessel does not know.
+priv fn with(v: std.json.Value, name: str, to: str) -> str {
+    let out: Vec<str> = []
+    let done: bool = false
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] != name { out.push("${std.json.encode(keys[i].clone())}:${std.json.encode(values[i].clone())}"); continue }
+                if !done { out.push("${std.json.encode(name.clone())}:${to}") }
+                done = true
+            }
+        }
+        _ => (),
+    }
+    if !done { out.push("${std.json.encode(name.clone())}:${to}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The configuration, as JSON, in which `host` leads to `service`, or with "" nowhere. `owned`: the rule from
+/// before is Vessel's and may change. "" when nothing has to change.
+pub fn changed(config: std.json.Value, host: str, service: str, owned: bool) -> str fails { vessel.err.VError } {
+    let next: Vec<str> = []
+    let same: bool = false
+    let differs: bool = false
+    // Whether the last rule is for some requests only.
+    let open: bool = true
+    for r in vessel.tunnel.rules(config.clone()) {
+        let mine: bool = vessel.tunnel.field(r.clone(), "hostname") == host
+        let now: str = vessel.tunnel.field(r.clone(), "service")
+        let here: bool = now.starts_with("http://127.0.0.1:")
+        let whole: bool = vessel.tunnel.field(r.clone(), "path").len() == 0u64
+        // Vessel only ever points to this machine. Anything else is somebody's own.
+        if mine && service.len() == 0u64 && here { differs = true; continue }
+        open = vessel.tunnel.field(r.clone(), "hostname").len() > 0u64 || !whole
+        if !mine || service.len() == 0u64 { next.push(std.json.encode(r.clone())); continue }
+        if now == service && whole {
+            same = true
+            next.push(std.json.encode(r.clone()))
+        } else if owned && !same && here {
+            same = true
+            differs = true
+            next.push(vessel.tunnel.with(r.clone(), "service", std.json.encode(service.clone())))
+        } else {
+            fail vessel.err.VError.Conflict { message: "the tunnel sends ${host} to ${now} already; remove that rule at Cloudflare first" }
+        }
+    }
+    if service.len() > 0u64 && !same {
+        // The first rule that fits wins, so it goes before those with a star.
+        let all: Vec<str> = ["{\"hostname\":${std.json.encode(host)},\"service\":${std.json.encode(service)}}"]
+        for r in next { all.push(r.clone()) }
+        next = all
+        differs = true
+    }
+    if !differs { return "" }
+    // Cloudflare wants one at the end for everything else.
+    if open || next.len() == 0u64 { next.push(r#"{"service":"http_status:404"}"#) }
+    vessel.tunnel.with(config, "ingress", "[${std.text.join(next, ",")}]")
+}
+
+priv fn rules_of(c: vessel.tunnel.Connection, token: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> std.json.Value fails { vessel.err.VError } {
+    let r = vessel.tunnel.call(c.clone(), token, "GET", "/accounts/${c.account}/cfd_tunnel/${c.tunnel_id}/configurations", "", run)
+    let all: std.json.Value = vessel.tunnel.parsed<std.json.Value>(r, "the rules of the tunnel")?
+    // A new tunnel has none.
+    try { all.get("result")?.get("config")? } catch { _ => std.json.Value.Null }
+}
+
+/// Changes the rule of one host. Cloudflare only takes all rules at once, so changes wait for each other.
+priv fn point(c: vessel.tunnel.Connection, token: str, host: str, service: str, owned: bool, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let owner: str = "${host}@${vessel.store.now_ns()}"
+    let waited: u64 = 0u64
+    while !vessel.store.try_lease(LEASE.clone(), owner.clone(), vessel.store.now_ns(), vessel.store.now_ns() + LEASE_NS)? {
+        if waited >= 60u64 { fail vessel.err.VError.Conflict { message: "another change of the tunnel does not end; try again" } }
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+        waited = waited + 1u64
+    }
+    let outcome: Result<bool, vessel.err.VError> = try {
+        let next: str = vessel.tunnel.changed(vessel.tunnel.rules_of(c.clone(), token.clone(), run)?, host, service, owned)?
+        if next.len() > 0u64 {
+            let r = vessel.tunnel.call(c.clone(), token, "PUT", "/accounts/${c.account}/cfd_tunnel/${c.tunnel_id}/configurations", "{\"config\":${next}}", run)
+            let _ = vessel.tunnel.parsed<vessel.edge.CfErrWrap>(r, "the rules of the tunnel")?
+        }
+        Result.Ok(true)
+    } catch { e => Result.Err(e) }
+    vessel.store.drop_lease(LEASE.clone(), owner)?
+    match outcome { Result.Ok(_) => (), Result.Err(e) => fail e }
+}
+
+priv fn asked(c: vessel.tunnel.Connection, token: str, op: vessel.edge.EdgeOp, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.EdgeOutcome {
+    vessel.edge.cloudflare_op(op, "-", { spec => run(vessel.tunnel.signed(spec, c.api, token)) })
+}
+
+priv fn through(c: vessel.tunnel.Connection, op: vessel.edge.EdgeOp, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.EdgeOutcome needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let token: str = vessel.tunnel.unseal(c.clone(), run)?
+    if op.kind == vessel.edge.OP_ENSURE_DNS {
+        // A visitor never finds a name without a rule. An address that works already is only looked at first.
+        if op.owned {
+            let dns = vessel.tunnel.asked(c.clone(), token.clone(), op.clone(), run)
+            if dns.ok { vessel.tunnel.point(c, token, op.host.clone(), op.service.clone(), true, run)? }
+            return dns
+        }
+        vessel.tunnel.point(c.clone(), token.clone(), op.host.clone(), op.service.clone(), false, run)?
+        let dns = vessel.tunnel.asked(c.clone(), token.clone(), op.clone(), run)
+        if !dns.ok { let _ = try { vessel.tunnel.point(c, token, op.host.clone(), "", true, run)?; true } catch { _ => false } }
+        return dns
+    }
+    let out = vessel.tunnel.asked(c.clone(), token.clone(), op.clone(), run)
+    if op.kind == vessel.edge.OP_REMOVE_DNS && (out.ok || out.error.contains("not managed by Vessel")) { vessel.tunnel.point(c, token, op.host.clone(), "", true, run)? }
+    out
+}
+
+/// One step at the edge. The tunnel of the connection is Vessel's to change. For any other, `provider` says
+/// whether to ask Cloudflare with the token in `config_path`, or nobody.
+pub fn op(op: vessel.edge.EdgeOp, provider: str, config_path: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.EdgeOutcome needs { sql.Db, std.sys.Clock } {
+    if provider == "memory" { return vessel.edge.memory_provider(op) }
+    try {
+        let c = vessel.tunnel.load()?
+        if c.tunnel_id.len() > 0u64 && op.tunnel_id == c.tunnel_id { return vessel.tunnel.through(c, op, run)? }
+        if provider == "cloudflare" { return vessel.edge.cloudflare_op(op, config_path, run) }
+        if c.tunnel_id.len() > 0u64 && op.kind.starts_with("ensure_") {
+            return vessel.edge.failure("the inventory names the tunnel '${op.tunnel_id}', but this server is connected through '${c.tunnel_id}'; take tunnel_id out of the inventory")
+        }
+        vessel.edge.memory_provider(op)
+    } catch { e => vessel.edge.failure(vessel.err.detail(e.clone()).message) }
+}

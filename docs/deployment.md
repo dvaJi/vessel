@@ -1,6 +1,6 @@
 # Deployment and releases
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 This page covers host prerequisites, building/releasing the binary and container image, the GitHub Actions workflows, the server-side wiring recipe, the Cloudflare edge provider, secrets/backup operations and the ingress/proxy decision. It also states the current automation boundaries so you know what is tested today versus what remains a recipe.
 
@@ -194,6 +194,8 @@ v0.1.0 and older have no `vessel update`: run the install script once more and r
 
 ## Cloudflare edge provider
 
+**This is for a tunnel that you set up yourself.** To let Vessel do it with one token, see [Domains with Cloudflare](domains.md).
+
 The Cloudflare adapter is selected per invocation: `vessel apply --plan ID --provider cloudflare [--cloudflare-config PATH]`, or for RPC `vessel daemon --provider cloudflare --cloudflare-config PATH`. Defaults remain the deterministic `memory` provider and `/etc/vessel/cloudflare-curl.conf`.
 
 Prerequisites:
@@ -386,7 +388,7 @@ Caddy does far more, and is proven on the open internet, which this proxy is not
 
 | Area | Status in this MVP |
 |---|---|
-| Cloudflare DNS/Access/Tunnel reconciliation | `memory_provider` remains the default; `--provider cloudflare` fixed-argv `curl` adapter reconciles Access apps/policies + proxied DNS CNAMEs (fake-runner unit tests only; tunnel ingress mappings are pre-provisioned; no live Cloudflare API calls) |
+| Cloudflare DNS/Access/Tunnel reconciliation | Automatic with [`vessel cloudflare connect`](domains.md), tested against a stand-in. Otherwise `memory_provider` remains the default; `--provider cloudflare` fixed-argv `curl` adapter reconciles Access apps/policies + proxied DNS CNAMEs (fake-runner unit tests only; tunnel ingress mappings are pre-provisioned; no live Cloudflare API calls) |
 | SSH fleet status | Fixed argv implemented and unit-tested; live run only against a non-existent host |
 | Updates without a gap | Optional, for routed apps without a volume ([Updates without a gap](#updates-without-a-gap)); everything else is replaced by Compose with a short gap |
 | SOPS/age decryption, Restic backups | `vessel secrets sync` wrapper implemented and e2e-tested with a stand-in `sops`; Restic recipe drilled in a container; SOPS/age/restic binaries and keys remain operator-managed |

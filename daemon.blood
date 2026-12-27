@@ -162,28 +162,18 @@ pub fn handle_conn(fd: std.os.Fd, state_dir: str, provider: str, cloudflare_conf
                             let _ = vessel.daemon.write_error(fd, req_id, e)
                         }
                         Result.Ok(ident) => {
-                            let resp: vessel.rpc.Response = if provider == "cloudflare" {
-                                vessel.rpc.handle(
-                                    ident,
-                                    req,
-                                    state_dir.clone(),
-                                    submit,
-                                    { op => vessel.edge.cloudflare_op(op, cloudflare_config.clone(), { spec => vessel.exec.live_run(spec) }) },
-                                    { spec => vessel.exec.live_run(spec) },
-                                )
-                            } else if provider.len() == 0u64 || provider == "memory" {
-                                vessel.rpc.handle(
-                                    ident,
-                                    req,
-                                    state_dir.clone(),
-                                    submit,
-                                    { op => vessel.edge.memory_provider(op) },
-                                    { spec => vessel.exec.live_run(spec) },
-                                )
-                            } else {
+                            if provider.len() > 0u64 && provider != "cloudflare" && provider != "memory" {
                                 let _ = vessel.daemon.write_error(fd, req_id.clone(), vessel.err.VError.BadRequest { message: "unknown provider '${provider}' (use memory or cloudflare)" })
                                 return
                             }
+                            let resp: vessel.rpc.Response = vessel.rpc.handle(
+                                ident,
+                                req,
+                                state_dir.clone(),
+                                submit,
+                                { op => vessel.tunnel.op(op, provider, cloudflare_config, { spec => vessel.exec.live_run(spec) }) },
+                                { spec => vessel.exec.live_run(spec) },
+                            )
                             let text: str = vessel.rpc.encode_response(resp)
                             let _ = vessel.daemon.write_line(fd, text)
                         }
@@ -267,7 +257,7 @@ priv fn watch_loop(db_path: str, state_dir: str, provider: str, cloudflare_confi
                     vessel.preview.tick(
                         state_dir.clone(),
                         { spec => vessel.exec.live_run_in(base, spec) },
-                        { op => if provider == "cloudflare" { vessel.edge.cloudflare_op(op, cloudflare_config.clone(), { spec => vessel.exec.live_run_in(base, spec) }) } else { vessel.edge.memory_provider(op) } },
+                        { op => vessel.tunnel.op(op, provider, cloudflare_config, { spec => vessel.exec.live_run_in(base, spec) }) },
                         { work => let _ = if work.kind == vessel.build.JOB { builds.try_send(work.clone()) } else { deploys.try_send(work.clone()) } },
                     )?
                 }
