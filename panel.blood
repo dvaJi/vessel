@@ -224,6 +224,18 @@ priv fn row_of(n: NewServer) -> vessel.panel.store.ServerRow fails { vessel.err.
     vessel.panel.store.ServerRow { name: n.name.clone(), host: n.host.clone(), port: n.port, user: n.user.clone(), host_key: n.host_key.clone(), cloudflared: if n.cloudflared { 1i64 } else { 0i64 }, arch: n.arch.clone(), tunnel_id: n.tunnel_id.clone() }
 }
 
+/// Adds the machine that the panel runs on, unless it is there. Returns its name, and whether it is new.
+pub fn add_here(cfg: vessel.panel.Config, name: str, arch: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, bool) needs { sql.Db, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { vessel.err.VError } {
+    for s in vessel.panel.store.servers()? { if s.host.len() == 0u64 { return (s.name.clone(), false) } }
+    let s = vessel.panel.row_of(NewServer { name: name.clone(), arch: arch.clone() })?
+    if vessel.panel.store.server(name.clone())?.is_some() { fail vessel.err.VError.Conflict { message: "there is a server '${name}' already" } }
+    let problem: str = vessel.panel.ssh.problem_with(cfg.dir.clone(), cfg.socket.clone(), s.clone(), run)
+    vessel.panel.store.note(vessel.store.now_ns(), "command line", "server.add", name.clone(), if problem.len() == 0u64 { "ok" } else { "failed" })?
+    if problem.len() > 0u64 { fail vessel.err.VError.Conflict { message: problem } }
+    vessel.panel.store.add_server(s)?
+    (name.clone(), true)
+}
+
 pub fn link_url(cfg_url: str, secret: str) -> str { "${cfg_url}/#link=${secret}" }
 
 /// Everything that a signed-in person can do. Returns the JSON of the reply.

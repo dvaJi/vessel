@@ -80,6 +80,7 @@ pub struct Args {
     pub read_only: bool = false,
     pub check: bool = false,
     pub restart: bool = false,
+    pub install: bool = false,
     pub help: bool = false,
 }
 
@@ -172,7 +173,10 @@ Commands:
   panel run [--dir DIR] [--port N] [--socket PATH] [--public-url URL]
             [--access-team TEAM --access-aud AUD]      (the web panel, for several servers)
   panel user add NAME --role administrator|deployment_agent|observer [--email ADDRESS] [--dir DIR]
+  panel server add NAME [--arch amd64|arm64] [--dir DIR]   (the machine that the panel runs on)
   panel user reset NAME | panel user remove NAME | panel user list
+  setup [NAME] [--install] [--server ALIAS]    (daemon, proxy and panel as services, and a link to sign in; Linux, root)
+  setup --check                                (which programs are missing)
   version
   update [--check] [--to v0.2.0] [--restart]   (replaces this binary with the newest release; Linux)
   update auto on|off|status                    (does that every day, with --restart)
@@ -312,6 +316,9 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             i = i + 1u64
         } else if t == "--restart" {
             args.restart = true
+            i = i + 1u64
+        } else if t == "--install" {
+            args.install = true
             i = i + 1u64
         } else if t == "--help" || t == "-h" {
             args.help = true
@@ -1130,6 +1137,29 @@ pub fn run_update(argv: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
     }
 }
 
+/// `vessel setup`: no database of its own; the services and their users open theirs.
+pub fn run_setup(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let outcome: Result<vessel.setup.Report, vessel.err.VError> = try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(e) => fail e }
+        if std.os.target() != .Linux { fail vessel.err.VError.Unsupported { message: "`vessel setup` is for Linux servers" } }
+        if args.words.len() > 2u64 { fail vessel.err.VError.BadRequest { message: "usage: vessel setup [NAME] [--install] [--server ALIAS] | vessel setup --check" } }
+        let exe: str = try { std.sys.Fs.resolve("/proc/self/exe")? } catch { _ => fail vessel.err.VError.Execution { message: "cannot find this binary" } }
+        Result.Ok(vessel.setup.setup(
+            vessel.setup.Request { exe, person: args.words.get_cloned(1u64) ?? "admin", server: args.server.clone(), install: args.install, check: args.check },
+            { spec => vessel.exec.live_run(spec) },
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match outcome {
+        Result.Ok(report) => { let _ = vessel.cli.output(report.clone()); 0u8 }
+        Result.Err(e) => {
+            let _ = vessel.cli.emit_verror(e.clone())
+            2u8
+        }
+    }
+}
+
 /// `vessel proxy run`: no database, so it neither waits for the daemon nor keeps it waiting.
 pub fn run_proxy(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs } {
     let outcome: Result<u8, vessel.err.VError> = try {
@@ -1172,11 +1202,23 @@ pub fn run_ui(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys
 }
 
 @derive(std.Json)
-struct PersonLine { name: str, role: str, email: str, has_password: bool }
+pub struct PersonLine { pub name: str, pub role: str, pub email: str, pub has_password: bool }
 @derive(std.Json)
-struct PeopleList { people: Vec<PersonLine> }
+pub struct PeopleList { pub people: Vec<PersonLine> }
 @derive(std.Json)
-struct PersonLink { name: str, link: str, note: str }
+pub struct PersonLink { pub name: str, pub link: str, pub note: str }
+/// `added` is false when the panel had this machine already, perhaps under another name.
+@derive(std.Json)
+pub struct ServerLine { pub name: str, pub added: bool }
+
+/// `vessel panel server add NAME`: the machine of the panel. Others need a host key that a person has compared.
+priv fn handle_panel_server(cfg: vessel.panel.Config, args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Process } fails { vessel.err.VError } {
+    let name: str = args.words.get_cloned(3u64) ?? ""
+    if args.words.get_cloned(2u64) != Option.Some("add") || name.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "usage: vessel panel server add NAME [--arch amd64|arm64]" } }
+    let made = vessel.panel.add_here(cfg, name, if args.arch.len() > 0u64 { args.arch.clone() } else { "amd64" }, { spec => vessel.exec.live_run(spec) })?
+    let _ = vessel.cli.output(vessel.cli.ServerLine { name: made.0.clone(), added: made.1 })
+    0u8
+}
 
 priv fn handle_panel_user(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(2u64) ?? ""
@@ -1211,13 +1253,15 @@ priv fn handle_panel_user(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.C
 }
 
 /// Opens the panel's database for `panel user ...`, or to get it ready for `panel run`.
-priv fn open_panel(cfg: vessel.panel.Config, args: vessel.cli.Args) -> Result<u8, vessel.err.VError> needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn open_panel(cfg: vessel.panel.Config, args: vessel.cli.Args) -> Result<u8, vessel.err.VError> needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process } {
     let opened: Option<Result<u8, vessel.err.VError>> = try {
         provide { sql.sqlite.Open("${cfg.dir}/panel.db", .{}) } {
             Option.Some(try {
                 vessel.panel.store.init()?
                 if args.words.get_cloned(1u64) == Option.Some("user") {
                     Result.Ok(vessel.cli.handle_panel_user(args)?)
+                } else if args.words.get_cloned(1u64) == Option.Some("server") {
+                    Result.Ok(vessel.cli.handle_panel_server(cfg.clone(), args)?)
                 } else {
                     // Links that the command line makes later need the address.
                     vessel.panel.store.set_meta("url", vessel.panel.link_base(cfg.clone()))?
@@ -1235,11 +1279,11 @@ priv fn open_panel(cfg: vessel.panel.Config, args: vessel.cli.Args) -> Result<u8
 }
 
 /// `vessel panel`: its own directory and database, never those of the daemon.
-pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let outcome: Result<u8, vessel.err.VError> = try {
         let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(e) => fail e }
         let sub: str = args.words.get_cloned(1u64) ?? ""
-        if sub != "run" && sub != "user" { fail vessel.err.VError.BadRequest { message: "usage: vessel panel run | vessel panel user add|reset|remove|list" } }
+        if sub != "run" && sub != "user" && sub != "server" { fail vessel.err.VError.BadRequest { message: "usage: vessel panel run | vessel panel user add|reset|remove|list | vessel panel server add" } }
         let port: i64 = if args.port.len() > 0u64 { vessel.cli.parse_i64_arg(args.port.clone(), "--port")? } else { vessel.panel.DEFAULT_PORT }
         let cfg = vessel.panel.Config {
             dir: if args.dir.len() > 0u64 { args.dir.clone() } else { vessel.panel.DEFAULT_DIR.clone() },
@@ -1250,7 +1294,7 @@ pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Net, std.s
         }
         let _ = vessel.panel.ssh.prepare(cfg.dir.clone(), { spec => vessel.exec.live_run(spec) })?
         match vessel.cli.open_panel(cfg.clone(), args) { Result.Ok(_) => (), Result.Err(e) => fail e }
-        if sub == "user" { Result.Ok(0u8) } else { Result.Ok(vessel.panel.serve(cfg)?) }
+        if sub != "run" { Result.Ok(0u8) } else { Result.Ok(vessel.panel.serve(cfg)?) }
     } catch {
         e => Result.Err(e),
     }

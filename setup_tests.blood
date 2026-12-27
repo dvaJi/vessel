@@ -1,0 +1,141 @@
+// Tests for vessel.setup: what stops it, what it leaves alone, and the order of its steps. The machine is a
+// stand-in; scripts/e2e-setup.sh uses a real one.
+namespace vessel.tests.setup;
+
+struct Box {
+    calls: Vec<str> = [],
+    /// Programs that are not there.
+    gone: Vec<str> = [],
+    /// Service files that are there, and what each of them says.
+    files: Vec<(str, str)> = [],
+    people: str = r#"{"people":[]}"#,
+    uid: str = "0",
+}
+
+priv fn host(mut b: Box, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let line: str = std.text.join(spec.argv, " ")
+    b.calls.push(line.clone())
+    let no = vessel.exec.RunResult { exit_code: 1i64, stderr: "no\n" }
+    for g in b.gone { if spec.argv[0] == g { return no } }
+    let out: str = ""
+    if line.starts_with("test -e ") || line.starts_with("cat ") {
+        let found: bool = false
+        for f in b.files { if f.0 == spec.argv[spec.argv.len() - 1u64] { found = true; out = f.1.clone() } }
+        if !found { return no }
+    }
+    if line.starts_with("id -u vessel") && !b.calls.contains("made") { out = "998\n" }
+    if line == "id -u" { out = "${b.uid}\n" }
+    if line.starts_with("stat ") { out = "0\n" }
+    if line == "uname -m" { out = "x86_64\n" }
+    if line == "hostname -s" { out = "Web.01\n" }
+    if line == "mktemp -d" { out = "/tmp/abc\n" }
+    // The install worked.
+    if line.contains("apt-get install") || line == "sh /tmp/abc/get-docker.sh" { b.gone = [] }
+    if line.contains(" panel server add ") { out = r#"{"name":"main","added":true}"# }
+    if line.contains(" panel user list ") { out = b.people.clone() }
+    if line.contains(" panel user add ") || line.contains(" panel user reset ") { out = r#"{"name":"admin","link":"http://127.0.0.1:7781/#link=s","note":"n"}"# }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+priv fn go(mut b: Box, req: vessel.setup.Request) -> Result<vessel.setup.Report, str> {
+    try { Result.Ok(vessel.setup.setup(req, { s => host(mut b, s) })?) } catch { e => Result.Err(vessel.err.detail(e.clone()).message) }
+}
+
+priv fn why(r: Result<vessel.setup.Report, str>) -> str { match r { Result.Ok(_) => "no error", Result.Err(e) => e.clone() } }
+
+priv fn did(b: Box, what: str) -> bool {
+    for c in b.calls { if c.contains(what.clone()) { return true } }
+    false
+}
+
+priv fn untouched(b: Box) -> bool {
+    for w in ["useradd", "usermod", "install", "sh -c", "systemctl enable", "runuser"] { if did(b.clone(), w) { return false } }
+    true
+}
+
+test "a new machine gets the three services, and a link" {
+    let b = Box {}
+    let r = go(mut b, vessel.setup.Request { exe: vessel.setup.EXE })
+    match r {
+        Result.Ok(x) => {
+            assert x.ready && x.created == ["vessel-proxy", "vessel", "vessel-panel"] && x.kept.len() == 0u64
+            assert x.server == "main" && x.person == "admin" && x.link.ends_with("#link=s")
+        }
+        Result.Err(e) => { assert e == "" }
+    }
+    // "Web.01" is no name for a server.
+    assert did(b.clone(), "panel server add main --arch amd64")
+    assert did(b.clone(), "runuser -u vessel -- /usr/local/bin/vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid 998")
+    assert did(b, "panel user add admin --role administrator")
+}
+
+test "a second run keeps the services and makes no second administrator" {
+    let dir: str = vessel.update.UNIT_DIR
+    let b = Box { people: r#"{"people":[{"name":"ann","role":"administrator","email":"","has_password":true}]}"# }
+    b.files = [("${dir}/vessel.service", vessel.setup.daemon_unit()), ("${dir}/vessel-panel.service", vessel.setup.panel_unit())]
+    match go(mut b, vessel.setup.Request { exe: vessel.setup.EXE }) {
+        Result.Ok(x) => { assert x.ready && x.created.len() == 0u64 && x.kept == ["vessel", "vessel-panel"] && x.link == "" }
+        Result.Err(e) => { assert e == "" }
+    }
+    // The apps of a daemon from before would get a gap from the proxy.
+    assert !did(b.clone(), "proxy") && !did(b.clone(), "sh -c") && !did(b, "panel user add")
+}
+
+test "somebody who never used the link gets a new one" {
+    let b = Box { people: r#"{"people":[{"name":"admin","role":"administrator","email":"","has_password":false}]}"# }
+    match go(mut b, vessel.setup.Request { exe: vessel.setup.EXE }) { Result.Ok(x) => { assert x.link.len() > 0u64 }, Result.Err(e) => { assert e == "" } }
+    assert did(b, "panel user reset admin")
+}
+
+test "with an email address they sign in through Access and need no link" {
+    let b = Box { people: r#"{"people":[{"name":"ann","role":"administrator","email":"ann@example.com","has_password":false}]}"# }
+    match go(mut b, vessel.setup.Request { exe: vessel.setup.EXE }) { Result.Ok(x) => { assert x.link == "" }, Result.Err(e) => { assert e == "" } }
+}
+
+test "what stops it changes nothing" {
+    for c in [
+        (vessel.setup.Request { exe: "/home/ann/.local/bin/vessel" }, Box {}, "need the binary at"),
+        (vessel.setup.Request { exe: vessel.setup.EXE }, Box { uid: "1000" }, "sudo vessel setup"),
+        (vessel.setup.Request { exe: vessel.setup.EXE }, Box { gone: ["docker", "age"] }, "docker, docker compose, age. Install them, or let Vessel do it"),
+        (vessel.setup.Request { exe: vessel.setup.EXE, person: "Ann B" }, Box {}, "a name needs"),
+        (vessel.setup.Request { exe: vessel.setup.EXE, server: "a;b" }, Box {}, "--server needs"),
+        (vessel.setup.Request { exe: vessel.setup.EXE }, Box { gone: ["getent"] }, "no group 'docker'"),
+    ] {
+        let b: Box = c.1.clone()
+        assert why(go(mut b, c.0.clone())).contains(c.2.clone())
+        assert untouched(b)
+    }
+}
+
+test "--check only looks, also without root" {
+    let b = Box { gone: ["age"], uid: "1000" }
+    match go(mut b, vessel.setup.Request { exe: "/tmp/vessel", check: true }) {
+        Result.Ok(x) => { assert !x.ready && x.missing == ["age"] }
+        Result.Err(e) => { assert e == "" }
+    }
+    assert untouched(b)
+}
+
+test "--install gets what is missing, Docker with its own script" {
+    let b = Box { gone: ["age"] }
+    let _ = go(mut b, vessel.setup.Request { exe: vessel.setup.EXE, install: true })
+    assert did(b.clone(), "apt-get install -y -qq age") && !did(b, "get.docker.com")
+    let d = Box { gone: ["docker"] }
+    match go(mut d, vessel.setup.Request { exe: vessel.setup.EXE, install: true }) { Result.Ok(x) => { assert x.ready }, Result.Err(e) => { assert e == "" } }
+    assert did(d.clone(), "https://get.docker.com") && !did(d, "apt-get install")
+}
+
+test "a service that was set up in another way is refused" {
+    let path: str = "${vessel.update.UNIT_DIR}/vessel.service"
+    for text in [
+        vessel.setup.daemon_unit().replace("User=vessel", "User=deploy"),
+        vessel.setup.daemon_unit().replace("--db /var/lib/vessel/vessel.db", "--db /srv/vessel.db"),
+    ] {
+        let b = Box { files: [(path.clone(), text.clone())] }
+        assert why(go(mut b, vessel.setup.Request { exe: vessel.setup.EXE })).contains("another way")
+        assert !did(b.clone(), "sh -c") && !did(b, "systemctl enable")
+    }
+    // More options are fine.
+    let more: str = vessel.setup.daemon_unit().replace("--state-dir /var/lib/vessel/state", "--state-dir /var/lib/vessel/state --provider cloudflare")
+    assert vessel.setup.fits(more, "vessel", ["--db /var/lib/vessel/vessel.db", "daemon"])
+}

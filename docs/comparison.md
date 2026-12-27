@@ -1,12 +1,13 @@
 # Vessel, Gocker, Dokploy and Coolify
 
-As of 26 December 2026. **Choose one of the other three if you want a finished panel.** Vessel is a pre-alpha MVP with fewer features. It is meant for agents, CI and small teams, with small roles, digests and an audit trail.
+As of 27 December 2026. **Choose one of the other three if you want a finished panel.** Vessel is a pre-alpha MVP with fewer features. It is meant for agents, CI and small teams, with small roles, digests and an audit trail.
 
 ## What each one does
 
-| | Vessel | Gocker 0.3 | Dokploy | Coolify |
+| | Vessel | Gocker 0.5 | Dokploy | Coolify |
 |---|---|---|---|---|
 | Made for | agents, CI and terminals | people, in a web panel | people and teams, in a web panel | people and teams, in a web panel |
+| From a new server to a page to sign in to | one script, then `vessel setup` | one script | one script | one script |
 | Web page | yes, an optional panel | full panel | full panel | full panel |
 | Builds from Git | yes (GitHub only; Dockerfile or Railpack) | yes | yes | yes |
 | Preview for pull requests | yes (GitHub only; a fork waits for approval) | yes | yes (automatic for GitHub) | yes |
@@ -18,7 +19,7 @@ As of 26 December 2026. **Choose one of the other three if you want a finished p
 | Domains and certificates | Cloudflare Access and DNS; tunnel set up by hand | built-in proxy, automatic | Traefik, automatic | Traefik or Caddy, automatic |
 | Variables per environment | yes | yes | yes | yes, with a separate set for previews |
 | Secrets that nobody can read back | yes, encrypted with `age` | yes, encrypted | not checked; can use an external secret manager | yes, a variable can be locked |
-| Ready-made apps | 6 templates | yes | yes | yes |
+| Ready-made apps | 6 templates | 36, with databases | yes | yes |
 | Managed databases | yes (PostgreSQL, MySQL, MongoDB, Valkey; backups of SQLite files too) | yes | yes | yes |
 | Database backups to S3 | yes (encrypted; S3 or R2) | yes | yes | yes |
 | Several servers | one panel over SSH, with a daemon on each | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
@@ -31,14 +32,14 @@ As of 26 December 2026. **Choose one of the other three if you want a finished p
 
 ## Idle memory
 
-| Idle, no apps | Vessel | Gocker 0.3 | Dokploy 0.31.13 | Coolify 4.7.13 |
+| Idle, no apps | Vessel | Gocker 0.5 | Dokploy 0.31.13 | Coolify 4.7.13 |
 |---|---:|---:|---:|---:|
-| Memory of its own processes (PSS) | **7.5 MB** (+ 2.3 MB while `vessel ui` runs) | 42 MB | 354 MB | 649 MB |
+| Memory of its own processes (PSS) | **7.5 MB** (+ 2.3 MB while `vessel ui` runs) | 45 MB | 354 MB | 649 MB |
 | Containers for itself | 0 | 0 | 3 | 6 |
 
 **These numbers do not come from the same machine or script.** We measured Vessel on a laptop with Ubuntu 24.04 on 24 December 2026: this version's daemon, a small database, 15 seconds of rest, then 8 samples in 40 seconds. The other numbers are from [Gocker's own benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md) on fresh GitHub runners after ten minutes of rest; we did not repeat them.
 
-**The optional [panel](panel.md) is not in these numbers.** It is a process of its own that needs 11 MB at rest, and needed 45 MB right after our end-to-end test, which sends 40 requests at once (25 December 2026, same laptop). One panel serves all servers.
+**[`vessel setup`](deployment.md#set-up-a-server) starts the panel and the proxy too, about 16 MB together.** The optional [panel](panel.md) is not in the numbers above. It is a process of its own that needs 11 MB at rest, and needed 45 MB right after our end-to-end test, which sends 40 requests at once (25 December 2026, same laptop). One panel serves all servers.
 
 It is also not a like-for-like comparison. The others include a web server for your apps, and Dokploy and Coolify a database server and more. Vessel leaves that work to `cloudflared`, which needs memory of its own that is not counted here. **Updates without a gap need Vessel's optional proxy**, a second small process. It adds about 5 MB, measured on the same laptop with one app; the table shows Vessel without it.
 

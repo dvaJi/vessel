@@ -154,7 +154,7 @@ When the daemon starts, it ends jobs that an earlier run left `queued` or `runni
 
 ## Host wiring
 
-The design intent (see also [Deployment and releases](deployment.md)):
+[`vessel setup`](deployment.md#set-up-a-server) does steps 1 and 2. The design intent (see also [Deployment and releases](deployment.md)):
 
 1. **Directories and users:** dedicated system user/group `vessel`; state under `/var/lib/vessel` (`--db /var/lib/vessel/vessel.db --state-dir /var/lib/vessel/state`); runtime socket directory `/run/vessel` (group `vessel`, mode 0750). One OS user per principal added to group `vessel`.
 2. **systemd unit:**

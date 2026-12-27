@@ -23,6 +23,8 @@ Containers under **Running now** are asked from Docker each time. This differs f
 
 ## Start it
 
+`sudo vessel setup` [does all of this](deployment.md#set-up-a-server) and prints the link for the first person. By hand:
+
 The panel needs `ssh`, `ssh-keygen` and `curl`, and a user of its own. It does not need Docker or the control database. On a server that already runs the [daemon](daemon-rpc.md#host-wiring):
 
 ```sh
@@ -61,7 +63,7 @@ The panel listens on `127.0.0.1:7781` and has no option for another address. Rea
 ssh -N -L 7781:127.0.0.1:7781 you@server
 ```
 
-Then open the link that `user add` printed and choose a password. On the Servers page, add **This machine**.
+Then open the link that `user add` or `setup` printed and choose a password. Without `setup`, add **This machine** on the Servers page.
 
 To use it without a tunnel, put [Cloudflare Access](#cloudflare-access) in front. The panel does not serve HTTPS itself.
 

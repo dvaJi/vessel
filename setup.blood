@@ -1,0 +1,308 @@
+// vessel.setup - `vessel setup`: from an installed binary to a running daemon, proxy and panel on this machine.
+//
+// It writes what docs/deployment.md and docs/panel.md describe. What is there already stays as it is, so it can
+// run again: after an error, or on a machine that somebody set up by hand in the documented way.
+namespace vessel.setup;
+
+pub const EXE: str = "/usr/local/bin/vessel"
+pub const HOME: str = "/var/lib/vessel"
+pub const DB: str = "/var/lib/vessel/vessel.db"
+pub const STATE: str = "/var/lib/vessel/state"
+pub const PANEL_HOME: str = "/var/lib/vessel-panel"
+pub const PANEL_DIR: str = "/var/lib/vessel-panel/data"
+const SHORT_NS: u64 = 60_000_000_000u64
+const LONG_NS: u64 = 600_000_000_000u64
+
+pub struct Request {
+    /// This binary, without symbolic links.
+    pub exe: str,
+    /// The first administrator of the panel.
+    pub person: str = "admin",
+    /// What the panel calls this machine, or "" for its host name.
+    pub server: str = "",
+    /// Installs missing programs.
+    pub install: bool = false,
+    pub check: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Report {
+    pub ready: bool = false,
+    /// Programs that Vessel needs and this machine does not have.
+    pub missing: Vec<str> = [],
+    /// Services that were set up now.
+    pub created: Vec<str> = [],
+    /// Services that were there before. Their files were not changed.
+    pub kept: Vec<str> = [],
+    /// The name of this machine in the panel.
+    pub server: str = "",
+    pub person: str = "",
+    /// Sets the password of `person`, once, within a day. Empty when somebody can sign in already.
+    pub link: str = "",
+    /// Run this on your own computer, then open the link there.
+    pub tunnel: str = "",
+}
+
+/// A program, how to see that it is there, and its package for apt and dnf. "" is not in a package that fits everywhere.
+struct Need { name: str, probe: Vec<str>, apt: str = "", dnf: str = "" }
+
+priv fn needs_list() -> Vec<Need> {
+    [
+        Need { name: "docker", probe: ["docker", "--version"] },
+        Need { name: "docker compose", probe: ["docker", "compose", "version"] },
+        Need { name: "curl", probe: ["curl", "--version"], apt: "curl", dnf: "curl" },
+        Need { name: "age", probe: ["age", "--version"], apt: "age", dnf: "age" },
+        Need { name: "openssl", probe: ["openssl", "version"], apt: "openssl", dnf: "openssl" },
+        Need { name: "ssh", probe: ["ssh", "-V"], apt: "openssh-client", dnf: "openssh-clients" },
+    ]
+}
+
+priv fn ok(argv: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool {
+    run(vessel.exec.RunSpec { argv: argv.clone(), timeout_ns: SHORT_NS }).ok
+}
+
+priv fn missing(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in vessel.setup.needs_list() { if !vessel.setup.ok(n.probe.clone(), run) { out.push(n.name.clone()) } }
+    out
+}
+
+/// Docker comes from its own install script, the rest from the packages of the system.
+priv fn install(gone: Vec<str>, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    let apt: bool = vessel.setup.ok(["apt-get", "--version"], run)
+    let dnf: bool = !apt && vessel.setup.ok(["dnf", "--version"], run)
+    let packages: Vec<str> = []
+    // Docker's script is downloaded with curl, and age is not everywhere, so curl comes first.
+    for n in vessel.setup.needs_list() {
+        let package: str = if apt { n.apt.clone() } else { n.dnf.clone() }
+        if gone.contains(n.name.clone()) && package.len() > 0u64 { packages.push(package) }
+    }
+    if packages.len() > 0u64 {
+        if !apt && !dnf { fail vessel.err.VError.Unsupported { message: "--install knows apt and dnf only; install these yourself: ${std.text.join(packages, ", ")}" } }
+        if apt { let _ = vessel.update.must(["apt-get", "update", "-qq"], LONG_NS, "cannot read the package lists", run)? }
+        let argv: Vec<str> = if apt { ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-qq"] } else { ["dnf", "install", "-y", "-q"] }
+        for p in packages { argv.push(p.clone()) }
+        let _ = vessel.update.must(argv, LONG_NS, "cannot install ${std.text.join(packages, ", ")}", run)?
+    }
+    // With a Docker that is there but has no Compose, its owner chose where it comes from.
+    if gone.contains("docker") {
+        let tmp: str = vessel.update.must(["mktemp", "-d"], SHORT_NS, "cannot make a temporary directory", run)?.trim()
+        let script: str = "${tmp}/get-docker.sh"
+        let _ = vessel.update.must(["curl", "-fsSL", "--proto", "=https", "--retry", "2", "--max-time", "60", "-o", script.clone(), "https://get.docker.com"], LONG_NS, "cannot download Docker's install script", run)?
+        let _ = vessel.update.must(["sh", script], LONG_NS, "Docker's install script failed", run)?
+        let _ = vessel.setup.ok(["rm", "-rf", "--", tmp], run)
+    }
+}
+
+pub fn proxy_unit() -> str {
+    """
+    [Unit]
+    Description=Vessel proxy
+    After=network.target
+    # Never give up: every app behind the proxy depends on it.
+    StartLimitIntervalSec=0
+
+    [Service]
+    ExecStart=${EXE} proxy run --state-dir ${STATE}
+    User=vessel
+    Group=vessel
+    Restart=always
+    RestartSec=1
+    LimitNOFILE=65536
+    NoNewPrivileges=yes
+    ProtectSystem=strict
+    ReadWritePaths=${STATE}
+
+    [Install]
+    WantedBy=multi-user.target
+    """
+}
+
+pub fn daemon_unit() -> str {
+    """
+    [Unit]
+    Description=Vessel daemon
+    After=network-online.target docker.service
+    Wants=network-online.target
+
+    [Service]
+    User=vessel
+    Group=vessel
+    UMask=0007
+    RuntimeDirectory=vessel
+    RuntimeDirectoryMode=0750
+    ExecStart=${EXE} --db ${DB} daemon --socket ${vessel.cli.DEFAULT_SOCKET} --state-dir ${STATE}
+    Restart=on-failure
+
+    [Install]
+    WantedBy=multi-user.target
+    """
+}
+
+pub fn panel_unit() -> str {
+    """
+    [Unit]
+    Description=Vessel panel
+    After=network-online.target vessel.service
+    Wants=network-online.target
+
+    [Service]
+    User=vessel-panel
+    UMask=0077
+    ExecStart=${EXE} panel run --dir ${PANEL_DIR}
+    Restart=on-failure
+    NoNewPrivileges=yes
+    ProtectSystem=strict
+    ReadWritePaths=${PANEL_HOME}
+
+    [Install]
+    WantedBy=multi-user.target
+    """
+}
+
+/// Whether a service file that somebody wrote uses the user and the paths that the other steps rely on.
+pub fn fits(text: str, user: str, words: Vec<str>) -> bool {
+    let as_user: bool = false
+    let start: str = ""
+    for l in text.lines() {
+        if l.trim() == "User=${user}" { as_user = true }
+        if l.trim().starts_with("ExecStart=") { start = "${l.trim()} " }
+    }
+    for w in words { if !start.contains(" ${w} ") { return false } }
+    as_user
+}
+
+/// Writes a service file unless there is one, and starts the service.
+priv fn service(name: str, text: str, user: str, words: Vec<str>, mut report: vessel.setup.Report, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    let path: str = "${vessel.update.UNIT_DIR}/${name}.service"
+    if vessel.setup.ok(["test", "-e", path.clone()], run) {
+        let have: str = vessel.update.must(["cat", path.clone()], SHORT_NS, "cannot read '${path}'", run)?
+        if !vessel.setup.fits(have, user, words) {
+            fail vessel.err.VError.Conflict { message: "'${path}' is set up in another way than `vessel setup` does it, so it changes nothing there; see docs/deployment.md" }
+        }
+        report.kept.push(name.clone())
+    } else {
+        vessel.update.write_unit(path, text, run)?
+        let _ = vessel.update.must(["systemctl", "daemon-reload"], SHORT_NS, "cannot reload systemd", run)?
+        report.created.push(name.clone())
+    }
+    let _ = vessel.update.must(["systemctl", "enable", "--now", "${name}.service"], SHORT_NS, "cannot start ${name}, see journalctl -u ${name}", run)?
+}
+
+priv fn odd() -> vessel.err.VError { vessel.err.VError.Execution { message: "the panel gave an answer that this setup does not understand" } }
+
+priv fn as_user(user: str, rest: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = ["runuser", "-u", user.clone(), "--", EXE.clone()]
+    for a in rest { argv.push(a.clone()) }
+    argv
+}
+
+/// An error of Vessel's own commands is JSON on standard output.
+priv fn own(user: str, rest: Vec<str>, what: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let r = run(vessel.exec.RunSpec { argv: vessel.setup.as_user(user, rest), timeout_ns: SHORT_NS })
+    if !r.ok {
+        let why: str = match vessel.model.decode_json<vessel.cli.ErrorEnvelope>(r.stdout.clone()) { Result.Ok(e) => e.error.message.clone(), Result.Err(_) => r.stderr.trim() }
+        fail vessel.err.VError.Execution { message: "${what}: ${why}" }
+    }
+    r.stdout.clone()
+}
+
+priv fn have_user(name: str, home: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    if vessel.setup.ok(["id", "-u", name.clone()], run) { return }
+    let _ = vessel.update.must(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", home.clone(), "--shell", "/usr/sbin/nologin", name.clone()], SHORT_NS, "cannot make the user '${name}'", run)?
+}
+
+pub fn setup(req: vessel.setup.Request, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.setup.Report fails { vessel.err.VError } {
+    let report = vessel.setup.Report { missing: vessel.setup.missing(run) }
+    if req.check { report.ready = report.missing.len() == 0u64; return report }
+
+    // Everything that can be refused is refused before the first change.
+    if !vessel.rpc.valid_person(req.person.clone()) { fail vessel.err.VError.BadRequest { message: "a name needs 1 to 32 lowercase letters, digits, '.', '_' or '-'" } }
+    if req.server.len() > 0u64 && !vessel.model.valid_name(req.server.clone()) { fail vessel.err.VError.BadRequest { message: "--server needs lowercase letters, digits, '-' or '_'" } }
+    if run(vessel.exec.RunSpec { argv: ["id", "-u"], timeout_ns: SHORT_NS }).stdout.trim() != "0" { fail vessel.err.VError.Forbidden { message: "only root can do this; run: sudo vessel setup" } }
+    if !vessel.setup.ok(["test", "-d", "/run/systemd/system"], run) { fail vessel.err.VError.Unsupported { message: "this machine does not run systemd; see docs/deployment.md for the parts to start yourself" } }
+    // The services run it, and the panel's key names this path on every server.
+    if req.exe != EXE { fail vessel.err.VError.Conflict { message: "the services need the binary at ${EXE}, this one is '${req.exe}'. Install it there: curl -fsSL https://vesselops.dev/install.sh | sudo sh" } }
+    if vessel.update.must(["stat", "-c", "%u", EXE.clone()], SHORT_NS, "cannot check '${EXE}'", run)?.trim() != "0" { fail vessel.err.VError.Forbidden { message: "'${EXE}' does not belong to root" } }
+
+    if report.missing.len() > 0u64 && req.install {
+        vessel.setup.install(report.missing.clone(), run)?
+        report.missing = vessel.setup.missing(run)
+    }
+    if report.missing.len() > 0u64 {
+        fail vessel.err.VError.Unsupported { message: "missing on this machine: ${std.text.join(report.missing.clone(), ", ")}. ${if req.install { "Install them yourself, then run this again" } else { "Install them, or let Vessel do it: sudo vessel setup --install" }}" }
+    }
+    if !vessel.setup.ok(["docker", "info"], run) {
+        let _ = vessel.setup.ok(["systemctl", "start", "docker"], run)
+        let _ = vessel.update.must(["docker", "info"], SHORT_NS, "Docker is installed but does not answer", run)?
+    }
+    if !vessel.setup.ok(["getent", "group", "docker"], run) { fail vessel.err.VError.Unsupported { message: "there is no group 'docker', through which the daemon reaches Docker" } }
+
+    let daemon_there: bool = vessel.setup.ok(["test", "-e", "${vessel.update.UNIT_DIR}/vessel.service"], run)
+    vessel.setup.have_user("vessel", HOME, run)?
+    if !daemon_there {
+        let _ = vessel.update.must(["usermod", "-aG", "docker", "vessel"], SHORT_NS, "cannot let the daemon use Docker", run)?
+        // Only its own user: the panel's is in the same group, for the socket, and must not read this database.
+        for d in [HOME.clone(), STATE.clone()] { let _ = vessel.update.must(["install", "-d", "-o", "vessel", "-g", "vessel", "-m", "0700", d.clone()], SHORT_NS, "cannot make '${d}'", run)? }
+        // Before the daemon, so that a setup that broke off here goes on here. Apps that run on this machine
+        // already would get a gap from it, so a daemon from before stays without.
+        vessel.setup.service("vessel-proxy", vessel.setup.proxy_unit(), "vessel", ["proxy", "run", "--state-dir ${STATE}"], mut report, run)?
+        vessel.setup.wait_for("${STATE}/proxy/control.sock", "vessel-proxy", run)?
+        let _ = vessel.setup.own("vessel", ["--db", DB.clone(), "proxy", "enable", "--state-dir", STATE.clone()], "cannot turn on the proxy", run)?
+    }
+    vessel.setup.service("vessel", vessel.setup.daemon_unit(), "vessel", ["--db ${DB}", "daemon", "--socket ${vessel.cli.DEFAULT_SOCKET}"], mut report, run)?
+    vessel.setup.wait_for(vessel.cli.DEFAULT_SOCKET, "vessel", run)?
+
+    vessel.setup.have_user("vessel-panel", PANEL_HOME, run)?
+    let _ = vessel.update.must(["usermod", "-aG", "vessel", "vessel-panel"], SHORT_NS, "cannot let the panel use the daemon", run)?
+    let _ = vessel.update.must(["install", "-d", "-o", "vessel-panel", "-g", "vessel-panel", "-m", "0700", PANEL_HOME.clone()], SHORT_NS, "cannot make '${PANEL_HOME}'", run)?
+    let uid: str = vessel.update.must(["id", "-u", "vessel-panel"], SHORT_NS, "cannot find the user 'vessel-panel'", run)?.trim()
+    let _ = vessel.setup.own("vessel", ["--db", DB.clone(), "principal", "add", "panel", "--role", "panel", "--uid", uid], "cannot register the panel", run)?
+
+    let machine: str = vessel.update.must(["uname", "-m"], SHORT_NS, "cannot read the architecture", run)?.trim()
+    let named: str = req.server.clone()
+    if named.len() == 0u64 {
+        named = run(vessel.exec.RunSpec { argv: ["hostname", "-s"], timeout_ns: SHORT_NS }).stdout.trim()
+        if !vessel.model.valid_name(named.clone()) { named = "main" }
+    }
+    let added: str = vessel.setup.own("vessel-panel", ["panel", "server", "add", named, "--arch", if machine == "x86_64" { "amd64" } else { "arm64" }, "--dir", PANEL_DIR.clone()], "cannot add this machine to the panel", run)?
+    match vessel.model.decode_json<vessel.cli.ServerLine>(added) {
+        Result.Ok(s) => { report.server = s.name.clone() }
+        Result.Err(_) => fail vessel.setup.odd()
+    }
+
+    let list: str = vessel.setup.own("vessel-panel", ["panel", "user", "list", "--dir", PANEL_DIR.clone()], "cannot read the people of the panel", run)?
+    let people: Vec<vessel.cli.PersonLine> = match vessel.model.decode_json<vessel.cli.PeopleList>(list) { Result.Ok(l) => l.people.clone(), Result.Err(_) => fail vessel.setup.odd() }
+    let in_already: bool = false
+    let known: bool = false
+    for p in people {
+        // With an email address they come in through Cloudflare Access, without a password.
+        if p.role == vessel.policy.ROLE_ADMINISTRATOR && (p.has_password || p.email.len() > 0u64) { in_already = true }
+        if p.name == req.person { known = true }
+    }
+    if !in_already {
+        let words: Vec<str> = if known { ["panel", "user", "reset", req.person.clone()] } else { ["panel", "user", "add", req.person.clone(), "--role", "administrator"] }
+        words.push("--dir")
+        words.push(PANEL_DIR.clone())
+        let made: str = vessel.setup.own("vessel-panel", words, "cannot add '${req.person}' to the panel", run)?
+        match vessel.model.decode_json<vessel.cli.PersonLink>(made) {
+            Result.Ok(l) => { report.person = l.name.clone(); report.link = l.link.clone() }
+            Result.Err(_) => fail vessel.setup.odd()
+        }
+    }
+
+    vessel.setup.service("vessel-panel", vessel.setup.panel_unit(), "vessel-panel", ["panel", "run", "--dir ${PANEL_DIR}"], mut report, run)?
+    let port: i64 = vessel.panel.DEFAULT_PORT
+    let _ = vessel.update.must(["curl", "-fsS", "-o", "/dev/null", "--retry", "20", "--retry-delay", "1", "--retry-connrefused", "--max-time", "30", "http://127.0.0.1:${port}/"], SHORT_NS, "the panel does not answer on port ${port}, see journalctl -u vessel-panel", run)?
+    report.ready = true
+    report.tunnel = "ssh -N -L ${port}:127.0.0.1:${port} you@this-server"
+    report
+}
+
+priv fn wait_for(socket: str, name: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    for _ in 0u64..40u64 {
+        if vessel.setup.ok(["test", "-S", socket.clone()], run) { return }
+        let _ = vessel.setup.ok(["sleep", "0.5"], run)
+    }
+    fail vessel.err.VError.Execution { message: "${name} does not start, see journalctl -u ${name}" }
+}

@@ -59,11 +59,11 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 
 Vessel is a pre-alpha MVP for agents, CI and small teams. The others are finished panels for people.
 
-| | Vessel | Gocker 0.3 | Dokploy | Coolify |
+| | Vessel | Gocker 0.5 | Dokploy | Coolify |
 |---|---|---|---|---|
 | Web page | panel, optional | full panel | full panel | full panel |
 | Builds from Git | yes, GitHub only | yes | yes | yes |
-| Preview for pull requests | no | yes | yes | yes |
+| Preview for pull requests | yes, GitHub only | yes | yes | yes |
 | Domains and certificates | Cloudflare Access and DNS | built in | Traefik | Traefik or Caddy |
 | Ready-made apps | 6 templates | yes | yes | yes |
 | Managed databases | 4 kinds, encrypted backups to S3 or R2 | yes | yes | yes |
@@ -71,10 +71,10 @@ Vessel is a pre-alpha MVP for agents, CI and small teams. The others are finishe
 | Rollback | yes | yes | yes | yes |
 | Several servers | one panel, a daemon per host | one panel | one panel | one panel |
 | For assistants | MCP, JSON CLI and RPC | MCP, CLI, API | MCP, CLI, API | MCP, CLI, API |
-| Idle memory (PSS) | 7.5 MB | 42 MB | 354 MB | 649 MB |
+| Idle memory (PSS) | 7.5 MB | 45 MB | 354 MB | 649 MB |
 | Licence | MIT | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 |
 
-Memory: Vessel measured by us on a laptop, without `cloudflared`; the others are from [Gocker's benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md), which counts their built-in web servers and databases too. Full table with sources: [docs/comparison.md](docs/comparison.md).
+Memory: Vessel's daemon alone, measured by us on a laptop; the proxy and the panel that `vessel setup` also starts add about 16 MB, and `cloudflared` is not counted; the others are from [Gocker's benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md), which counts their built-in web servers and databases too. Full table with sources: [docs/comparison.md](docs/comparison.md).
 
 ## Install
 
@@ -85,7 +85,13 @@ curl -fsSL https://vesselops.dev/install.sh | sudo sh     # to /usr/local/bin
 curl -fsSL https://vesselops.dev/install.sh | sh          # without root: to ~/.local/bin
 ```
 
-Or take it from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
+Then turn a server into a running Vessel, with a panel to sign in to:
+
+```sh
+sudo vessel setup --install      # installs Docker if needed, starts the services, prints a link
+```
+
+See [Set up a server](docs/deployment.md#set-up-a-server). Or take the binary from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
 
 ```sh
 sudo vessel update --restart      # install the newest release and restart the services
@@ -148,6 +154,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 
 | Path | Purpose |
 |---|---|
+| `setup.blood` | `vessel setup` |
 | `update.blood` | `vessel version`, `vessel update` |
 | `main.blood`, `cli.blood` | Entry point, argument parser, per-command CLI handlers, JSON envelopes |
 | `panel*.blood` | `vessel panel`: people, sessions, servers over SSH, the page |
@@ -159,7 +166,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |
 | `build*.blood`, `github.blood` | builds from GitHub |
 | `store.blood`, `model.blood`, `policy.blood`, `errors.blood`, `fleet.blood` | SQLite store (schema versioning, durable pragma), schemas/validation, role matrix, errors, inventory/fleet |
-| `*_tests.blood` | 185 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
+| `*_tests.blood` | 193 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
 | `docs/` | Documentation set starting at [docs/index.md](docs/index.md) |
 | `.github/workflows/`, `Dockerfile`, `.dockerignore`, `Makefile`, `scripts/` | CI/release, container image, local tasks, Linux/sshd e2e scripts |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background design brief and technical evaluation |
