@@ -279,7 +279,7 @@ function proof(): string {
         <thead><tr><th scope="col">Check</th><th scope="col">Where</th><th scope="col">Result</th></tr></thead>
         <tbody>
           <tr><th scope="row">Tests, v0.0.1</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
-          <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Linux x64, Linux arm64</td><td>${stamp("185/185")} with background jobs, the panel, the proxy, secrets, databases, backups, builds and previews</td></tr>
+          <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Linux x64, Linux arm64</td><td>${stamp("193/193")} with background jobs, the panel, the proxy, secrets, databases, backups, builds and previews</td></tr>
           <tr><th scope="row">CI end to end</th><td>GitHub Actions, Ubuntu 24.04</td><td>${stamp("pass")} daemon socket, RPC, audit, secrets sync, sshd forced command, Docker build</td></tr>
           <tr><th scope="row">Release</th><td>GitHub and GHCR</td><td>${stamp("shipped")} x86-64 and ARM64 binaries, multi-arch image</td></tr>
           <tr><th scope="row">Real host, v0.0.1</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>
@@ -336,6 +336,7 @@ function installSection(): string {
   </div>
   <div class="stage">
     ${command(`curl -fsSL ${SITE_URL}/install.sh | sh`, "Copy the install command")}
+    <p class="install-note">On a new server, run the script with <code>sudo sh</code> and then <code>sudo vessel setup --install</code>. That starts the daemon, the proxy and the panel, and prints a link to sign in.</p>
     <p class="install-note">To look first, download <a href="${base}/vessel-linux-x64.tar.gz">vessel-linux-x64.tar.gz</a> or <a href="${base}/vessel-linux-arm64.tar.gz">vessel-linux-arm64.tar.gz</a> and check it against <a href="${base}/SHA256SUMS.txt">SHA256SUMS.txt</a>. There is also an image at <a href="https://${GHCR_IMAGE}:${RELEASE_TAG}">${GHCR_IMAGE}:${RELEASE_TAG}</a>. On Windows, build from source with Blood ${BLOOD_VERSION}.</p>
     <p class="hero-links"><a href="/docs/deployment.html">Set up a host ${ARROW_SVG}</a><a href="/docs/cli.html">CLI reference ${ARROW_SVG}</a></p>
   </div>

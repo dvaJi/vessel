@@ -100,6 +100,8 @@ curl -fsSL ${SITE_URL}/install.sh | sh
 
 The script downloads the latest release from GitHub, verifies \`SHA256SUMS.txt\`, and installs \`vessel\` (default \`~/.local/bin\` when \`/usr/local/bin\` is not writable, or set \`INSTALL_DIR\`). Release assets are at ${RELEASE_URL}. Container image: \`${GHCR_IMAGE}:${RELEASE_TAG}\` (multi-arch linux/amd64 + linux/arm64).
 
+To set up a whole server, install with \`sudo sh\` and run \`sudo vessel setup --install\`. It needs systemd and root, installs Docker if it is missing, and starts the daemon, the proxy and the panel. \`vessel setup --check\` only reports what is missing.
+
 Ask the human before running installers or changing a host if your harness requires it.
 
 ## Safe operating flow
@@ -224,7 +226,7 @@ Vessel is one native binary that turns an agent's intent into a checked plan, an
 - Release ${RELEASE_TAG} (${RELEASE_URL}), container image \`${GHCR_IMAGE}:${RELEASE_TAG}\`
 - Written in Blood ${BLOOD_VERSION}, MIT license
 - Linux x86-64 and arm64 binaries, Windows local CLI, macOS untested
-- ${RELEASE_TAG}: 185 passing tests on Linux x64 and Linux arm64, and CI against real Docker; not yet tried on a live host
+- ${RELEASE_TAG}: 193 passing tests on Linux x64 and Linux arm64, and CI against real Docker; not yet tried on a live host
 - v0.0.1: 45 passing tests on Windows x64, Linux x64 and Linux arm64; live Hetzner host proof; Cloudflare DNS + tunnel verified on this domain
 
 ## Install
@@ -233,7 +235,7 @@ Vessel is one native binary that turns an agent's intent into a checked plan, an
 curl -fsSL ${SITE_URL}/install.sh | sh
 \`\`\`
 
-The installer fetches the latest Linux release, verifies SHA-256 against \`SHA256SUMS.txt\`, and installs the binary.
+The installer fetches the latest Linux release, verifies SHA-256 against \`SHA256SUMS.txt\`, and installs the binary. On a new server, run it with \`sudo sh\` instead, then \`sudo vessel setup --install\`: it starts the daemon, the proxy and the panel, and prints a one-time sign-in link.
 
 ## Three moves
 
