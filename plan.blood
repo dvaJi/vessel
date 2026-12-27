@@ -45,7 +45,7 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
     if target != m.destination {
         fail vessel.err.VError.BadRequest { message: "server '${target}' does not match manifest destination '${m.destination}'" }
     }
-    let inv: vessel.model.Inventory = req.inventory.clone()
+    let inv: vessel.model.Inventory = vessel.tunnel.known(req.inventory.clone())?
     let issues: Vec<str> = vessel.model.validate_manifest(m.clone(), inv.clone())
     if issues.len() > 0u64 {
         fail vessel.err.VError.BadRequest { message: std.text.join(issues, "; ") }
@@ -94,7 +94,7 @@ pub fn create(req: CreatePlanRequest, principal: str, role: str) -> CreatePlanRe
                     if row.path != r.path || row.exposure != r.exposure {
                         fail vessel.err.VError.Conflict { message: "route '${host}' exists with different settings; who may open an address cannot change; use another host, or remove the address first" }
                     }
-                    row.state == "active"
+                    row.state == "active" && vessel.plan.moved_from(row.clone(), if whost_port != 0u64 { whost_port } else { wport })?.len() == 0u64
                 }
                 Option.None => false,
             }
@@ -167,6 +167,16 @@ pub fn made_with(server: str, host: str) -> Option<vessel.model.PlanRoute> needs
     Option.None
 }
 
+/// Where Vessel's own tunnel sends this address now, when that is another port than `port`; else "".
+priv fn moved_from(row: vessel.store.RouteRow, port: u64) -> str needs { sql.Db } fails { vessel.err.VError } {
+    let ours: str = vessel.tunnel.load()?.tunnel_id.clone()
+    if ours.len() == 0u64 || row.state != "active" { return "" }
+    match vessel.plan.made_with(row.server.clone(), row.host.clone())? {
+        Option.Some(m) => if m.tunnel_id == ours && m.host_port != port { "http://127.0.0.1:${m.host_port}" } else { "" },
+        Option.None => "",
+    }
+}
+
 pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.EdgeOp) -> vessel.edge.EdgeOutcome) -> ApplyResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
     if !vessel.policy.allowed(role, "apply") {
         fail vessel.err.VError.Forbidden { message: "role '${role}' cannot apply plans" }
@@ -206,12 +216,16 @@ pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.Ed
     }
 
     let applied: Vec<vessel.model.PlanRoute> = []
+    // Addresses that work already and only move to another port, and where each one led.
+    let before: Vec<(str, str)> = []
     let failure: str = ""
     for r in routes.clone() {
         let host: str = r.host.clone()
         let hp: u64 = if r.host_port != 0u64 { r.host_port } else { r.port }
         let svc: str = "http://127.0.0.1:${hp}"
         let access_id: str = ""
+        let old: str = match vessel.store.get_route(host.clone())? { Option.Some(row) => vessel.plan.moved_from(row, hp)?, Option.None => "" }
+        if old.len() > 0u64 { before.push((host.clone(), old.clone())) }
         if r.exposure == vessel.model.EXPOSURE_ACCESS {
             let out = edge(vessel.edge.EdgeOp {
                 kind: vessel.edge.OP_ENSURE_ACCESS,
@@ -269,6 +283,7 @@ pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.Ed
             zone_id: r.zone_id.clone(),
             tunnel_id: r.tunnel_id.clone(),
             service: svc.clone(),
+            owned: old.len() > 0u64,
         })
         if !dns_out.ok {
             let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_ROUTE, host: host.clone(), path: r.path.clone(), zone: r.zone.clone(), target: r.workload.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: r.account_id.clone(), zone_id: r.zone_id.clone(), tunnel_id: r.tunnel_id.clone(), service: svc.clone() })
@@ -304,6 +319,12 @@ pub fn apply(req: ApplyRequest, principal: str, role: str, edge: (vessel.edge.Ed
             idx = idx - 1u64
             let rr: vessel.model.PlanRoute = applied[idx].clone()
             let h: str = rr.host.clone()
+            let led: str = ""
+            for b in before { if b.0 == h { led = b.1.clone() } }
+            if led.len() > 0u64 {
+                let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_ENSURE_DNS, host: h.clone(), path: rr.path.clone(), zone: rr.zone.clone(), target: plan.server.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: rr.account_id.clone(), zone_id: rr.zone_id.clone(), tunnel_id: rr.tunnel_id.clone(), service: led, owned: true })
+                continue
+            }
             let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_DNS, host: h.clone(), path: rr.path.clone(), zone: rr.zone.clone(), target: plan.server.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: rr.account_id.clone(), zone_id: rr.zone_id.clone(), tunnel_id: rr.tunnel_id.clone(), service: "" })
             let _ = edge(vessel.edge.EdgeOp { kind: vessel.edge.OP_REMOVE_ROUTE, host: h.clone(), path: rr.path.clone(), zone: rr.zone.clone(), target: rr.workload.clone(), project: payload.project.clone(), environment: payload.environment.clone(), account_id: rr.account_id.clone(), zone_id: rr.zone_id.clone(), tunnel_id: rr.tunnel_id.clone(), service: "" })
             let _ = try {

@@ -1,6 +1,6 @@
 # Daemon and RPC
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 The daemon owns the per-host control database and executes deployments. Agents and CI reach it through `vessel rpc`, a DB-free stdio bridge that forwards one request line over a Unix-domain socket. Identity comes from the socket peer's **uid**, never from the request payload.
 
@@ -40,11 +40,11 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 
 | Role | Ops allowed (RPC) | Environment restriction |
 |---|---|---|
-| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets`, `build.list`, `builder.get`, `github.status` | — |
+| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets`, `build.list`, `builder.get`, `github.status`, `cloudflare.status` | — |
 | `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `app.stop`, `app.start`, `db.connect`, `backup.run`, `backup.plan`, `build`, `build.log`, `build.auto` | none of these in `production` |
 | `production_ci` | those reads + `deploy`, `rollback`, `build` | no plan/apply; placements must already exist; production requires an image digest, or a build made on this server |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
-| `administrator` | everything; only this role may use `app.remove`, `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*` ops | — |
+| `administrator` | everything; only this role may use `app.remove`, `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*` and `cloudflare.*` ops | — |
 | `panel` | nothing of its own except `whoami`; acts for a person with the role in `actor_role` | that role's |
 
 Denied calls return `{"ok":false,...,"error_code":"forbidden","error_message":"role '<role>' cannot ..."}`. Ops that mutate policy/state check the matrix inside the operation as well (`plan.create`, `apply`, `deploy`, `rollback`), so a direct RPC call cannot bypass role checks. RPC dispatch checks the role **before** decoding payloads for those ops, so an unauthorized caller always receives `forbidden` rather than a payload validation error.
@@ -102,6 +102,9 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `preview.approve` | the same and `{pr, commit}` | same as `preview.list` | administrator; `commit` in full, and the newest one |
 | `preview.remove` | the same and `{pr}` | same as `preview.list` | deployment_agent, also for an app in production, administrator |
 | `builder.get`, `builder.set` | `{memory="2g", cpus=0, minutes=45, cache="10g"}` | the same | read: observer+; change: administrator |
+| `cloudflare.status` | `{check=false}` | `{connected, account, tunnel_id, tunnel_name, domains, at, by, error, new_key}` | observer+; only `check` looks at the running `cloudflared` |
+| `cloudflare.connect` | `{token="", account="", tunnel="", server=""}` | same as `cloudflare.status` | administrator; without `token` the stored one. The first time takes as long as the download of `cloudflared` |
+| `cloudflare.disconnect` | ignored | same as `cloudflare.status` | administrator |
 | `github.status` | `{check=false}` | `{kind, name, install_url, accounts, at, by, error, new_key}` | observer+; `kind` is `app`, `token` or empty. Only `check` asks GitHub |
 | `github.app` | `{code}` or `{app_id, key}`, and `api=""` | same as `github.status` | administrator; `code` comes from [GitHub's manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) |
 | `github.token` | `{token, api=""}` | same as `github.status` | administrator |
@@ -188,7 +191,7 @@ When the daemon starts, it ends jobs that an earlier run left `queued` or `runni
 ## Boundaries
 
 - The socket transport is local-only and trusts filesystem permissions for access; identity is the peer uid. There is no TLS or caller-pid timestamping on the socket.
-- The daemon defaults to the deterministic `memory` edge provider; `--provider cloudflare --cloudflare-config PATH` switches RPC `apply` to the fixed-argv `curl` adapter (Access apps/policies + proxied DNS records; tunnel ingress mappings are pre-provisioned). The adapter is covered by fake-runner unit tests only; no live Cloudflare API flow has been exercised ([Deployment and releases](deployment.md#cloudflare-edge-provider)).
+- The daemon defaults to the deterministic `memory` edge provider; `--provider cloudflare --cloudflare-config PATH` switches RPC `apply` to the fixed-argv `curl` adapter (Access apps/policies + proxied DNS records; tunnel ingress mappings are pre-provisioned). The adapter is covered by fake-runner unit tests only; no live Cloudflare API flow has been exercised ([Deployment and releases](deployment.md#cloudflare-edge-provider)). A server that is [connected](domains.md) needs neither option.
 - One worker runs the deploys, rollbacks, restarts, stops, starts and removals of a host in order; a second one runs backups and restores, so that a long backup holds up no deploy. Each has its own database connection. A deploy from the local CLI does not go through that queue, so avoid deploying the same workload from both at once.
 
 Assistants that speak the Model Context Protocol can use [`vessel mcp`](mcp.md), which offers these operations as tools.

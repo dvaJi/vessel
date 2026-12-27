@@ -16,7 +16,7 @@ As of 27 December 2026. **Choose one of the other three if you want a finished p
 | Rollback to an older release | yes | yes | yes | yes, while the image is still there |
 | Digest required in production | yes | not checked | not checked | not checked |
 | Plan, then apply, for routes | yes | not checked | not checked | not checked |
-| Domains and certificates | Cloudflare Access and DNS; tunnel set up by hand | built-in proxy, automatic | Traefik, automatic | Traefik or Caddy, automatic |
+| Domains and certificates | through a Cloudflare tunnel, automatic; no web server of its own | built-in proxy, automatic | Traefik, automatic | Traefik or Caddy, automatic |
 | Variables per environment | yes | yes | yes | yes, with a separate set for previews |
 | Secrets that nobody can read back | yes, encrypted with `age` | yes, encrypted | not checked; can use an external secret manager | yes, a variable can be locked |
 | Ready-made apps | 6 templates | 36, with databases | yes | yes |
@@ -54,4 +54,4 @@ Something wrong or out of date? Please open an issue.
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

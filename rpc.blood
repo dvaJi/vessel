@@ -479,6 +479,24 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 
+    if req.op.starts_with("cloudflare.") {
+        let outcome: Result<str, vessel.err.VError> = try {
+            let reply: vessel.tunnel.Status = if req.op == "cloudflare.status" {
+                vessel.tunnel.status(vessel.rpc.payload<vessel.tunnel.StatusRequest>(req)?, identity.role.clone(), run)?
+            } else if req.op == "cloudflare.connect" {
+                vessel.tunnel.connect(vessel.rpc.payload<vessel.tunnel.ConnectRequest>(req)?, identity.name.clone(), identity.role.clone(), state_dir, run)?
+            } else if req.op == "cloudflare.disconnect" {
+                vessel.tunnel.disconnect(identity.name.clone(), identity.role.clone(), state_dir, run)?
+            } else {
+                fail vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }
+            }
+            Result.Ok(std.json.encode(reply))
+        } catch {
+            e => Result.Err(e),
+        }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
     if req.op == "app.get" || req.op == "app.logs" || req.op == "app.restart" {
         let outcome: Result<str, vessel.err.VError> = try {
             if req.op == "app.restart" {

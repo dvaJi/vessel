@@ -25,6 +25,8 @@ pub struct EdgeOp {
     /// For `ensure_access`: the application with a wildcard, such as `pr-*-shop.example.com`, that has to
     /// protect the host. Vessel makes none then.
     pub cover: str = "",
+    /// The address works already and is this app's, so where it leads may change.
+    pub owned: bool = false,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -129,6 +131,8 @@ pub struct CfReply {
     pub ok: bool = false,
     pub body: str = "",
     pub error: str = "",
+    /// Cloudflare answered 404.
+    pub missing: bool = false,
 }
 
 /// Builds the fixed-argv curl invocation for the Cloudflare API.
@@ -150,14 +154,17 @@ priv fn cf_error_text(errors: Vec<vessel.edge.CfError>, fallback: str) -> str {
     fallback.clone()
 }
 
-priv fn cf_call(method: str, url: str, body: str, config_path: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.CfReply {
+/// One request; `config_path` "-" takes the curl config from the runner.
+pub fn cf_call(method: str, url: str, body: str, config_path: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.edge.CfReply {
     let res: vessel.exec.RunResult = run(vessel.edge.cf_curl_spec(config_path.clone(), method.clone(), url.clone(), body.clone()))
     if res.ok {
         return vessel.edge.CfReply { ok: true, body: res.stdout.clone(), error: "" }
     }
     let detail: str = vessel.deploy.clip(res.stderr.clone(), 512u64)
     let reason: str = if res.timed_out { "curl timed out" } else if res.error.len() > 0u64 { res.error.clone() } else { "curl exit ${res.exit_code}" }
-    vessel.edge.CfReply { ok: false, body: res.stdout.clone(), error: "${reason}: ${detail}" }
+    // Cloudflare says in the body what is wrong; curl only knows the number.
+    let said: str = match vessel.model.decode_json<vessel.edge.CfErrWrap>(res.stdout.clone()) { Result.Ok(w) => vessel.edge.cf_error_text(w.errors.clone(), ""), Result.Err(_) => "" }
+    vessel.edge.CfReply { ok: false, body: res.stdout.clone(), error: if said.len() > 0u64 { vessel.deploy.clip(said, 512u64) } else { "${reason}: ${detail}" }, missing: res.stderr.contains("error: 404") }
 }
 
 /// The application with a wildcard for `op.cover`. Who may come in is for people to say, and nobody could do
