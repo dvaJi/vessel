@@ -224,7 +224,7 @@ Vessel is one native binary that turns an agent's intent into a checked plan, an
 - Release ${RELEASE_TAG} (${RELEASE_URL}), container image \`${GHCR_IMAGE}:${RELEASE_TAG}\`
 - Written in Blood ${BLOOD_VERSION}, MIT license
 - Linux x86-64 and arm64 binaries, Windows local CLI, macOS untested
-- ${RELEASE_TAG}: 177 passing tests on Linux x64 and Linux arm64, and CI against real Docker; not yet tried on a live host
+- ${RELEASE_TAG}: 185 passing tests on Linux x64 and Linux arm64, and CI against real Docker; not yet tried on a live host
 - v0.0.1: 45 passing tests on Windows x64, Linux x64 and Linux arm64; live Hetzner host proof; Cloudflare DNS + tunnel verified on this domain
 
 ## Install
