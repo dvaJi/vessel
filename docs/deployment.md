@@ -77,7 +77,7 @@ Two workflows live in `.github/workflows/`:
 
 ### `release.yml` — tags `v*` only
 
-Set the new version in `update.blood` (`VERSION`) and `package.blood`, merge that, then push the tag: `git tag v0.2.0 && git push origin v0.2.0`. The release stops if the binary says another version than the tag.
+Set the new version in `update.blood` (`VERSION`) and `package.blood`, and write the notes in `docs/releases/v0.2.0.md`. Merge that, then push the tag: `git tag v0.2.0 && git push origin v0.2.0`. The release stops if the binary says another version than the tag, and publishes nothing on GitHub without the notes. Set `RELEASE_TAG` in `site/src/shared.ts` afterwards.
 
 - **`build-linux`** matrix on `ubuntu-24.04` (x64) and `ubuntu-24.04-arm` (arm64): installs Blood 0.0.23, relocks/fetches, runs check, lint and the full test suite, builds `dist/vessel-linux-<arch>`, runs `scripts/e2e-linux.sh` on the built binary, packages `vessel-linux-<arch>.tar.gz`, and uploads it as an artifact. If your account does not have arm64-hosted runners, remove the `ubuntu-24.04-arm` entry from the matrix and build arm64 elsewhere.
 - **`docker`** (beside `build-linux`): builds the image for `linux/amd64` and `linux/arm64`, each on a runner of that architecture, and pushes both to `ghcr.io/<lowercase-owner>/vessel` by digest, without a tag.
