@@ -131,7 +131,7 @@ jobs:
 
   # On a runner of its own: it installs Vessel in /usr/local/bin with systemd services.
   update:
-    name: Update of Vessel itself
+    name: Setup and update of Vessel itself
     runs-on: ubuntu-24.04
     needs: [build]
     steps:
@@ -148,6 +148,10 @@ jobs:
         run: |
           chmod +x dist/vessel
           sudo timeout 180 bash scripts/e2e-update.sh dist/vessel
+
+      # The test before leaves this machine without Vessel again.
+      - name: "Integration test: vessel setup (real systemd and Docker, a deploy from the panel)"
+        run: sudo timeout 300 python3 scripts/e2e-setup.py dist/vessel
 
   apps:
     name: Deploy the ready-made apps

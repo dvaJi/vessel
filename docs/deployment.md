@@ -12,6 +12,33 @@ curl -fsSL https://vesselops.dev/install.sh | sudo sh
 
 This installs the newest release in `/usr/local/bin` on Linux x86-64 or ARM64, after a check of its SHA-256. Without root it goes to `~/.local/bin`; `INSTALL_DIR` names another directory. The sections about Blood and building are for people who change the code, or who use Windows or macOS.
 
+## Set up a server
+
+```sh
+sudo vessel setup              # stops before the first change if a program is missing
+sudo vessel setup --install    # installs Docker, age and what else is missing
+```
+
+At the end it prints a link. The panel answers on the server itself only, so open the way from your own computer with the command under `tunnel`, then open the link there and choose a password:
+
+```sh
+ssh -N -L 7781:127.0.0.1:7781 you@your-server
+```
+
+Still by hand: a [domain](#cloudflare-edge-provider) with its Cloudflare tunnel, and the [connection to GitHub](builds.md#connect-a-server-to-github) on the Servers page.
+
+**What it does:**
+
+- makes the system users `vessel`, for the daemon and the proxy, and `vessel-panel`. **`vessel` is in the group `docker`, which is as good as root.** The panel's user is not, and cannot read the daemon's database.
+- writes and starts `vessel.service`, `vessel-proxy.service` and `vessel-panel.service` in `/etc/systemd/system`
+- turns on [updates without a gap](#updates-without-a-gap), and adds this machine to the panel
+
+Data is in `/var/lib/vessel` and `/var/lib/vessel-panel`. No port is opened to the internet.
+
+**Run it again** after an error, or for a new link. It never changes a service file that is there, so your own options stay. If a file names another user or database than the ones here, it stops with `conflict`. Next to a daemon from before it does not add the proxy, because each app would have one short gap from it.
+
+`scripts/e2e-setup.py` tests all of this in CI on Ubuntu 24.04, with real systemd and Docker. Other systems with systemd and apt or dnf should work; we have not tried them.
+
 ## Host prerequisites
 
 | Target | Requirements |
@@ -69,7 +96,7 @@ Two workflows live in `.github/workflows/`:
 - **`build`** (beside `check`): builds `vessel.main`, smoke-runs `vessel help` and keeps the binary for the jobs below.
 - **`integration`** (needs `build`): runs `scripts/e2e-linux.sh` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), `scripts/e2e-relay.py`, `scripts/e2e-settings.sh`, `scripts/e2e-sshd.sh` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user), `scripts/e2e-panel.py` and `scripts/e2e-builds.py app`, one after another.
 - **`gapless`** (needs `build`): runs `scripts/e2e-gapless.sh` on a runner of its own, because it restarts Docker and measures gaps.
-- **`update`** (needs `build`): runs `scripts/e2e-update.sh` on a runner of its own, because it installs Vessel as systemd services.
+- **`update`** (needs `build`): runs `scripts/e2e-update.sh` and then `scripts/e2e-setup.py` on a runner of its own, because they install Vessel as systemd services.
 - **`databases`** (needs `build`): runs `scripts/e2e-databases.py`, split into `restores` and `crashes`; SQLite always, the four database servers only in the full set.
 - **`apps`** (needs `build`, only in the full set): runs `scripts/e2e-apps.sh`.
 - **`builds`** (needs `build`): runs `scripts/e2e-builds.py` (`dockerfile`, `interrupted`, `railpack`) for apps of this repository, built from the real GitHub with real Docker, and `preview`, which gives the pull request itself a [preview](previews.md).
@@ -125,10 +152,12 @@ Caveats:
 
 ## Host deployment recipe (design intent, verified components marked)
 
+[`vessel setup`](#set-up-a-server) does steps 1 and 2 and registers the panel. This is for the rest, and for doing it by hand.
+
 The full system spans trust boundaries outside this repository (Cloudflare account, cloudflared connectors, OpenSSH, Docker). This is the intended wiring; the parts this MVP implements are marked.
 
 1. **Install the binary and directories** (tested: build/CLI on Linux): install `vessel` in `/usr/local/bin` ([Install](#install)); create user/group `vessel`; create `/var/lib/vessel` (state/db) and `/etc/vessel/secrets` (0600, not managed by Vessel).
-2. **systemd unit** ([Daemon & RPC](daemon-rpc.md#host-wiring) has the full unit): `vessel --db /var/lib/vessel/vessel.db daemon --socket /run/vessel/daemon.sock --state-dir /var/lib/vessel/state` as `vessel:vessel`, `UMask=0007`, `RuntimeDirectory=vessel` (0750). Add `--provider cloudflare --cloudflare-config /etc/vessel/cloudflare-curl.conf` if RPC `apply` should use the Cloudflare adapter (default `memory`). Verified in a Linux container: daemon socket, peer-uid identity resolution, DB-free RPC bridge, read timeout, and an sshd forced-command path with two distinct OS users (`scripts/e2e-sshd.sh`); systemd itself is not available in the container, so the unit remains a recipe.
+2. **systemd unit** ([Daemon & RPC](daemon-rpc.md#host-wiring) has the full unit): `vessel --db /var/lib/vessel/vessel.db daemon --socket /run/vessel/daemon.sock --state-dir /var/lib/vessel/state` as `vessel:vessel`, `UMask=0007`, `RuntimeDirectory=vessel` (0750). Add `--provider cloudflare --cloudflare-config /etc/vessel/cloudflare-curl.conf` if RPC `apply` should use the Cloudflare adapter (default `memory`). Verified in a Linux container: daemon socket, peer-uid identity resolution, DB-free RPC bridge, read timeout, and an sshd forced-command path with two distinct OS users (`scripts/e2e-sshd.sh`). `scripts/e2e-setup.py` runs the unit with a real systemd.
 3. **Principals** (tested): `vessel --db /var/lib/vessel/vessel.db principal add admin --role administrator --uid <uid>` etc.; one OS user per principal in group `vessel`. Verify with `id -u <user>`.
 4. **SSH ingress** (forced-command path exercised in a container with local sshd, not via Cloudflare Access): sshd binds loopback; a per-host management tunnel (`cloudflared`) with Cloudflare Access terminates at sshd; each principal's key has `command="/usr/local/bin/vessel rpc --socket /run/vessel/daemon.sock",no-port-forwarding,no-X11-forwarding,no-pty`; clients use `ssh -o ProxyCommand="cloudflared access ssh --hostname %h"` with `BatchMode=yes` and `StrictHostKeyChecking=yes`. Cloudflare Access service tokens for unattended CI, SSO for humans. `scripts/e2e-sshd.sh` proved the sshd forced command → `vessel rpc` → daemon peer-uid mapping with administrator (status ok) and observer (audit/deploy `forbidden`) OS users. See [Vessel-Architecture.md](../Vessel-Architecture.md) and Cloudflare's references.
 5. **Application ingress** (route records tested with memory provider; Cloudflare adapter fake-runner tested): each exposed hostname maps through Cloudflare DNS/Access and a cloudflared application tunnel to a loopback port (`127.0.0.1:<host_port>`): the Compose file generated by Vessel publishes only loopback ports. Unknown hosts should be rejected at the proxy layer; public aliases to protected (`access`) services are rejected by manifest validation. Tunnel ingress mappings are pre-provisioned; see [Cloudflare edge provider](#cloudflare-edge-provider) and [Ingress and proxy choice](#ingress-and-proxy-choice).
@@ -276,7 +305,7 @@ sqlite3 /tmp/vessel-restore/var/lib/vessel/vessel.db 'SELECT value FROM meta WHE
 
 ## Updates without a gap
 
-By default a deploy replaces the container: Compose stops the old one and starts the new one, and requests in between fail. With the proxy, an app that allows it is updated with no such gap. The proxy is part of the `vessel` binary and runs as its own service, next to the daemon and as the same user:
+By default a deploy replaces the container: Compose stops the old one and starts the new one, and requests in between fail. With the proxy, an app that allows it is updated with no such gap. [`vessel setup`](#set-up-a-server) turns it on for a new server. The proxy is part of the `vessel` binary and runs as its own service, next to the daemon and as the same user. By hand:
 
 ```ini
 # /etc/systemd/system/vessel-proxy.service

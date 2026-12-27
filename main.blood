@@ -16,6 +16,8 @@ pub fn main() -> u8 {
             if vessel.cli.output(vessel.update.info()) { 0u8 } else { 1u8 }
         } else if cmd_name == "update" {
             vessel.cli.run_update(argv.clone())
+        } else if cmd_name == "setup" {
+            vessel.cli.run_setup(argv.clone())
         } else if cmd_name == "rpc" {
             vessel.cli.run_rpc(argv.clone())
         } else if cmd_name == "mcp" {

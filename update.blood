@@ -131,7 +131,7 @@ pub fn units(shown: str, exe: str) -> Vec<vessel.update.Unit> {
 priv fn failed(message: str) -> vessel.err.VError { vessel.err.VError.Execution { message: message.clone() } }
 
 /// Runs a command that has to succeed.
-priv fn must(argv: Vec<str>, timeout_ns: u64, what: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+pub fn must(argv: Vec<str>, timeout_ns: u64, what: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
     let r = run(vessel.exec.RunSpec { argv: argv.clone(), timeout_ns })
     if !r.ok {
         let why: str = if r.timed_out { "it took too long" } else if r.stderr.trim().len() > 0u64 { r.stderr.trim() } else if r.error.len() > 0u64 { "cannot run ${argv[0]}" } else { "${argv[0]} ended with ${r.exit_code}" }
@@ -309,6 +309,12 @@ pub fn timer_text() -> str {
     """
 }
 
+/// Writes a file for systemd, readable for everyone.
+pub fn write_unit(path: str, text: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    let r = run(vessel.exec.RunSpec { argv: ["sh", "-c", r#"umask 022; cat > "$1""#, "sh", path.clone()], stdin: text.clone(), timeout_ns: SHORT_NS })
+    if !r.ok { fail vessel.update.failed("cannot write '${path}'") }
+}
+
 /// `vessel update auto on|off|status`
 pub fn auto(word: str, exe: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.update.AutoReport fails { vessel.err.VError } {
     let service: str = "${vessel.update.UNIT_DIR}/vessel-update.service"
@@ -331,8 +337,7 @@ pub fn auto(word: str, exe: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunRe
     let owners: str = vessel.update.must(["stat", "-c", "%u", exe.clone(), dir], SHORT_NS, "cannot check '${exe}'", run)?
     if owners.trim() != "0\n0" { fail vessel.err.VError.Forbidden { message: "'${exe}' does not belong to root; install Vessel in /usr/local/bin first" } }
     for f in [(service, vessel.update.service_text(exe)), (timer, vessel.update.timer_text())] {
-        let r = run(vessel.exec.RunSpec { argv: ["sh", "-c", r#"umask 022; cat > "$1""#, "sh", f.0.clone()], stdin: f.1.clone(), timeout_ns: SHORT_NS })
-        if !r.ok { fail vessel.update.failed("cannot write '${f.0}'") }
+        vessel.update.write_unit(f.0.clone(), f.1.clone(), run)?
     }
     let _ = vessel.update.must(["systemctl", "daemon-reload"], SHORT_NS, "cannot reload systemd", run)?
     let _ = vessel.update.must(["systemctl", "enable", "--now", "vessel-update.timer"], SHORT_NS, "cannot start the timer", run)?

@@ -385,9 +385,26 @@ Serves the [panel](panel.md) on `127.0.0.1` (default port 7781) and prints `{"ok
 
 Adds a person with the role `administrator`, `deployment_agent` or `observer` and prints a link for choosing a password: `{"name":"alice","link":"http://127.0.0.1:7781/#link=...","note":"..."}`. `reset NAME` makes a new link, `remove NAME` ends the person's access, `list` shows everybody. Use the same `--dir` as `panel run`, as the same OS user.
 
+### `vessel panel server add NAME [--arch amd64|arm64] [--dir DIR]`
+
+Adds the machine that the panel runs on: `{"name":"hel-1","added":true}`. If the panel has it already, `added` is `false` and `name` the name it has. Other machines are added on the Servers page, because somebody has to compare their host key.
+
 ### `vessel daemon [--socket PATH] [--state-dir DIR] [--provider memory|cloudflare] [--cloudflare-config PATH]`
 
 Serves the Unix-socket RPC endpoint (Linux/macOS only; Windows fails with `unsupported`) using the `--db` control database. It removes a stale socket path before listening, dispatches requests as peer-uid identities (with a 10 s bounded read per connection and a 64 KiB request cap), runs deploys and rollbacks [in the background](daemon-rpc.md#jobs) and runs until killed. The provider selected at startup is used for `apply` requests. Under systemd, set a umask/group so the socket is reachable by the principal users (the socket is peer-uid authenticated, so access can be granted to the principal uids' group; see [Daemon and RPC](daemon-rpc.md) and [Deployment and releases](deployment.md)).
+
+### `vessel setup [NAME] [--install] [--server ALIAS]`
+
+Sets this machine up as a server: the daemon, the [proxy](deployment.md#updates-without-a-gap) and the [panel](panel.md) as systemd services, and this machine in the panel. Linux, as root. [Set up a server](deployment.md#set-up-a-server) says what it does. `NAME` is the first administrator of the panel (default `admin`), `--server` what the panel calls this machine (default its host name).
+
+- `--install` also installs what is missing: Docker with [Docker's own script](https://docs.docker.com/engine/install/ubuntu/#install-using-the-convenience-script), and `curl`, `age`, `openssl` and `ssh` with apt or dnf.
+- `--check` only says what is missing. It needs no root.
+
+```json
+{"ready":true,"missing":[],"created":["vessel-proxy","vessel","vessel-panel"],"kept":[],"server":"hel-1","person":"admin","link":"http://127.0.0.1:7781/#link=...","tunnel":"ssh -N -L 7781:127.0.0.1:7781 you@this-server"}
+```
+
+You can run it again. Services that are there are listed in `kept` and their files stay as they are. `link` is empty once an administrator can sign in; before that you get a new one, and the old one ends.
 
 ### `vessel version` / `--version`
 

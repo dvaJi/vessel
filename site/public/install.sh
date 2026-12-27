@@ -83,3 +83,7 @@ case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "  note: $dir is not on PATH; add it to your shell profile." ;;
 esac
+# Older releases have no `setup`, and the services need the binary in /usr/local/bin.
+if [ "$dir" = /usr/local/bin ] && [ ! -e /etc/systemd/system/vessel.service ] && "$dir/vessel" help 2>/dev/null | grep -q '^  setup '; then
+  echo "next: sudo vessel setup"
+fi

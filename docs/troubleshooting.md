@@ -154,6 +154,9 @@ Manual recovery commands for any failed deploy live in [Manual escape path](esca
 | Daemon slow to answer | Connections are answered one at a time: an `apply` waiting for Cloudflare or a stalled client (up to 10 s) holds up the next one. Deploys and rollbacks run in the background and do not. | Wait for the `apply`; restart the daemon if it stays stuck. |
 | Job `failed` with `interrupted: the daemon stopped before this job finished`, placement `interrupted` | The daemon was restarted or killed during the job. | Check the container (`docker ps`), then deploy again with a new idempotency key. |
 | Job stays `queued` | An earlier job is still running; one worker runs them in order. | See `jobs.list` for the running one. |
+| Setup: `missing on this machine: …` | A program that Vessel needs is not there. | `sudo vessel setup --install`, or install it yourself. A Docker without its Compose plugin has to get that from where Docker came from. |
+| Setup: `… is set up in another way` | A service file names another user or other paths. | Keep that setup and add what is missing [by hand](deployment.md#host-deployment-recipe-design-intent-verified-components-marked), or move the file away if nothing uses it. |
+| Setup: `the panel does not answer on port 7781` | Something else has that port, or the panel ended. | `journalctl -u vessel-panel`. |
 | Panel: `unknown role 'panel'` | The server runs an older Vessel. | Update it there, then check the server again. |
 | Panel: `the panel's key opens a shell` | The line in `authorized_keys` lacks `restrict,command=…`. | Use the whole line from **Add a server**. |
 | Panel: `cannot reach '<server>'`, `Host key verification failed` | The server has another host key than the one you confirmed. | Find out why. If it was reinstalled, remove the server from the panel and add it again. |
