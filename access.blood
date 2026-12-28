@@ -1,0 +1,109 @@
+// vessel.access - lets a person in over SSH, with a key that can only talk to the daemon.
+//
+// Each person gets a user of their own on the machine, because the daemon knows people by their user. The key
+// is bound to `vessel rpc`: no shell, no terminal, no forwarding. Runs as root.
+namespace vessel.access;
+
+const SHORT_NS: u64 = 30_000_000_000u64
+/// Marks the users that belong to this, so that no other one is ever changed.
+const PREFIX: str = "vessel-u-"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Granted {
+    pub name: str,
+    pub user: str,
+    pub role: str = "",
+    /// What the person runs on their own computer.
+    pub login: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct People { pub people: Vec<vessel.access.Granted> }
+
+pub fn user_of(name: str) -> str fails { vessel.err.VError } {
+    // Users have 32 characters at most.
+    if !vessel.model.valid_name(name.clone()) || name.len() > 20u64 || name.starts_with("_") { fail vessel.err.VError.BadRequest { message: "a name needs 1 to 20 small letters, digits, '-' or '_'" } }
+    "${PREFIX}${name}"
+}
+
+/// One public key, without options in front of it and without the comment.
+pub fn plain_key(text: str) -> str fails { vessel.err.VError } {
+    if text.contains("PRIVATE KEY") { fail vessel.err.VError.BadRequest { message: "that is a private key; keep it to yourself and give the file that ends in .pub" } }
+    let lines: Vec<str> = []
+    for l in text.split("\n") { if l.trim().len() > 0u64 { lines.push(l.trim().clone()) } }
+    if lines.len() != 1u64 { fail vessel.err.VError.BadRequest { message: "standard input needs one public key, such as the content of id_ed25519.pub" } }
+    let parts: Vec<str> = lines[0].split(" ")
+    let key: str = "${parts.get_cloned(0u64) ?? ""} ${parts.get_cloned(1u64) ?? ""}"
+    if !vessel.panel.ssh.valid_host_key(key.clone()) { fail vessel.err.VError.BadRequest { message: "that is not a public key; give the content of a file such as id_ed25519.pub" } }
+    key
+}
+
+priv fn root(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    if run(vessel.exec.RunSpec { argv: ["id", "-u"], timeout_ns: SHORT_NS }).stdout.trim() != "0" { fail vessel.err.VError.Forbidden { message: "only root can do this; run it with sudo" } }
+}
+
+priv fn there(user: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool { run(vessel.exec.RunSpec { argv: ["id", "-u", user.clone()], timeout_ns: SHORT_NS }).ok }
+
+priv fn principals(db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<vessel.store.PrincipalRow> fails { vessel.err.VError } {
+    match vessel.model.decode_json<Vec<vessel.store.PrincipalRow>>(vessel.setup.own("vessel", ["--db", db.clone(), "principal", "list"], "cannot read the roles", run)?) { Result.Ok(v) => v, Result.Err(e) => fail e }
+}
+
+/// Lets somebody in, or changes their key and role.
+pub fn add(name: str, role: str, key: str, db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.access.Granted fails { vessel.err.VError } {
+    let user: str = vessel.access.user_of(name.clone())?
+    if !vessel.policy.valid_role(role.clone()) || role == vessel.policy.ROLE_PANEL { fail vessel.err.VError.BadRequest { message: "--role needs administrator, deployment_agent, production_ci, edge_operator or observer" } }
+    let plain: str = vessel.access.plain_key(key)?
+    vessel.access.root(run)?
+    let have = run(vessel.exec.RunSpec { argv: ["getent", "group", "vessel"], timeout_ns: SHORT_NS })
+    if !have.ok { fail vessel.err.VError.Conflict { message: "Vessel is not set up on this machine; first: sudo vessel setup --install" } }
+    // The panel, a CI user and so on have a name there too, which must stay theirs.
+    let now: str = run(vessel.exec.RunSpec { argv: ["id", "-u", user.clone()], timeout_ns: SHORT_NS }).stdout.trim()
+    for p in vessel.access.principals(db.clone(), run)? { if p.name == name && "${p.uid}" != now { fail vessel.err.VError.Conflict { message: "the name '${name}' is taken by something else on this server; choose another" } } }
+    if !vessel.access.there(user.clone(), run) {
+        // sshd starts the bound command through the shell, so there has to be one.
+        let _ = vessel.update.must(["useradd", "--system", "--user-group", "--create-home", "--home-dir", "/var/lib/${user}", "--shell", "/bin/sh", "--comment", "Vessel access of ${name}", user.clone()], SHORT_NS, "cannot make the user '${user}'", run)?
+        // `*` is no password, but unlike `!` it does not lock the user out of sshd.
+        let _ = vessel.update.must(["usermod", "-p", "*", user.clone()], SHORT_NS, "cannot prepare the user '${user}'", run)?
+    }
+    let home: str = (vessel.update.must(["getent", "passwd", user.clone()], SHORT_NS, "cannot find '${user}'", run)?.trim().split(":")).get_cloned(5u64) ?? ""
+    if home != "/var/lib/${user}" { fail vessel.err.VError.Conflict { message: "the user '${user}' was not made by Vessel" } }
+    // The role first: a key without one could not do anything yet.
+    let uid: str = vessel.update.must(["id", "-u", user.clone()], SHORT_NS, "cannot find '${user}'", run)?.trim()
+    let _ = vessel.setup.own("vessel", ["--db", db.clone(), "principal", "add", name.clone(), "--role", role.clone(), "--uid", uid], "cannot register '${name}'", run)?
+    // Owned by root and only readable by the user: nobody can loosen it from inside.
+    let r = run(vessel.exec.RunSpec {
+        argv: ["sh", "-c", r#"set -e; d="/var/lib/$1/.ssh"; chown root:root "/var/lib/$1"; chmod 755 "/var/lib/$1"; install -d -m 755 -o root -g root "$d"; cat > "$d/new"; chmod 644 "$d/new"; mv "$d/new" "$d/authorized_keys""#, "sh", user.clone()],
+        stdin: "${vessel.panel.ssh.authorized_line(plain)}\n", timeout_ns: SHORT_NS,
+    })
+    if !r.ok { fail vessel.err.VError.Execution { message: "cannot write the key of '${user}': ${r.stderr.trim()}" } }
+    // Last, so that the group and with it the daemon is only open once everything else is in place.
+    let _ = vessel.update.must(["usermod", "-aG", "vessel", user.clone()], SHORT_NS, "cannot let '${user}' reach the daemon", run)?
+    Granted { name: name.clone(), user: user.clone(), role: role.clone(), login: "vessel login ${user}@THIS-SERVER" }
+}
+
+/// Takes the key, the user and the role away.
+pub fn remove(name: str, db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.access.Granted fails { vessel.err.VError } {
+    let user: str = vessel.access.user_of(name.clone())?
+    vessel.access.root(run)?
+    if !vessel.access.there(user.clone(), run) { fail vessel.err.VError.NotFound { what: "access of '${name}'" } }
+    // Before the user: its number may be given to somebody else later.
+    let _ = vessel.setup.own("vessel", ["--db", db.clone(), "principal", "remove", name.clone()], "cannot take the role of '${name}' away", run)?
+    let _ = run(vessel.exec.RunSpec { argv: ["pkill", "-KILL", "-u", user.clone()], timeout_ns: SHORT_NS })
+    let _ = vessel.update.must(["userdel", user.clone()], SHORT_NS, "cannot remove the user '${user}'", run)?
+    let _ = run(vessel.exec.RunSpec { argv: ["rm", "-rf", "--", "/var/lib/${user}"], timeout_ns: SHORT_NS })
+    Granted { name: name.clone(), user: user.clone() }
+}
+
+pub fn list(db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.access.People fails { vessel.err.VError } {
+    vessel.access.root(run)?
+    let rows = vessel.access.principals(db, run)?
+    let out = People { people: [] }
+    for line in vessel.update.must(["getent", "passwd"], SHORT_NS, "cannot read the users", run)?.split("\n") {
+        let user: str = line.split(":").get_cloned(0u64) ?? ""
+        if !user.starts_with(PREFIX) { continue }
+        let g = Granted { name: user.replace(PREFIX, ""), user: user.clone() }
+        for p in rows { if p.name == g.name { g.role = p.role.clone() } }
+        out.people.push(g)
+    }
+    out
+}

@@ -18,6 +18,10 @@ pub fn main() -> u8 {
             vessel.cli.run_update(argv.clone())
         } else if cmd_name == "setup" {
             vessel.cli.run_setup(argv.clone())
+        } else if cmd_name == "access" {
+            vessel.cli.run_access(argv.clone())
+        } else if vessel.cli.for_client(argv.clone()) {
+            vessel.cli.run_client(argv.clone())
         } else if cmd_name == "rpc" {
             vessel.cli.run_rpc(argv.clone())
         } else if cmd_name == "mcp" {

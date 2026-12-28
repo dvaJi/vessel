@@ -43,6 +43,9 @@ pub struct Args {
     pub cloudflare_config: str = "",
     pub kind: str = "",
     pub chat: str = "",
+    pub on: str = "",
+    pub lines: str = "",
+    pub yes: bool = false,
     pub source: str = "",
     pub base: str = "",
     pub port: str = "",
@@ -111,7 +114,18 @@ pub fn usage() -> str {
 Usage:
   vessel [--db PATH] command [args]
 
-Commands:
+For a server you logged in to, from your own computer or on the server itself (add --json for scripts):
+  login [NAME] USER@HOST [--port N]    (on the server itself: vessel login)
+  logins | use NAME | logout NAME | whoami     (any command: --on NAME for another server than the current one)
+  ps | usage | jobs [JOB_ID]
+  up MANIFEST.json [--dry-run]         (plans, applies and deploys)
+  deploy APP [IMAGE] | build APP | rollback APP [RELEASE] | restart APP | stop APP | start APP
+  logs APP [--lines N] | history APP
+  env APP | env set APP NAME=VALUE... | env unset APP NAME... | env secret APP NAME   (value on standard input)
+  remove APP --yes [--delete-data]
+  APP is the name, or PROJECT/NAME@ENVIRONMENT where that is not clear.
+
+Everything else works on a database of this machine:
   server add ALIAS --ssh HOST [--arch amd64|arm64] [--labels a,b] [--inventory PATH]
   server list [--inventory PATH]
   zone add NAME [--account ID] [--inventory PATH]
@@ -153,7 +167,9 @@ Commands:
   proxy run [--state-dir DIR]     (the proxy process, for updates without a gap)
   proxy enable [--state-dir DIR]
   proxy disable | proxy status
-  principal add NAME --role ROLE --uid UID
+  principal add NAME --role ROLE --uid UID | principal list | principal remove NAME
+  access add NAME --role ROLE    (lets a person in over SSH; standard input: their public key; Linux, root)
+  access list | access remove NAME
   vars list --server ALIAS --project NAME [--env ENV]   (secrets are listed without their value)
   vars set NAME=VALUE... --server ALIAS --project NAME [--env ENV] [--workload NAME]
   vars import --file FILE|- ...        (a .env file; - reads standard input)
@@ -237,7 +253,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--kind" || t == "--chat" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--tunnel" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
+        if t == "--db" || t == "--kind" || t == "--chat" || t == "--on" || t == "--lines" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--tunnel" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -293,6 +309,8 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--app-id" { args.app_id = v }
             else if t == "--kind" { args.kind = v }
             else if t == "--chat" { args.chat = v }
+            else if t == "--on" { args.on = v }
+            else if t == "--lines" { args.lines = v }
             else if t == "--api" { args.api = v }
             else if t == "--cpus" { args.cpus = v }
             else if t == "--minutes" { args.minutes = v }
@@ -327,6 +345,9 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             i = i + 1u64
         } else if t == "--restart" {
             args.restart = true
+            i = i + 1u64
+        } else if t == "--yes" {
+            args.yes = true
             i = i + 1u64
         } else if t == "--install" {
             args.install = true
@@ -661,6 +682,15 @@ priv fn handle_principal(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.St
         let uid: i64 = if args.uid.len() > 0u64 { vessel.cli.parse_i64_arg(args.uid.clone(), "--uid")? } else { -1i64 }
         vessel.store.upsert_principal(name.clone(), args.role.clone(), uid)?
         let _ = vessel.cli.output(vessel.store.PrincipalRow { name, role: args.role.clone(), uid })
+        return 0u8
+    }
+    if sub == "list" { let _ = vessel.cli.output(vessel.store.list_principals()?); return 0u8 }
+    if sub == "remove" {
+        let name: str = args.words.get_cloned(2u64) ?? ""
+        match vessel.store.get_principal(name.clone())? {
+            Option.Some(p) => { vessel.store.delete_principal(name)?; let _ = vessel.cli.output(p.clone()) }
+            Option.None => fail vessel.err.VError.NotFound { what: "principal '${name}'" },
+        }
         return 0u8
     }
     fail vessel.err.VError.BadRequest { message: "unknown principal subcommand '${sub}'" }
@@ -1211,6 +1241,96 @@ pub fn run_setup(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.
             2u8
         }
     }
+}
+
+/// `vessel access`: root changes the users; the daemon's user keeps the roles.
+pub fn run_access(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(e) => fail e }
+        if std.os.target() != .Linux { fail vessel.err.VError.Unsupported { message: "`vessel access` is for Linux servers" } }
+        let sub: str = args.words.get_cloned(1u64) ?? ""
+        let name: str = args.words.get_cloned(2u64) ?? ""
+        let db: str = if args.db.len() > 0u64 { args.db.clone() } else { vessel.setup.DB.clone() }
+        if sub == "add" && name.len() > 0u64 { let _ = vessel.cli.output(vessel.access.add(name, args.role.clone(), vessel.cli.read_stdin()?, db, { spec => vessel.exec.live_run(spec) })?) }
+        else if sub == "remove" && name.len() > 0u64 { let _ = vessel.cli.output(vessel.access.remove(name, db, { spec => vessel.exec.live_run(spec) })?) }
+        else if sub == "list" { let _ = vessel.cli.output(vessel.access.list(db, { spec => vessel.exec.live_run(spec) })?) }
+        else { fail vessel.err.VError.BadRequest { message: "usage: vessel access add NAME --role ROLE < key.pub | access list | access remove NAME" } }
+        0u8
+    } catch { e => { let _ = vessel.cli.emit_verror(e.clone()); 2u8 } }
+}
+
+priv fn logins_path() -> str needs { std.sys.Env } {
+    let named: str = std.sys.Env.var("VESSEL_LOGINS") ?? ""
+    if named.len() > 0u64 { return named }
+    // Windows has no HOME.
+    let home: str = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "."
+    "${home.replace("\\", "/")}/.config/vessel/logins.json"
+}
+
+/// Whether `run_client` is meant.
+pub fn for_client(argv: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(_) => return false }
+    let logged_in: bool = args.on.len() > 0u64 || (try { vessel.client.read(vessel.cli.logins_path())?.current.len() > 0u64 } catch { _ => false })
+    vessel.client.takes(args.words.get_cloned(0u64) ?? "", args.db.len() == 0u64 && args.server.len() == 0u64 && logged_in)
+}
+
+priv fn ask_server(l: vessel.client.Login, share: str, line: str) -> Result<str, vessel.err.VError> needs { std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if l.ssh.len() > 0u64 { return vessel.client.ssh_reply(l.clone(), vessel.exec.live_run(vessel.client.ssh_command(l.clone(), share, line))) }
+    try { Result.Ok(vessel.daemon.exchange(if l.socket.len() > 0u64 { l.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }, line)?) } catch { e => Result.Err(e) }
+}
+
+/// Everything for a server that somebody logged in to. No database here.
+pub fn run_client(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    try {
+        let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(e) => fail e }
+        let path: str = vessel.cli.logins_path()
+        let all = vessel.client.read(path.clone())?
+        let cmd: str = args.words.get_cloned(0u64) ?? ""
+        let word: str = args.words.get_cloned(1u64) ?? ""
+        // A name that ssh makes unique goes in here. Windows cannot share a connection.
+        let share: str = if std.os.target() is .Linux | .MacOs { path.replace("/logins.json", "") } else { "" }
+        if share.len() > 50u64 || share == path { share = "" }
+        if cmd == "logins" {
+            let _ = vessel.cli.output(all)
+        } else if cmd == "use" || cmd == "logout" {
+            let l = vessel.client.find(all.clone(), word)?
+            if cmd == "use" { all.current = l.name.clone() } else {
+                let left: Vec<vessel.client.Login> = []
+                for x in all.logins { if x.name != l.name { left.push(x.clone()) } }
+                all.logins = left
+                if all.current == l.name { all.current = if all.logins.len() > 0u64 { all.logins[0].name.clone() } else { "" } }
+            }
+            vessel.client.write(path, all.clone())?
+            let _ = vessel.cli.output(all)
+        } else if cmd == "login" {
+            let rest: Vec<str> = []
+            for i in 1u64..args.words.len() { rest.push(args.words[i].clone()) }
+            let l = vessel.client.parsed_login(rest, if args.port.len() > 0u64 { vessel.cli.parse_i64_arg(args.port.clone(), "--port")? } else { 0i64 }, args.socket.clone())?
+            let me = vessel.client.whoami(l.ssh.len() == 0u64, { line => vessel.cli.ask_server(l.clone(), "", line) })?
+            let next: Vec<vessel.client.Login> = []
+            for x in all.logins { if x.name != l.name { next.push(x.clone()) } }
+            next.push(l.clone())
+            vessel.client.write(path, vessel.client.Logins { current: l.name.clone(), logins: next })?
+            let _ = vessel.cli.emit(if args.json { std.json.encode(me) } else { "logged in to ${l.name} as ${me.name} (${me.role}). Try: vessel ps" })
+        } else {
+            let l = vessel.client.find(all, args.on.clone())?
+            let w = vessel.client.Wish {
+                words: args.words.clone(), project: args.project.clone(), environment: args.environment.clone(), image: args.image.clone(), commit: args.commit.clone(),
+                lines: if args.lines.len() > 0u64 { vessel.cli.parse_i64_arg(args.lines.clone(), "--lines")? } else { 0i64 },
+                json: args.json, yes: args.yes, dry_run: args.dry_run, no_cache: args.no_cache, delete_data: args.delete_data,
+            }
+            if cmd == "up" {
+                let file: str = if word.len() > 0u64 { word } else { args.file.clone() }
+                if file.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "usage: vessel up MANIFEST.json [--dry-run]" } }
+                w.manifest = vessel.cli.read_text_file(file)?
+                if args.inventory.len() > 0u64 { w.inventory = vessel.cli.read_text_file(args.inventory.clone())? }
+            }
+            if cmd == "env" && word == "secret" { w.stdin = vessel.cli.read_stdin()? }
+            let good: bool = vessel.client.command(w, { line => vessel.cli.ask_server(l.clone(), share, line) }, { text => let _ = vessel.cli.emit(text) })?
+            return if good { 0u8 } else { 1u8 }
+        }
+        0u8
+    } catch { e => { let _ = vessel.cli.emit_verror(e.clone()); 2u8 } }
 }
 
 /// `vessel proxy run`: no database, so it neither waits for the daemon nor keeps it waiting.

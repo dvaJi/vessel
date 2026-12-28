@@ -198,7 +198,7 @@ priv fn as_user(user: str, rest: Vec<str>) -> Vec<str> {
 }
 
 /// An error of Vessel's own commands is JSON on standard output.
-priv fn own(user: str, rest: Vec<str>, what: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+pub fn own(user: str, rest: Vec<str>, what: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
     let r = run(vessel.exec.RunSpec { argv: vessel.setup.as_user(user, rest), timeout_ns: SHORT_NS })
     if !r.ok {
         let why: str = match vessel.model.decode_json<vessel.cli.ErrorEnvelope>(r.stdout.clone()) { Result.Ok(e) => e.error.message.clone(), Result.Err(_) => r.stderr.trim() }

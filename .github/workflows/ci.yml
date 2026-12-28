@@ -106,6 +106,9 @@ jobs:
       - name: "Integration test: panel with two servers (real Docker, real sshd)"
         run: timeout 300 python3 scripts/e2e-panel.py dist/vessel
 
+      - name: "Integration test: short commands over SSH, and access for people"
+        run: sudo timeout 240 python3 scripts/e2e-cli.py dist/vessel
+
       - name: "Integration test: use and alerts"
         run: timeout 240 python3 scripts/e2e-monitor.py dist/vessel
 
