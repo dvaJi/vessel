@@ -23,6 +23,8 @@ pub struct Request {
     /// Installs missing programs.
     pub install: bool = false,
     pub check: bool = false,
+    /// Public key of a panel on another machine. This one then gets none of its own.
+    pub panel_key: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -39,6 +41,8 @@ pub struct Report {
     pub person: str = "",
     /// Sets the password of `person`, once, within a day. Empty when somebody can sign in already.
     pub link: str = "",
+    /// For a panel on another machine: the user that its key opens.
+    pub user: str = "",
     /// Run this on your own computer, then open the link there.
     pub tunnel: str = "",
 }
@@ -219,6 +223,7 @@ pub fn setup(req: vessel.setup.Request, run: (vessel.exec.RunSpec) -> vessel.exe
     // Everything that can be refused is refused before the first change.
     if !vessel.rpc.valid_person(req.person.clone()) { fail vessel.err.VError.BadRequest { message: "a name needs 1 to 32 lowercase letters, digits, '.', '_' or '-'" } }
     if req.server.len() > 0u64 && !vessel.model.valid_name(req.server.clone()) { fail vessel.err.VError.BadRequest { message: "--server needs lowercase letters, digits, '-' or '_'" } }
+    let panel_key: str = if req.panel_key.len() > 0u64 { vessel.access.plain_key(req.panel_key.clone())? } else { "" }
     if run(vessel.exec.RunSpec { argv: ["id", "-u"], timeout_ns: SHORT_NS }).stdout.trim() != "0" { fail vessel.err.VError.Forbidden { message: "only root can do this; run: sudo vessel setup" } }
     if !vessel.setup.ok(["test", "-d", "/run/systemd/system"], run) { fail vessel.err.VError.Unsupported { message: "this machine does not run systemd; see docs/deployment.md for the parts to start yourself" } }
     // The services run it, and the panel's key names this path on every server.
@@ -252,6 +257,11 @@ pub fn setup(req: vessel.setup.Request, run: (vessel.exec.RunSpec) -> vessel.exe
     }
     vessel.setup.service("vessel", vessel.setup.daemon_unit(), "vessel", ["--db ${DB}", "daemon", "--socket ${vessel.cli.DEFAULT_SOCKET}"], mut report, run)?
     vessel.setup.wait_for(vessel.cli.DEFAULT_SOCKET, "vessel", run)?
+    if panel_key.len() > 0u64 {
+        report.user = vessel.access.let_panel_in(panel_key, run)?
+        report.ready = true
+        return report
+    }
 
     vessel.setup.have_user("vessel-panel", PANEL_HOME, run)?
     let _ = vessel.update.must(["usermod", "-aG", "vessel", "vessel-panel"], SHORT_NS, "cannot let the panel use the daemon", run)?

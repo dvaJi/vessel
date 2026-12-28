@@ -27,6 +27,8 @@ pub struct Args {
     pub environment: str = "",
     /// Service of a Compose file that gets the address.
     pub service: str = "",
+    /// Public key of a panel on another machine.
+    pub panel_key: str = "",
     pub image: str = "",
     pub ssh: str = "",
     pub arch: str = "",
@@ -206,6 +208,7 @@ Everything else works on a database of this machine:
   panel server add NAME [--arch amd64|arm64] [--dir DIR]   (the machine that the panel runs on)
   panel user reset NAME | panel user remove NAME | panel user list
   setup [NAME] [--install] [--server ALIAS]    (daemon, proxy and panel as services, and a link to sign in; Linux, root)
+  setup --panel-key KEY [--install]            (without a panel of its own; lets the panel with this key in)
   setup --check                                (which programs are missing)
   version
   update [--check] [--to v0.2.0] [--restart]   (replaces this binary with the newest release; Linux)
@@ -259,7 +262,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--kind" || t == "--chat" || t == "--on" || t == "--lines" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--tunnel" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--service" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
+        if t == "--db" || t == "--kind" || t == "--chat" || t == "--on" || t == "--lines" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--tunnel" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--service" || t == "--panel-key" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -293,6 +296,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--host" { args.host = v }
             else if t == "--exposure" { args.exposure = v }
             else if t == "--service" { args.service = v }
+            else if t == "--panel-key" { args.panel_key = v }
             else if t == "--workload" { args.workload = v }
             else if t == "--dir" { args.dir = v }
             else if t == "--email" { args.email = v }
@@ -1266,10 +1270,10 @@ pub fn run_setup(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.
     let outcome: Result<vessel.setup.Report, vessel.err.VError> = try {
         let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(e) => fail e }
         if std.os.target() != .Linux { fail vessel.err.VError.Unsupported { message: "`vessel setup` is for Linux servers" } }
-        if args.words.len() > 2u64 { fail vessel.err.VError.BadRequest { message: "usage: vessel setup [NAME] [--install] [--server ALIAS] | vessel setup --check" } }
+        if args.words.len() > 2u64 { fail vessel.err.VError.BadRequest { message: "usage: vessel setup [NAME] [--install] [--server ALIAS] | vessel setup --panel-key KEY [--install] | vessel setup --check" } }
         let exe: str = try { std.sys.Fs.resolve("/proc/self/exe")? } catch { _ => fail vessel.err.VError.Execution { message: "cannot find this binary" } }
         Result.Ok(vessel.setup.setup(
-            vessel.setup.Request { exe, person: args.words.get_cloned(1u64) ?? "admin", server: args.server.clone(), install: args.install, check: args.check },
+            vessel.setup.Request { exe, person: args.words.get_cloned(1u64) ?? "admin", server: args.server.clone(), install: args.install, check: args.check, panel_key: args.panel_key.clone() },
             { spec => vessel.exec.live_run(spec) },
         )?)
     } catch {
@@ -1557,7 +1561,7 @@ priv fn open_panel(cfg: vessel.panel.Config, args: vessel.cli.Args) -> Result<u8
 }
 
 /// `vessel panel`: its own directory and database, never those of the daemon.
-pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let outcome: Result<u8, vessel.err.VError> = try {
         let args: vessel.cli.Args = match vessel.cli.parse_args(argv.clone()) { Result.Ok(a) => a, Result.Err(e) => fail e }
         let sub: str = args.words.get_cloned(1u64) ?? ""
@@ -1569,6 +1573,8 @@ pub fn run_panel(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.
             port,
             public_url: args.public_url.clone(),
             access: vessel.panel.auth.Access { team: args.access_team.clone(), aud: args.access_aud.clone() },
+            env: vessel.exec.base_env(),
+            exe: try { std.sys.Fs.resolve("/proc/self/exe")? } catch { _ => vessel.setup.EXE.clone() },
         }
         let _ = vessel.panel.ssh.prepare(cfg.dir.clone(), { spec => vessel.exec.live_run(spec) })?
         match vessel.cli.open_panel(cfg.clone(), args) { Result.Ok(_) => (), Result.Err(e) => fail e }

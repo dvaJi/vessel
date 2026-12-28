@@ -1341,34 +1341,70 @@ async function limits(server) {
 
 function addServer(d, again) {
   const hasLocal = d.servers.some((s) => !s.host);
-  const kind = el('select', null, hasLocal ? null : el('option', { value: 'local' }, 'This machine'), el('option', { value: 'ssh' }, 'Another machine, over SSH'));
+  const kind = el('select', null, el('option', { value: 'password' }, 'Another machine, with its password'), el('option', { value: 'ssh' }, 'Another machine, where I run a command'), hasLocal ? null : el('option', { value: 'local' }, 'This machine'));
   const box = el('div');
   const arch = () => field('arch', 'Processor', { tag: 'select', options: [['amd64', 'amd64 (Intel, AMD)'], ['arm64', 'arm64']] });
-  const name = () => field('name', 'Name', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' });
+  const name = () => field('name', 'Name', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*', placeholder: 'hel-1' });
   const tunnel = () => field('tunnel_id', 'Id of its Cloudflare tunnel', { className: 'code' }, 'Only for a tunnel that you set up yourself.');
-  const draw = () => box.replaceChildren(kind.value === 'local' ? form([
-    p('muted', 'The user that runs the panel needs access to the daemon\'s socket, and on this machine once:'),
-    el('pre', null, 'vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid UID'),
-    el('p', null), name(), arch(), tunnel(),
-  ], 'Add', async (v) => { await api('server.add', v); close(); again(); }, close) : form([
-    el('ol', null,
-      el('li', null, 'On that machine, make a user for the panel in the group ', code('vessel'), ' and register it: ', code('vessel … principal add panel --role panel --uid UID')),
-      el('li', null, 'Put this line in that user\'s ', code('~/.ssh/authorized_keys'), '. It lets the panel talk to Vessel and do nothing else:')),
-    d.authorized_line ? copyable(d.authorized_line) : p('bad', 'The panel has no SSH key: ssh-keygen is missing on this machine.'),
-    el('p', null), name(),
-    el('div', { className: 'pair' }, field('host', 'Host', { className: 'code', required: true }), field('port', 'SSH port', { type: 'number', value: '22', min: 1, max: 65535, required: true }),
-      field('user', 'User', { className: 'code', value: 'vessel-panel', required: true }), arch()),
-    field('cloudflared', 'Reach it through Cloudflare Access', { type: 'checkbox' }, 'Uses cloudflared on this machine.'), tunnel(),
-  ], 'Next', async (v) => {
-    const s = { ...v, port: Number(v.port) };
+  const access = () => field('cloudflared', 'Reach it through Cloudflare Access', { type: 'checkbox' }, 'Uses cloudflared on this machine.');
+  const place = (user) => [name(), el('div', { className: 'pair' }, field('host', 'Host', { className: 'code', required: true, placeholder: '203.0.113.7' }), field('port', 'SSH port', { type: 'number', value: '22', min: 1, max: 65535, required: true }), field('user', 'User', { className: 'code', value: user, required: true }))];
+  const noKey = () => p('bad', 'The panel has no SSH key: ssh-keygen is missing on this machine.');
+  // Shows the key of a host, and goes on once a person confirmed it.
+  const confirm = async (s, then) => {
     const seen = await api('server.scan', s);
     ask('Is this ' + s.name + '?', [p('', s.host + ' has this key:'), el('pre', null, seen.fingerprint),
-      p('', 'Compare it with the output of this command on the machine itself:'), el('pre', null, 'ssh-keygen -lf /etc/ssh/ssh_host_' + ({ 'ssh-rsa': 'rsa', 'ssh-ed25519': 'ed25519' }[seen.host_key.split(' ')[0]] || 'ecdsa') + '_key.pub'),
-      p('muted', 'If they differ, somebody is in between: do not continue.')], 'They are the same', async () => { await api('server.add', { ...s, host_key: seen.host_key }); close(); again(); });
-  }, close));
+      p('', 'Compare it with the output of this command on the machine itself, for example in the console of your provider:'), el('pre', null, 'ssh-keygen -lf /etc/ssh/ssh_host_' + ({ 'ssh-rsa': 'rsa', 'ssh-ed25519': 'ed25519' }[seen.host_key.split(' ')[0]] || 'ecdsa') + '_key.pub'),
+      p('muted', 'If they differ, somebody is in between: do not continue.')], 'They are the same', () => then({ ...s, host_key: seen.host_key }));
+  };
+  const forms = {
+    local: () => form([
+      p('muted', 'The user that runs the panel needs access to the daemon\'s socket, and on this machine once:'),
+      el('pre', null, 'vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid UID'),
+      el('p', null), name(), arch(), tunnel(),
+    ], 'Add', async (v) => { await api('server.add', v); close(); again(); }, close),
+    password: () => form([
+      d.authorized_line ? p('muted', 'For a server with Ubuntu, Debian, Fedora or the like. It gets Docker and Vessel, if it has none, and lets this panel in with a key of its own.') : noKey(),
+      place('root'), field('password', 'Password', { type: 'password', autocomplete: 'off', required: true }, 'For root, or for a user who may use sudo. It is used for this and stored nowhere.'), access(),
+    ], 'Next', async ({ password, ...v }) => {
+      await confirm({ ...v, port: Number(v.port) }, (s) => setUp(s, password, again));
+    }, close),
+    ssh: () => form([
+      p('', 'Run this on that machine. It installs Vessel, and Docker if there is none, and lets this panel talk to Vessel and do nothing else:'),
+      d.setup_command ? copyable(d.setup_command) : noKey(),
+      el('p', null), place('vessel-remote'), arch(), access(), tunnel(),
+    ], 'Next', async (v) => {
+      await confirm({ ...v, port: Number(v.port) }, async (s) => { await api('server.add', s); close(); again(); });
+    }, close),
+  };
+  const draw = () => box.replaceChildren(forms[kind.value]());
   kind.onchange = draw;
   draw();
   open('Add a server', el('label', null, 'Where is it?', kind), box);
+}
+
+// Runs the setup on `s` and shows its log. The password lives as long as this dialog.
+async function setUp(s, password, again) {
+  const ask1 = (look) => api('server.setup', { name: s.name, server: s, password, look });
+  let now = await ask1(false), missed = 0;
+  const log = el('pre', { className: 'log' }), line = p('muted', 'This takes a few minutes. It goes on when you close this; add the server again to see how far it is.');
+  const row = el('div', { className: 'row' }, button('Close', close));
+  open('Setting up ' + s.name, line, log, row);
+  while (log.isConnected && dialog.open) {
+    log.textContent = now.log; log.scrollTop = log.scrollHeight;
+    if (now.state === 'done') {
+      line.textContent = 'Adding it…';
+      try { await api('server.add', { ...s, user: 'vessel-remote', arch: now.arch }); } catch (e) { line.className = 'bad'; line.textContent = e.message; return; }
+      close(); again(); return;
+    }
+    if (now.state !== 'running') {
+      line.className = 'bad'; line.textContent = 'It did not work. The end of the log says why.';
+      row.append(button('Try again', () => setUp(s, password, again).catch(complain), 'main'));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 4000));
+    if (!log.isConnected || !dialog.open) return;
+    try { now = await ask1(true); missed = 0; } catch (e) { if (e.code === 'signed_out') throw e; if (++missed > 5) { line.className = 'bad'; line.textContent = e.message; return; } }
+  }
 }
 
 function addDomain(again) {

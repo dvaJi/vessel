@@ -155,6 +155,7 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | Path | Purpose |
 |---|---|
 | `setup.blood` | `vessel setup` |
+| `panel_setup.blood` | sets up another machine for the panel, with its password |
 | `update.blood` | `vessel version`, `vessel update` |
 | `main.blood`, `cli.blood` | Entry point, argument parser, per-command CLI handlers, JSON envelopes |
 | `panel*.blood` | `vessel panel`: people, sessions, servers over SSH, the page |

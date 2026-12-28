@@ -39,6 +39,14 @@ Data is in `/var/lib/vessel` and `/var/lib/vessel-panel`. No port is opened to t
 
 `scripts/e2e-setup.py` tests all of this in CI on Ubuntu 24.04, with real systemd and Docker. Other systems with systemd and apt or dnf should work; we have not tried them.
 
+### A server without a panel
+
+One panel is enough for many servers. It can [set up another one](panel.md#more-servers) with its password, or with this command there:
+
+```sh
+sudo vessel setup --install --panel-key 'ssh-ed25519 AAAA…'
+```
+
 ## Host prerequisites
 
 | Target | Requirements |
@@ -96,7 +104,7 @@ Two workflows live in `.github/workflows/`:
 - **`build`** (beside `check`): builds `vessel.main`, smoke-runs `vessel help` and keeps the binary for the jobs below.
 - **`integration`** (needs `build`): runs `scripts/e2e-linux.sh` (plan/apply/audit, daemon + DB-free RPC bridge over Unix socket, secrets sync with a stand-in `sops` binary), `scripts/e2e-relay.py`, `scripts/e2e-settings.sh`, `scripts/e2e-sshd.sh` (sshd forced command → RPC bridge → daemon peer-uid identity for an administrator and an observer OS user), `scripts/e2e-panel.py` and `scripts/e2e-builds.py app`, one after another.
 - **`gapless`** (needs `build`): runs `scripts/e2e-gapless.sh` on a runner of its own, because it restarts Docker and measures gaps.
-- **`update`** (needs `build`): runs `scripts/e2e-update.sh` and then `scripts/e2e-setup.py` on a runner of its own, because they install Vessel as systemd services.
+- **`update`** (needs `build`): runs `scripts/e2e-update.sh` and then `scripts/e2e-setup.py` and `scripts/e2e-remote.py` on a runner of its own, because they install Vessel as systemd services.
 - **`databases`** (needs `build`): runs `scripts/e2e-databases.py`, split into `restores` and `crashes`; SQLite always, the four database servers only in the full set.
 - **`apps`** (needs `build`, only in the full set): runs `scripts/e2e-apps.sh`.
 - **`builds`** (needs `build`): runs `scripts/e2e-builds.py` (`dockerfile`, `interrupted`, `railpack`) for apps of this repository, built from the real GitHub with real Docker, and `preview`, which gives the pull request itself a [preview](previews.md).

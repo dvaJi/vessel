@@ -90,19 +90,31 @@ Each server's daemon applies the role, not only the page. In production, a build
 
 Each server keeps its own daemon, database and log. The panel reaches it over SSH with one key, which may do nothing but talk to that daemon. At most 4 requests wait for one server at a time, so a few silent servers do not hold up the others.
 
-On the new server, with the daemon running:
+Choose **Add a server** on the Servers page. There are two ways:
+
+### With its password
+
+Give the address and the password of `root`, or of a user who may use `sudo`. The panel then installs Vessel on that server, and Docker if there is none, and shows the log. It takes a few minutes, most of them for Docker.
+
+- The password is used to sign in for this and stored nowhere: not in the panel's database, a file or a log. The page forgets it when you close the dialog.
+- The work goes on when the connection breaks or you close the page. Add the server again to see how far it is.
+- It works on systems with systemd and apt or dnf. We tested it on Ubuntu 24.04.
+- What is there already stays: Docker, apps, and a Vessel that `vessel setup` made. A Vessel that is too old has to be [updated](deployment.md) first.
+- Afterwards the panel uses its own key. You can change the password, or turn passwords off for SSH.
+
+### With a command
+
+Many servers take only keys. Then sign in there as you usually do and paste the line that the panel shows:
 
 ```sh
-useradd --system --create-home --shell /bin/sh --groups vessel vessel-panel
-runuser -u vessel -- vessel --db /var/lib/vessel/vessel.db principal add panel --role panel --uid "$(id -u vessel-panel)"
-install -d -m 700 -o vessel-panel -g vessel-panel ~vessel-panel/.ssh
+curl -fsSL https://vesselops.dev/install.sh | sudo sh && sudo vessel setup --install --panel-key 'ssh-ed25519 AAAA…'
 ```
 
-Then choose **Add a server** in the panel. It shows the line for `~vessel-panel/.ssh/authorized_keys`:
+### What the server gets
 
-```text
-restrict,command="/usr/local/bin/vessel rpc --socket /run/vessel/daemon.sock" ssh-ed25519 AAAA… vessel-panel
-```
+The same services as with [`vessel setup`](deployment.md#set-up-a-server), but no panel. A user `vessel-remote` has the panel's key, bound so that it can talk to the daemon and do nothing else. The user cannot change that. To shut the panel out: `sudo userdel vessel-remote`.
+
+### The server's key
 
 The panel shows the server's key before it trusts it. Compare it with what the server says:
 
@@ -142,7 +154,7 @@ We tested the signature check with tokens we signed ourselves, not against a rea
 
 | Stolen | Then |
 |---|---|
-| The panel's machine, its user or `data` | **Administrator on every server**, because the panel tells the daemons who is asking. Remove the key from every `authorized_keys` and the role with it. |
+| The panel's machine, its user or `data` | **Administrator on every server**, because the panel tells the daemons who is asking. Remove the user `vessel-remote` on every server and the role with it. |
 | A person's session | What that person may do, until it ends. Remove the person or make a new link. |
 | A backup of `panel.db` | Names, roles, addresses of servers, and password hashes (Argon2id). Not the SSH key, which is a file beside it. |
 
