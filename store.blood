@@ -1109,6 +1109,14 @@ pub fn upsert_principal(name: str, role: str, uid: i64) needs { sql.Db } fails {
     }
 }
 
+pub fn delete_principal(name: str) needs { sql.Db } fails { vessel.err.VError } {
+    try { let _ = sql.exec("DELETE FROM principals WHERE name = ?", [sql.text(name)])? } catch { e => fail vessel.store.storage_error(e) }
+}
+
+pub fn list_principals() -> Vec<PrincipalRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<PrincipalRow>("SELECT name, role, uid FROM principals ORDER BY name", [])? } catch { e => fail vessel.store.storage_error(e) }
+}
+
 pub fn get_principal_by_uid(uid: i64) -> Option<PrincipalRow> needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.query_opt<PrincipalRow>("SELECT name, role, uid FROM principals WHERE uid = ?", [sql.int(uid)])?

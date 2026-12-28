@@ -1,0 +1,140 @@
+// Short commands: names of apps, logins, what goes to ssh, and what reaches the server.
+namespace vessel.client_tests;
+
+priv fn row(project: str, environment: str, workload: str) -> vessel.store.PlacementRow {
+    vessel.store.PlacementRow { server: "box", project: project.clone(), environment: environment.clone(), workload: workload.clone(), active_release: 3i64, desired_generation: 1i64, status: "deployed" }
+}
+
+priv fn picked(name: str, project: str, environment: str) -> str {
+    let all: Vec<vessel.store.PlacementRow> = [row("shop", "production", "web"), row("shop", "staging", "web"), row("blog", "production", "web"), row("blog", "production", "db")]
+    try { let p = vessel.client.pick(name, project, environment, all)?; "${p.project}/${p.workload}@${p.environment}" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+}
+
+test "an app is found by as much of its name as it takes" {
+    assert picked("db", "", "") == "blog/db@production"
+    assert picked("web@staging", "", "") == "shop/web@staging"
+    assert picked("shop/web@production", "", "") == "shop/web@production"
+    assert picked("web", "blog", "") == "blog/web@production"
+    assert picked("web", "shop", "staging") == "shop/web@staging"
+    assert picked("web", "", "") == "conflict"
+    assert picked("shop/web", "", "") == "conflict"
+    assert picked("api", "", "") == "not_found"
+    assert picked("", "", "") == "bad_request"
+    assert picked("a/b/c", "", "") == "bad_request"
+    assert picked("a@b@c", "", "") == "bad_request"
+}
+
+priv fn login(words: Vec<str>) -> str {
+    try { let l = vessel.client.parsed_login(words, 0i64, "")?; "${l.name} ${l.ssh}" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+}
+
+test "a login needs a host that cannot be an option of ssh" {
+    assert login([]) == "local "
+    assert login(["ann@Shop.example.com"]) == "shop ann@Shop.example.com"
+    assert login(["main", "ann@10.0.0.4"]) == "main ann@10.0.0.4"
+    assert login(["main", "myhost"]) == "main myhost"
+    assert login(["main", "-oProxyCommand=id"]) == "bad_request"
+    assert login(["main", "-l@host"]) == "bad_request"
+    assert login(["main", "ann@-host"]) == "bad_request"
+    assert login(["main", "ann@host:22"]) == "bad_request"
+    assert login(["main", "a b@host"]) == "bad_request"
+    assert login(["local", "ann@host"]) == "bad_request"
+    assert login(["a", "b", "c"]) == "bad_request"
+}
+
+test "ssh gets fixed words and the request on standard input" {
+    let spec = vessel.client.ssh_command(vessel.client.Login { name: "box", ssh: "ann@host", port: 2222i64 }, "", "{\"op\":\"x; id\"}")
+    let words: str = std.text.join(spec.argv.clone(), " ")
+    assert words.ends_with("-p 2222 -- ann@host vessel rpc")
+    assert !words.contains("id")
+    assert !words.contains("ControlPath")
+    assert spec.stdin == "{\"op\":\"x; id\"}\n"
+    assert std.text.join(vessel.client.ssh_command(vessel.client.Login { name: "box", ssh: "host" }, "/h/v", "").argv.clone(), " ").contains("ControlPath=/h/v/%C")
+}
+
+test "a greeting before the reply is skipped and a failure says why" {
+    let l = vessel.client.Login { name: "box", ssh: "host" }
+    assert vessel.client.ssh_reply(l.clone(), vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: "Welcome\n{\"ok\":true}\n", stderr: "" }) == Result.Ok("{\"ok\":true}")
+    match vessel.client.ssh_reply(l, vessel.exec.RunResult { ok: false, exit_code: 255i64, stdout: "", stderr: "Permission denied (publickey)." }) {
+        Result.Ok(_) => assert false,
+        Result.Err(e) => assert vessel.err.detail(e.clone()).message == "cannot reach 'box': Permission denied (publickey).",
+    }
+}
+
+test "old commands keep their meaning unless somebody logged in" {
+    assert vessel.client.takes("ps", false)
+    assert vessel.client.takes("deploy", true)
+    assert !vessel.client.takes("deploy", false)
+    assert !vessel.client.takes("plan", true)
+}
+
+test "tables line up and numbers read well" {
+    assert vessel.client.table([["A", "LONG", "C"], ["abc", "d", ""]]) == "A    LONG  C\nabc  d"
+    assert vessel.client.megabytes(1_572_864i64) == "1.5 MB"
+    assert vessel.client.megabytes(1_610_612_736i64) == "1.5 GB"
+    assert vessel.client.ago(0i64, 5i64) == "-"
+    assert vessel.client.ago(1i64, 180_000_000_001i64) == "3 min ago"
+}
+
+priv fn answer(result: str) -> Result<str, vessel.err.VError> { Result.Ok(std.json.encode(vessel.rpc.Response { id: "cli", ok: true, result: result.clone() })) }
+
+priv fn server(line: str) -> Result<str, vessel.err.VError> {
+    if line.contains("\"op\":\"placements.list\"") { return answer(std.json.encode(vessel.rpc.PlacementsResult { placements: [row("shop", "production", "web")] })) }
+    if line.contains("\"op\":\"settings.set\"") { return answer(std.json.encode(vessel.settings.ChangeResult { changed: ["TOKEN"], redeploy_needed: [] })) }
+    Result.Ok(std.json.encode(vessel.rpc.Response { id: "cli", ok: false, error_code: "forbidden", error_message: "no" }))
+}
+
+test "a secret goes to the server without the last line break and is not shown" {
+    provide { std.sys.Clock.Test } {
+        let asked: Vec<str> = []
+        let said: Vec<str> = []
+        let good: bool = vessel.client.command(vessel.client.Wish { words: ["env", "secret", "web", "TOKEN"], stdin: "hidden\n" }, { line => asked.push(line.clone()); server(line) }, { t => said.push(t.clone()) })?
+        assert good
+        assert std.text.join(asked.clone(), "").contains("hidden")
+        assert !std.text.join(asked, "").contains("hidden\\\\n")
+        assert !std.text.join(said, "").contains("hidden")
+    }
+}
+
+test "removing needs --yes and a refusal of the server stays one" {
+    provide { std.sys.Clock.Test } {
+        let asked: Vec<str> = []
+        let first: str = try { let _ = vessel.client.command(vessel.client.Wish { words: ["remove", "web"] }, { line => asked.push(line.clone()); server(line) }, { _ => () })?; "" } catch { e => vessel.err.detail(e.clone()).message.clone() }
+        assert first.contains("--yes")
+        assert asked.len() == 1u64
+        let second: str = try { let _ = vessel.client.command(vessel.client.Wish { words: ["stop", "web"] }, { line => server(line) }, { _ => () })?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+        assert second == "forbidden"
+    }
+}
+
+const KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJ7Dq0vXo0mZ0yQkq1m3m5m7m9mAmCmEmGmImKmMmOmQ"
+
+priv fn key_of(text: str) -> str { try { vessel.access.plain_key(text)? } catch { _ => "refused" } }
+
+test "access takes one public key and nothing in front of it" {
+    assert key_of("${KEY} ann@home\n") == KEY
+    assert key_of("command=\"sh\" ${KEY}") == "refused"
+    assert key_of("${KEY}\n${KEY}\n") == "refused"
+    assert key_of("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n") == "refused"
+    assert key_of("") == "refused"
+}
+
+priv fn machine(argv: Vec<str>) -> vessel.exec.RunResult {
+    let words: str = std.text.join(argv, " ")
+    let out: str = if words == "id -u" { "0" } else if words.starts_with("getent passwd") { "vessel-u-ann:x:990:990::/var/lib/vessel-u-ann:/bin/sh" } else if words.starts_with("id -u") { "990" } else if words.contains("principal list") { "[{\"name\":\"panel\",\"role\":\"panel\",\"uid\":77},{\"name\":\"ann\",\"role\":\"observer\",\"uid\":990}]" } else { "" }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out, stderr: "" }
+}
+
+test "access opens the group last and never gives the panel's role" {
+    let ran: Vec<str> = []
+    let g = vessel.access.add("ann", "observer", KEY, "/db", { spec => ran.push(std.text.join(spec.argv.clone(), " ")); machine(spec.argv.clone()) })?
+    assert g.user == "vessel-u-ann"
+    assert ran[ran.len() - 1u64] == "usermod -aG vessel vessel-u-ann"
+    let taken: str = try { let _ = vessel.access.add("panel", "observer", KEY, "/db", { spec => machine(spec.argv.clone()) })?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+    assert taken == "conflict"
+    let bad: Vec<str> = ["panel", "root", ""]
+    for role in bad {
+        let why: str = try { let _ = vessel.access.add("ann", role.clone(), KEY, "/db", { spec => machine(spec.argv.clone()) })?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+        assert why == "bad_request"
+    }
+}

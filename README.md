@@ -91,7 +91,7 @@ Then turn a server into a running Vessel, with a panel to sign in to:
 sudo vessel setup --install      # installs Docker if needed, starts the services, prints a link
 ```
 
-See [Set up a server](docs/deployment.md#set-up-a-server), and [Domains](docs/domains.md) to give apps an address with one token from Cloudflare. [Alerts](docs/monitoring.md) tell you when an app is down. Or take the binary from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
+See [Set up a server](docs/deployment.md#set-up-a-server), and [Domains](docs/domains.md) to give apps an address with one token from Cloudflare. [Alerts](docs/monitoring.md) tell you when an app is down. [From your computer](docs/remote.md), `vessel login` gives you short commands such as `vessel up shop.json` and `vessel logs web`. Or take the binary from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
 
 ```sh
 sudo vessel update --restart      # install the newest release and restart the services

@@ -21,11 +21,16 @@ runs:
           sudo apt-get install -y -qq clang lld
         ) > "${RUNNER_TEMP}/apt.log" 2>&1 &
         apt=$!
-        blood=0
-        {
-          curl -fsSL -o "${RUNNER_TEMP}/install-blood.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&
-            sh "${RUNNER_TEMP}/install-blood.sh" --version "${BLOOD_VERSION}"
-        } || blood=$?
+        # GitHub sometimes answers 503 for a moment.
+        blood=1
+        for pause in 0 10 30; do
+          sleep "${pause}"
+          if curl -fsSL -o "${RUNNER_TEMP}/install-blood.sh" https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh &&
+            sh "${RUNNER_TEMP}/install-blood.sh" --version "${BLOOD_VERSION}"; then
+            blood=0
+            break
+          fi
+        done
         wait "${apt}" || { cat "${RUNNER_TEMP}/apt.log"; echo "::error::apt failed"; exit 1; }
         [ "${blood}" = 0 ] || { echo "::error::the Blood installer failed"; exit 1; }
         echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
