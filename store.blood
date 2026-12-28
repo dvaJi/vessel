@@ -152,7 +152,7 @@ pub struct JobSummaryRow {
     pub updated_at: i64,
 }
 
-pub const SCHEMA_VERSION: i64 = 6i64
+pub const SCHEMA_VERSION: i64 = 7i64
 
 @derive(std.Json, Eq, Show, Copy)
 pub struct StatusInfo {
@@ -169,7 +169,7 @@ pub fn now_ns() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns
 }
 
-priv fn storage_error(e: sql.Error) -> vessel.err.VError {
+pub fn storage_error(e: sql.Error) -> vessel.err.VError {
     vessel.err.VError.Storage { message: std.text.show(e) }
 }
 
@@ -396,6 +396,29 @@ CREATE TABLE IF NOT EXISTS previews(
     updated_at INTEGER NOT NULL,
     PRIMARY KEY(server, project, environment, workload, pr)
 );
+CREATE TABLE IF NOT EXISTS usage(
+    name TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    cpu INTEGER NOT NULL,
+    memory INTEGER NOT NULL,
+    max_memory INTEGER NOT NULL,
+    PRIMARY KEY(name, at)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS problems(
+    key TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    seen INTEGER NOT NULL,
+    told INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    event TEXT NOT NULL,
+    title TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    error TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS meta(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -428,7 +451,7 @@ pub fn bound(s: str, params: [sql.Val]) -> sql.Query {
 }
 
 /// Version 2 adds the two port columns to `releases`, version 3 `secrets` and the table `settings`,
-/// version 4 only the three tables for backups, version 5 only the two for builds.
+/// version 4 only the three tables for backups, version 5 only the two for builds, version 7 only the three for vessel.monitor.
 /// CREATE TABLE above already gives them to a new database, so a step looks for its column instead of
 /// trusting the recorded version.
 priv fn migrate() needs { sql.Db } fails { vessel.err.VError } {

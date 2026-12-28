@@ -22,6 +22,7 @@ As of 27 December 2026. **Choose one of the other three if you want a finished p
 | Ready-made apps | 6 templates | 36, with databases | yes | yes |
 | Managed databases | yes (PostgreSQL, MySQL, MongoDB, Valkey; backups of SQLite files too) | yes | yes | yes |
 | Database backups to S3 | yes (encrypted; S3 or R2) | yes | yes | yes |
+| Alerts and resource use | yes: Discord, Slack, Telegram, ntfy, webhook; one day of history | not checked | not checked | not checked |
 | Several servers | one panel over SSH, with a daemon on each | one panel over SSH | one panel over SSH, or Docker Swarm | one panel over SSH |
 | Who may do what | 5 fixed roles by OS user, 3 for people in the panel | people, roles, API keys | owner, admin, member; custom roles are Enterprise | teams with roles |
 | For assistants | MCP server, JSON CLI, JSON RPC over SSH | MCP server, CLI, API | MCP server, CLI, API | MCP server, CLI, API |
@@ -54,4 +55,4 @@ Something wrong or out of date? Please open an issue.
 
 ---
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

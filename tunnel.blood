@@ -254,6 +254,11 @@ priv fn ready(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool {
     run(vessel.exec.RunSpec { argv: ["curl", "--disable", "-fsS", "-o", "/dev/null", "--max-time", "3", "http://${METRICS}/ready"], timeout_ns: SHORT_NS }).ok
 }
 
+/// There is a connection, but cloudflared has none.
+pub fn lost(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    vessel.tunnel.load()?.tunnel_id.len() > 0u64 && !vessel.tunnel.ready(run)
+}
+
 pub fn status(q: vessel.tunnel.StatusRequest, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.tunnel.Status needs { sql.Db } fails { vessel.err.VError } {
     if !vessel.policy.allowed(role.clone(), "cloudflare.status") { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot read the connection to Cloudflare" } }
     let c = vessel.tunnel.load()?

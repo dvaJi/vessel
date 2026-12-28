@@ -144,7 +144,7 @@ run_ssh() { # user, payload, key
 
 ADMIN_OUT="$(run_ssh vesseladmin '{"v":1,"id":"s1","op":"status"}')" || fail "admin ssh status failed"
 assert_contains "$ADMIN_OUT" '"ok":true' "admin status ok"
-assert_contains "$ADMIN_OUT" '\"schema_version\":6' "admin status schema"
+assert_contains "$ADMIN_OUT" '\"schema_version\":7' "admin status schema"
 
 OBS_ADMIN="$(run_ssh vesselobserver '{"v":1,"id":"a1","op":"audit.list"}')" || fail "observer ssh audit failed"
 assert_contains "$OBS_ADMIN" '"ok":false' "observer audit denied"

@@ -30,14 +30,14 @@ pub const INDEX_HTML: str = r#"<!doctype html>
 pub const APP_CSS: str = r#":root {
   --ground: #0a0a0a; --raised: #131211; --line: #343230; --soft: #1f1e1d;
   --ink: #f2f2f2; --ink2: #a8a5a0; --red: #dc1f3a; --link: #ff6a7b;
-  --ok: #7fc99a; --bad: #ff6a7b; --busy: #e0b566;
+  --ok: #7fc99a; --bad: #ff6a7b; --busy: #e0b566; --series: #3987e5;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: light) {
   :root {
     --ground: #f7f6f4; --raised: #fff; --line: #cfcbc4; --soft: #e6e2dc;
     --ink: #1a1817; --ink2: #625d57; --red: #c4142e; --link: #a80f26;
-    --ok: #17663a; --bad: #a80f26; --busy: #7d5200;
+    --ok: #17663a; --bad: #a80f26; --busy: #7d5200; --series: #2a78d6;
   }
 }
 * { box-sizing: border-box; }
@@ -99,6 +99,15 @@ label.check input { width: auto; margin: 0; }
 td select { margin: 0; width: auto; padding: .2rem .4rem; }
 form .pair { display: grid; align-items: end; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0 1.25rem; }
 form.wide { max-width: 46rem; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr)); gap: 1rem; }
+.chart { margin: 0; padding: .7rem 1rem; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); }
+.chart figcaption { display: flex; justify-content: space-between; gap: 1rem; font-size: .9rem; }
+.chart figcaption span, .chart .ends { color: var(--ink2); }
+.chart svg { display: block; width: 100%; height: 5rem; margin: .4rem 0 .2rem; touch-action: pan-y; }
+.chart path { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.chart line { stroke: var(--line); vector-effect: non-scaling-stroke; }
+.chart line.at { stroke: var(--ink2); }
+.chart .ends { display: flex; justify-content: space-between; font-size: .8rem; }
 .fail { color: var(--bad); margin: .5rem 0; }
 .fail:empty { display: none; }
 dialog { width: min(34rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow: auto; padding: 1.4rem 1.5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--ink); }
@@ -252,6 +261,68 @@ function copyable(text) {
   return [el('pre', null, text), el('div', { className: 'row' }, b)];
 }
 
+// ---- use
+
+const cores = (n) => (n / 1000).toLocaleString('en', { maximumFractionDigits: 2, minimumFractionDigits: 2 }) + (n === 1000 ? ' core' : ' cores');
+function bytes(n) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return (n >= 100 || i === 0 ? Math.round(n) : n.toFixed(1)) + ' ' + units[i];
+}
+// A server that is too old to measure says nothing.
+async function asked(server, op, payload) { try { return await call(server, op, payload); } catch (e) { if (e.code === 'signed_out') throw e; return null; } }
+
+function svg(name, attrs, ...kids) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  n.append(...kids);
+  return n;
+}
+function chart(title, points, key, show) {
+  const W = 600, H = 80, from = points[0].at, span = points[points.length - 1].at - from || 1;
+  const top = Math.max(...points.map((d) => d[key])), high = top || 1, last = points[points.length - 1];
+  const x = (d) => (d.at - from) / span * W, y = (d) => H - 2 - d[key] / high * (H - 6);
+  // Where nothing was measured, there is no line.
+  const line = points.map((d, i) => (i && d.at - points[i - 1].at < 11 * 60e9 ? 'L' : 'M') + x(d).toFixed(1) + ' ' + y(d).toFixed(1)).join('');
+  const cross = svg('line', { class: 'at', y1: 0, y2: H, visibility: 'hidden' });
+  const now = () => 'now ' + show(last[key]) + ', at most ' + show(top);
+  const read = el('span', null, now());
+  const pic = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, preserveAspectRatio: 'none', role: 'img', tabindex: 0, 'aria-label': title + ' in the last day: ' + now() },
+    svg('line', { x1: 0, x2: W, y1: H - 1, y2: H - 1 }), svg('path', { d: line }), cross);
+  let at = points.length - 1;
+  const point = (i) => {
+    at = Math.min(points.length - 1, Math.max(0, i));
+    cross.setAttribute('x1', x(points[at])); cross.setAttribute('x2', x(points[at])); cross.setAttribute('visibility', 'visible');
+    read.textContent = show(points[at][key]) + ' at ' + new Date(points[at].at / 1e6).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  };
+  const leave = () => { cross.setAttribute('visibility', 'hidden'); read.textContent = now(); at = points.length - 1; };
+  pic.onpointermove = (e) => {
+    const box = pic.getBoundingClientRect(), t = from + (e.clientX - box.left) / box.width * span;
+    let best = 0;
+    points.forEach((d, i) => { if (Math.abs(d.at - t) < Math.abs(points[best].at - t)) best = i; });
+    point(best);
+  };
+  pic.onpointerleave = leave;
+  pic.onblur = leave;
+  pic.onkeydown = (e) => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); point(at + (e.key === 'ArrowLeft' ? -1 : 1)); } };
+  return el('figure', { className: 'chart' }, el('figcaption', null, el('strong', null, title), read), pic,
+    el('div', { className: 'ends' }, el('span', null, ago(new Date(from / 1e6))), el('span', null, 'now')));
+}
+// The same element for a minute: a refresh neither asks again nor disturbs whoever points at it.
+const drawn = new Map();
+async function charts(server, q) {
+  const key = JSON.stringify([server, q]), had = drawn.get(key);
+  if (had && Date.now() - had.at < 60000) return had.node;
+  const h = await asked(server, 'usage.history', q);
+  if (!h) return null;
+  const node = h.points.length < 2 ? p('muted', 'Vessel measures once a minute. The charts begin after a few minutes.')
+    : el('div', { className: 'charts' }, chart('Processor', h.points, 'cpu', cores), chart('Memory', h.points, 'memory', bytes));
+  drawn.set(key, { at: Date.now(), node });
+  return node;
+}
+const problems = (u) => u && u.problems.length ? el('div', { className: 'note warn' }, u.problems.map((x) => p('', x.title, ', since ', when(x.since)))) : null;
+
 // ---- apps
 
 const appPath = (server, x) => ['app', server, x.server, x.project, x.environment, x.workload];
@@ -278,12 +349,13 @@ const pages = {
     if (!me.servers.length) return [top('Apps'), noServers()];
     return [top('Apps', null, admin() ? button('New app', () => { location.hash = '#/new'; }, 'main') : null),
       ...perServer(async (server) => {
-        const [a, r] = await Promise.all([call(server, 'placements.list'), call(server, 'routes.list')]);
+        const [a, r, u] = await Promise.all([call(server, 'placements.list'), call(server, 'routes.list'), asked(server, 'usage')]);
         const same = (x, y) => x.server === y.server && x.project === y.project && x.environment === y.environment && x.workload === y.workload;
-        return table(['App', 'Project', 'Environment', 'Last deploy', 'Address'], a.placements.map((x) => [
-          el('a', { className: 'name', href: path(...appPath(server, x)) }, x.workload), x.project, tag(x.environment), state(x.status),
+        const use = (x) => u && u.apps.find((y) => same(x, y));
+        return [problems(u), table(['App', 'Project', 'Environment', 'Last deploy', 'Processor', 'Memory', 'Address'], a.placements.map((x) => [
+          el('a', { className: 'name', href: path(...appPath(server, x)) }, x.workload), x.project, tag(x.environment), state(x.status), use(x) ? cores(use(x).cpu) : '–', use(x) ? bytes(use(x).memory) : '–',
           r.routes.filter((y) => same(x, y)).map((y) => el('div', null, y.state === 'active' ? el('a', { href: 'https://' + y.host + y.path, target: '_blank', rel: 'noreferrer' }, y.host) : y.host + ' (' + y.state + ')')),
-        ]), 'No apps on this server.');
+        ]), 'No apps on this server.')].filter(Boolean);
       })];
   },
 
@@ -302,6 +374,7 @@ const pages = {
     const built = git ? await builds(a, git, pull) : null;
     const shown = git && environment !== PREVIEW ? await previews(a, info.spec) : null;
     const b = kind ? await backups(a, kind) : null;
+    const use = active ? await charts(server, place(a)) : null;
     const releases = [...h.releases].sort((x, y) => y.id - x.id);
     const stopped = info.placement.status === 'stopped', leaving = info.placement.status === 'removing', preview = environment === PREVIEW && pull;
     if (leaving) return [top(workload, [project, ' · ', server, ' ', tag(environment)], admin() ? button('Remove again', () => remove(a, info, info.spec.database), 'main') : null),
@@ -321,6 +394,7 @@ const pages = {
       mine.length ? [section('Addresses'), table(['Address', 'Who may open it', 'State'], mine.map((r) => [
         el('a', { href: 'https://' + r.host + r.path, target: '_blank', rel: 'noreferrer' }, r.host + (r.path === '/' ? '' : r.path)),
         r.exposure === 'public' ? 'everyone' : 'people that Cloudflare Access lets in', state(r.state)]))] : null,
+      use ? [section('Use in the last day'), use] : null,
       b, shown, built,
       section('Releases'),
       table(['Release', 'State', 'Image', 'Made', ''], releases.map((r) => ['#' + r.id, state(r.state), el('code', { title: r.image }, image(r.image)), when(r.created_at),
@@ -416,6 +490,8 @@ const pages = {
       p('muted', 'New apps get addresses under these.'),
       table(['Domain', 'Cloudflare account', 'Cloudflare zone', ''], d.zones.map((z) => [z.name, z.account ? code(z.account) : '–', z.zone_id ? code(z.zone_id) : '–',
         button('Remove', () => ask('Remove ' + z.name + '?', p('', 'Existing addresses stay as they are.'), 'Remove', async () => { await api('zone.remove', { name: z.name }); close(); again(); }), 'quiet')]), 'None yet.'),
+      section('Use in the last day'), d.servers.map((s) => load(s.name)),
+      section('Alerts'), p('muted', 'A message when an app is down, a deploy, build or backup fails, the disk or memory is full, or Docker or cloudflared stops, and another when it is over.'), d.servers.map((s) => alerts(s.name)),
       section('Cloudflare'), p('muted', 'With a connection, an address works as soon as you type it: Vessel makes its tunnel rule and DNS record, Cloudflare its certificate. No port has to be open.'), d.servers.map((s) => cloudflare(s.name, d.zones, again)),
       section('GitHub'), p('muted', 'Lets a server build apps from repositories. Each server has a connection of its own.'), d.servers.map((s) => github(s.name))];
   },
@@ -1164,6 +1240,61 @@ function addDomain(again) {
     p('muted', 'A server that is connected to Cloudflare needs no ids. They are for one with a tunnel that you set up yourself.'),
     field('account', 'Cloudflare account id', { className: 'code' }), field('zone_id', 'Cloudflare zone id', { className: 'code' })],
   'Add', async (v) => { await api('zone.set', v); close(); again(); });
+}
+
+// ---- use and alerts of a server
+
+function load(server) {
+  const box = el('div', null, p('', el('strong', null, server), ' …'));
+  (async () => {
+    const u = await asked(server, 'usage'), c = u && await charts(server, {});
+    if (!u) return box.replaceChildren(p('muted', el('strong', null, server), ' does not answer, or its Vessel is too old to measure.'));
+    const h = u.host;
+    box.replaceChildren(...[p('', el('strong', null, server), h.at ? el('span', { className: 'muted' }, ' · ' + h.cores + ' cores · ' + bytes(h.memory) + ' of ' + bytes(h.memory_total) + ' memory · ' + bytes(h.disk) + ' of ' + bytes(h.disk_total) + ' disk') : null), problems(u), c].filter(Boolean));
+  })().catch(complain);
+  return box;
+}
+
+const CHANNELS = { discord: 'Discord', slack: 'Slack', telegram: 'Telegram', ntfy: 'ntfy', webhook: 'Webhook' };
+function alerts(server) {
+  const box = el('div', { className: 'note' }, p('', el('strong', null, server), ' …'));
+  const draw = (l) => box.replaceChildren(p('', el('strong', null, server), ' ', l.channels.length ? '' : state('nobody is told', 'muted')),
+    ...l.channels.map((c) => {
+      const result = el('span');
+      return el('div', { className: 'row' }, el('span', { className: 'name' }, c.name), el('span', { className: 'muted' }, CHANNELS[c.kind] + (c.chat ? ' ' + c.chat : '')),
+        c.error ? el('span', { className: 'bad' }, c.waiting + ' waiting: ' + c.error) : null, result,
+        button('Test', async (e) => {
+          e.target.disabled = true;
+          try { const r = await call(server, 'alerts.test', { name: c.name }); result.replaceChildren(state(r.delivered ? 'delivered' : r.error, r.delivered ? 'ok' : 'bad')); } catch (x) { complain(x); }
+          e.target.disabled = false;
+        }, 'quiet'),
+        button('Remove', () => ask('Remove ' + c.name + '?', p('', 'It gets no more messages from ' + server + '.'), 'Remove', async () => { const r = await call(server, 'alerts.remove', { name: c.name }); close(); draw(r); }), 'quiet'));
+    }), el('div', { className: 'row' }, button('Add a channel', () => addChannel(server, draw), l.channels.length ? '' : 'main')));
+  call(server, 'alerts.list').then(draw).catch((e) => { if (e.code === 'signed_out') lost(e); else box.replaceChildren(p('', el('strong', null, server)), p('bad', e.message)); });
+  return box;
+}
+
+function addChannel(server, draw) {
+  const address = field('address', 'Address', { type: 'password', autocomplete: 'new-password', required: true }, ' ');
+  const chat = field('chat', 'Id of the chat', { className: 'code' }, 'Such as -1001234567890 or @channel.');
+  const kind = field('kind', 'Where to', { tag: 'select', options: Object.entries(CHANNELS) });
+  const HINT = {
+    discord: 'Channel settings, Integrations, Webhooks: copy the URL.', slack: 'The URL of an incoming webhook.', telegram: 'The token that BotFather gave you. The bot has to be in the chat.',
+    ntfy: 'Such as https://ntfy.sh/a-long-secret-topic.', webhook: 'Gets JSON with event, server, title, text and at.',
+  };
+  const pick = kind.querySelector('select');
+  const fit = () => {
+    const t = pick.value === 'telegram';
+    address.firstChild.textContent = t ? 'Token of the bot' : 'Address';
+    address.querySelector('small').textContent = HINT[pick.value] + ' It is stored encrypted on ' + server + '.';
+    chat.hidden = !t; chat.querySelector('input').required = t;
+  };
+  pick.onchange = fit; fit();
+  ask('Tell somebody about problems of ' + server, [field('name', 'Name', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\-]{0,62}', placeholder: 'team' }, 'Small letters, digits, dash.'), kind, address, chat], 'Add', async (v) => {
+    const l = await call(server, 'alerts.set', { name: v.name, kind: v.kind, address: v.address.trim(), chat: v.kind === 'telegram' ? v.chat.trim() : '' });
+    close(); draw(l);
+    if (l.new_key) told('Back up this file', keyNote(l.new_key));
+  });
 }
 
 // ---- Cloudflare

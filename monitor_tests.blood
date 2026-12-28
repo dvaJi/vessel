@@ -1,0 +1,212 @@
+// Tests for vessel.monitor: what is measured, when a problem is told, and to whom. Docker, curl and age are
+// stand-ins; scripts/e2e-monitor.py runs the real ones.
+namespace vessel.tests.monitor;
+
+const SECRET: str = "https://hooks.example.com/very-secret-path"
+const MINUTE: i64 = 60_000_000_000i64
+
+struct World {
+    /// What `docker ps` says, or "down".
+    ps: str = "",
+    stats: str = "",
+    stat: str = "cpu  100 0 100 800 0 0 0 0 0 0",
+    available: i64 = 600i64,
+    df: str = "/dev/sda1 1000 400 600 40% /",
+    ready: bool = true,
+    /// What the chat service answers.
+    answer: str = "204",
+    sent: Vec<str> = [],
+    calls: Vec<str> = [],
+}
+
+priv fn world(mut w: World, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult needs { std.sys.Fs } {
+    let line: str = std.text.join(spec.argv, " ")
+    // A secret is never in an argument.
+    assert !line.contains("very-secret-path")
+    w.calls.push(line.clone())
+    let out: str = ""
+    if line.starts_with("cat /proc") { out = "box\n${w.stat}\ncpu0 1\ncpu1 1\nintr 5\nMemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: ${w.available} kB\n" }
+    if line.starts_with("df ") { return vessel.exec.RunResult { exit_code: 1i64, stdout: "Filesystem 1024-blocks Used Available Capacity Mounted on\n${w.df}\n", stderr: "df: /var/lib/docker: No such file or directory" } }
+    if line.starts_with("docker ps") { if w.ps == "down" { return vessel.exec.RunResult { exit_code: 1i64 } }; out = w.ps.clone() }
+    if line.starts_with("docker stats") { out = w.stats.clone() }
+    if line.starts_with("curl") {
+        if line.contains("20240/ready") { return vessel.exec.RunResult { ok: w.ready } }
+        assert spec.stdin == "url = \"${SECRET}\"\n" && line.contains("--config -")
+        if w.answer == "" { return vessel.exec.RunResult { exit_code: 6i64, stderr: "curl: (6) no way to ${SECRET}" } }
+        if w.answer.starts_with("2") { w.sent.push(spec.argv[spec.argv.len() - 1u64].clone()) }
+        out = w.answer.clone()
+    }
+    if line.starts_with("age-keygen -o") { let _ = try { std.sys.write_text(spec.argv[2].clone(), "key")?; true } catch { _ => false } }
+    if line.starts_with("age-keygen -y") { out = "age1test\n" }
+    if line.starts_with("age -r") { out = "-----BEGIN AGE ENCRYPTED FILE-----\nsealed" }
+    if line.starts_with("age -d") { out = SECRET.clone() }
+    vessel.exec.RunResult { ok: true, exit_code: 0i64, stdout: out }
+}
+
+priv fn ps(state: str, status: str) -> str { "c1\t${state}\t${status}\thel-1\tshop\tproduction\tweb\n" }
+
+priv fn place() needs { sql.Db } fails { vessel.err.VError } {
+    vessel.store.init_schema()?
+    vessel.store.register_server("hel-1", "hel", "amd64")?
+    vessel.store.upsert_placement("hel-1", "shop", "production", "web", 1i64, 0i64)?
+    vessel.store.set_placement_active("hel-1", "shop", "production", "web", 1i64, "deployed", 0i64)?
+}
+
+priv fn look(mut w: World) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    std.sys.Clock.sleep(std.time.millis(60_000i64))
+    vessel.monitor.tick("/state", { s => world(mut w, s) })?
+}
+
+priv fn hook(mut w: World, kind: str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let _ = vessel.monitor.set(vessel.monitor.SetRequest { name: "team", kind: kind.clone(), address: "${SECRET}\n" }, "ann", "administrator", "/state", { s => world(mut w, s) })?
+}
+
+priv fn fail_now(target: str) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let at: i64 = vessel.store.now_ns()
+    let id: i64 = vessel.store.insert_job("ann", "administrator", "deploy", target, "", "", "", at)?
+    vessel.store.set_job_progress(id, "failed", "pull", "{}", "", at)?
+}
+
+priv fn attempt(mut w: World, role: str, kind: str, address: str, chat: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } {
+    try {
+        let _ = vessel.monitor.set(vessel.monitor.SetRequest { name: "team", kind: kind.clone(), address: address.clone(), chat: chat.clone() }, "bob", role, "/state", { s => world(mut w, s) })?
+        "ok"
+    } catch { e => vessel.err.detail(e.clone()).message }
+}
+
+test "docker's numbers" {
+    assert vessel.monitor.bytes_of("12.5MiB") == 13107200i64 && vessel.monitor.bytes_of("1GiB") == 1073741824i64 && vessel.monitor.bytes_of("512B") == 512i64 && vessel.monitor.bytes_of("--") == 0i64
+    assert vessel.monitor.cores_of("150.25%") == 1502i64 && vessel.monitor.cores_of("0.07%") == 0i64 && vessel.monitor.cores_of("--") == 0i64
+}
+
+test "the server and its apps are measured, also with two containers of one app" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        place()?
+        let w = World { ps: "${ps("running", "Up 2 hours")}c2\trunning\tUp 2 hours\thel-1\tshop\tproduction\tweb\n", stats: "c1\t50.00%\t10MiB / 1GiB\nc2\t25.00%\t5MiB / 1GiB\nother\t99%\t1GiB / 1GiB\n" }
+        look(mut w)?
+        // 200 more ticks, 100 of them idle: half of two cores.
+        w.stat = "cpu  150 0 150 900 0 0 0 0 0 0"
+        look(mut w)?
+        let u = vessel.monitor.usage("observer")?
+        assert u.host.name == "box" && u.host.cores == 2i64 && u.host.cpu == 1000i64 && u.host.memory == 400i64 * 1024i64 && u.host.disk_total == 1000i64 * 1024i64
+        assert u.apps.len() == 1u64 && u.apps[0].cpu == 750i64 && u.apps[0].memory == 15728640i64 && u.apps[0].max_memory == 1073741824i64 && u.problems.len() == 0u64
+        for _ in 0u64..9u64 { look(mut w)? }
+        let day = vessel.monitor.history(vessel.monitor.HistoryRequest { server: "hel-1", project: "shop", workload: "web" }, "observer")?
+        assert (day.points.len() == 2u64 || day.points.len() == 3u64) && day.points[0].cpu == 750i64 && day.points[0].at < day.points[1].at
+        // The peak of the server is not lost among quiet minutes.
+        assert vessel.monitor.history(vessel.monitor.HistoryRequest {}, "observer")?.points[0].cpu == 1000i64
+        // A day later the old ones are gone.
+        std.sys.Clock.sleep(std.time.millis(90_000_000i64))
+        look(mut w)?
+        assert vessel.monitor.history(vessel.monitor.HistoryRequest {}, "observer")?.points.len() == 1u64
+    }
+}
+
+test "an app that is down is told once, and once when it runs again" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        place()?
+        let w = World { ps: ps("running", "Up 2 hours") }
+        hook(mut w, "slack")?
+        look(mut w)?
+        // Gone for a moment, as during an update.
+        w.ps = ""
+        look(mut w)?
+        w.ps = ps("running", "Up 2 minutes")
+        look(mut w)?
+        assert w.sent.len() == 0u64
+        // One that falls over again and again is running at times.
+        w.ps = ps("running", "Up 3 seconds")
+        look(mut w)?
+        w.ps = ps("restarting", "Restarting (1) 5 seconds ago")
+        look(mut w)?
+        look(mut w)?
+        assert w.sent == [r#"{"text":"[box] Problem: hel-1/shop/production/web does not run properly"}"#]
+        assert vessel.monitor.usage("observer")?.problems.len() == 1u64
+        w.ps = ps("running", "Up 2 minutes")
+        look(mut w)?
+        look(mut w)?
+        assert w.sent.len() == 2u64 && w.sent[1].contains("Solved: hel-1/shop/production/web does not run properly (for 3 minutes)")
+        assert vessel.monitor.usage("observer")?.problems.len() == 0u64
+        // Unhealthy, then stopped on purpose: no message that it is well again.
+        w.ps = ps("running", "Up 3 hours (unhealthy)")
+        look(mut w)?
+        look(mut w)?
+        assert w.sent.len() == 3u64
+        vessel.store.set_placement_active("hel-1", "shop", "production", "web", 1i64, vessel.lifecycle.STOPPED.clone(), 0i64)?
+        w.ps = ps("exited", "Exited (0) 1 minute ago")
+        look(mut w)?
+        look(mut w)?
+        assert w.sent.len() == 3u64 && vessel.monitor.usage("observer")?.problems.len() == 0u64
+    }
+}
+
+test "a chat service that is down gets its messages later, in order, and errors do not show the address" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        place()?
+        let w = World { ps: ps("running", "Up 2 hours"), df: "/dev/sda1 1000 910 90 91% /", answer: "" }
+        hook(mut w, "webhook")?
+        look(mut w)?
+        let info = vessel.monitor.list("observer")?.channels[0].clone()
+        assert info.waiting == 1i64 && info.error.contains("curl: (6)") && !info.error.contains("very-secret-path")
+        // Slightly below the mark is not over yet.
+        w.df = "/dev/sda1 1000 890 110 89% /"
+        w.answer = "500"
+        look(mut w)?
+        assert vessel.monitor.list("observer")?.channels[0].error.contains("HTTP 500")
+        w.df = "/dev/sda1 1000 500 500 50% /"
+        w.answer = "200"
+        look(mut w)?
+        assert w.sent.len() == 2u64 && w.sent[0].contains(r#""event":"problem","server":"box","title":"The disk of the server is 90% full or more""#) && w.sent[1].contains(r#""event":"solved""#)
+        assert vessel.monitor.list("observer")?.channels[0].waiting == 0i64
+    }
+}
+
+test "docker that does not answer is one problem, not one for every app" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        place()?
+        let w = World { ps: "down" }
+        hook(mut w, "discord")?
+        for _ in 0u64..3u64 { look(mut w)? }
+        assert w.sent == [r#"{"content":"[box] Problem: Docker does not answer","allowed_mentions":{"parse":[]}}"#]
+        w.ps = ps("running", "Up 2 hours")
+        look(mut w)?
+        assert w.sent.len() == 2u64
+    }
+}
+
+test "failed jobs are told, but not old ones and not those of previews" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        place()?
+        let w = World { ps: ps("running", "Up 2 hours") }
+        hook(mut w, "ntfy")?
+        fail_now("hel-1/shop/production/web")?
+        look(mut w)?
+        look(mut w)?
+        assert w.sent.len() == 0u64
+        fail_now("hel-1/shop/production/web")?
+        fail_now("hel-1/shop/preview/web-pr-1")?
+        vessel.store.insert_event(vessel.store.now_ns(), vessel.backup.SCHEDULER.clone(), "administrator", "backup", "hel-1/shop/production/db", "failed", "no password")?
+        look(mut w)?
+        look(mut w)?
+        assert w.sent == ["[box] Failed: deploy of hel-1/shop/production/web failed", "[box] Failed: backup of hel-1/shop/production/db failed"]
+    }
+}
+
+test "channels: only administrators, only sound addresses, never shown" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        place()?
+        let w = World {}
+        for role in ["observer", "deployment_agent", "production_ci", "edge_operator"] { assert attempt(mut w, role.clone(), "slack", SECRET.clone(), "").contains("cannot use") }
+        assert attempt(mut w, "administrator", "email", SECRET.clone(), "").contains("unknown kind")
+        for bad in ["", "http://hooks.example.com/x", "file:///etc/passwd", "https://a\"\noutput = x"] { assert attempt(mut w, "administrator", "slack", bad.clone(), "") != "ok" }
+        assert attempt(mut w, "administrator", "telegram", "123:abc", "").contains("id of a chat") && attempt(mut w, "administrator", "telegram", SECRET.clone(), "-100").contains("token of the bot")
+        assert w.calls.len() == 0u64
+        assert attempt(mut w, "administrator", "telegram", "123:abc", "-100") == "ok" && attempt(mut w, "administrator", "slack", SECRET.clone(), "") == "ok"
+        let l = vessel.monitor.list("observer")?
+        assert l.channels.len() == 1u64 && l.channels[0].kind == "slack" && !vessel.store.get_meta("alerts.channels")?.contains("very-secret-path") && !std.json.encode(l).contains("sealed")
+        assert vessel.monitor.check("team", "administrator", { s => world(mut w, s) })?.delivered && w.sent.len() == 1u64
+        w.answer = "404"
+        assert vessel.monitor.check("team", "administrator", { s => world(mut w, s) })?.error == "it answered with HTTP 404"
+        assert vessel.monitor.remove("team", "ann", "administrator")?.channels.len() == 0u64
+    }
+}

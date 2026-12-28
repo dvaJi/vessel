@@ -1,0 +1,535 @@
+// vessel.monitor - what the server and its apps use, what is wrong with them, and who gets told.
+//
+// Once a minute the daemon looks at Docker and at the machine, and keeps a day of numbers. A problem is told
+// once when it begins and once when it is over. Messages wait in the database until they are delivered, so
+// neither a restart nor a chat service that is down loses one. The addresses of the channels are secrets:
+// whoever has one can write there.
+namespace vessel.monitor;
+
+const CHANNELS: str = "alerts.channels"
+const HOST: str = "monitor.host"
+const COUNTERS: str = "monitor.cpu"
+const MARK: str = "monitor.mark"
+const SHORT_NS: u64 = 30_000_000_000u64
+const MINUTE_NS: i64 = 60_000_000_000i64
+const DAY_NS: i64 = 86_400_000_000_000i64
+/// Jobs are looked at this much later, so that none slips through while it is being written.
+const LAG_NS: i64 = 10_000_000_000i64
+const MAX_CHANNELS: u64 = 10u64
+const MAX_SENT: i64 = 20i64
+/// Percent. It is over a bit below, so that it does not come and go.
+const DISK_FULL: i64 = 90i64
+const MEMORY_FULL: i64 = 95i64
+const MARGIN: i64 = 3i64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Host {
+    pub name: str = "",
+    pub at: i64 = 0i64,
+    pub cores: i64 = 0i64,
+    /// Thousandths of one core.
+    pub cpu: i64 = 0i64,
+    pub memory: i64 = 0i64,
+    pub memory_total: i64 = 0i64,
+    /// Of the file system that is the fullest.
+    pub disk: i64 = 0i64,
+    pub disk_total: i64 = 0i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct Counters { busy: i64 = 0i64, all: i64 = 0i64 }
+
+/// No Show: `sealed` is encrypted, but has no business in a message.
+@derive(std.Json, std.Eq)
+pub struct Channel {
+    pub name: str,
+    pub kind: str,
+    pub chat: str = "",
+    pub sealed: str,
+    pub at: i64 = 0i64,
+    pub by: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct SetRequest {
+    pub name: str,
+    pub kind: str,
+    /// The address to write to. For Telegram the token of the bot.
+    pub address: str,
+    /// Telegram only.
+    pub chat: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NameRequest { pub name: str }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChannelInfo {
+    pub name: str,
+    pub kind: str,
+    pub chat: str,
+    pub at: i64,
+    pub by: str,
+    /// Messages that could not be delivered yet, and why.
+    pub waiting: i64 = 0i64,
+    pub error: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AlertList {
+    pub channels: Vec<vessel.monitor.ChannelInfo> = [],
+    /// Set by the first secret of a server, like everywhere else.
+    pub new_key: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TestResult { pub name: str, pub delivered: bool, pub error: str = "" }
+
+@derive(sql.Row, std.Json, std.Eq, std.Show)
+pub struct Sample { pub name: str, pub at: i64, pub cpu: i64, pub memory: i64, pub max_memory: i64 }
+
+@derive(sql.Row, std.Json, std.Eq, std.Show)
+pub struct ProblemRow { pub key: str, pub title: str, pub since: i64, pub seen: i64, pub told: i64 }
+
+@derive(sql.Row, std.Json, std.Eq, std.Show)
+struct MessageRow { id: i64, channel: str, event: str, title: str, at: i64, error: str }
+
+@derive(sql.Row, std.Json, std.Eq, std.Show)
+struct FailureRow { kind: str, target: str, at: i64 }
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppUsage {
+    pub server: str,
+    pub project: str,
+    pub environment: str,
+    pub workload: str,
+    pub at: i64,
+    pub cpu: i64,
+    pub memory: i64,
+    pub max_memory: i64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Usage {
+    pub host: vessel.monitor.Host,
+    pub apps: Vec<vessel.monitor.AppUsage> = [],
+    pub problems: Vec<vessel.monitor.ProblemRow> = [],
+}
+
+/// Without a workload it is the whole server.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistoryRequest {
+    pub server: str = "",
+    pub project: str = "",
+    pub environment: str = "production",
+    pub workload: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Point { pub at: i64, pub cpu: i64, pub memory: i64 }
+@derive(std.Json, std.Eq, std.Show)
+pub struct History { pub points: Vec<vessel.monitor.Point> = [] }
+
+/// One container of an app, as `docker ps` tells it.
+struct Seen { id: str, target: str, good: bool }
+
+// ---- reading numbers
+
+priv fn number(s: str) -> i64 { try { std.num.parse_i64(s.trim())? } catch { _ => 0i64 } }
+
+priv fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in line.replace("\t", " ").split(" ") { if w.trim().len() > 0u64 { out.push(w.trim().clone()) } }
+    out
+}
+
+/// `s` times `unit`, with up to three decimals.
+priv fn scaled(s: str, unit: i64) -> i64 {
+    let parts: Vec<str> = []
+    for x in s.split(".") { parts.push(x.clone()) }
+    let whole: i64 = vessel.monitor.number(parts.get_cloned(0u64) ?? "")
+    let rest: str = "${parts.get_cloned(1u64) ?? ""}000"
+    whole * unit + vessel.monitor.number(vessel.settings.slice(rest, 0u64, 3u64)) * unit / 1000i64
+}
+
+/// Docker's `12.5MiB` in bytes.
+pub fn bytes_of(s: str) -> i64 {
+    let t: str = s.trim().clone()
+    let units: [(str, i64)] = [("KiB", 1024i64), ("MiB", 1_048_576i64), ("GiB", 1_073_741_824i64), ("TiB", 1_099_511_627_776i64), ("B", 1i64)]
+    for (name, size) in units { if t.ends_with(name) { return vessel.monitor.scaled(t.replace(name, ""), size) } }
+    0i64
+}
+
+/// Docker's `150.25%`, where 100% is one core, in thousandths of a core.
+pub fn cores_of(s: str) -> i64 { vessel.monitor.scaled(s.replace("%", ""), 1000i64) / 100i64 }
+
+priv fn read_host(state_dir: str, now: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<vessel.monitor.Host> needs { sql.Db } fails { vessel.err.VError } {
+    let got = run(vessel.exec.RunSpec { argv: ["cat", "/proc/sys/kernel/hostname", "/proc/stat", "/proc/meminfo"], timeout_ns: SHORT_NS })
+    if !got.ok { return Option.None }
+    let h = Host { at: now }
+    let c = Counters {}
+    let free: i64 = 0i64
+    for line in got.stdout.split("\n") {
+        let w: Vec<str> = vessel.monitor.words(line.clone())
+        if w.len() == 0u64 { continue }
+        if h.name.len() == 0u64 { h.name = w[0].clone(); continue }
+        if w[0] == "cpu" {
+            // Guests are in the first numbers already.
+            for i in 1u64..9u64 {
+                let n: i64 = vessel.monitor.number(w.get_cloned(i) ?? "")
+                c.all = c.all + n
+                if i != 4u64 && i != 5u64 { c.busy = c.busy + n }
+            }
+        } else if w[0].starts_with("cpu") { h.cores = h.cores + 1i64 }
+        else if w[0] == "MemTotal:" { h.memory_total = vessel.monitor.number(w.get_cloned(1u64) ?? "") * 1024i64 }
+        else if w[0] == "MemAvailable:" { free = vessel.monitor.number(w.get_cloned(1u64) ?? "") * 1024i64 }
+    }
+    h.memory = h.memory_total - free
+    let before: Counters = match vessel.model.decode_json<Counters>(vessel.store.get_meta(COUNTERS.clone())?) { Result.Ok(v) => v, Result.Err(_) => Counters {} }
+    // The first look, or the machine started again.
+    if before.all > 0i64 && c.all > before.all && c.busy >= before.busy { h.cpu = (c.busy - before.busy) * 1000i64 * h.cores / (c.all - before.all) }
+    vessel.store.set_meta(COUNTERS.clone(), std.json.encode(c))?
+    // It also answers when one of these does not exist.
+    let df = run(vessel.exec.RunSpec { argv: ["df", "-Pk", "/", "/var/lib/docker", state_dir.clone()], timeout_ns: SHORT_NS })
+    for line in df.stdout.split("\n") {
+        let w: Vec<str> = vessel.monitor.words(line.clone())
+        if w.len() < 6u64 { continue }
+        let used: i64 = vessel.monitor.number(w[2].clone()) * 1024i64
+        // What only root may use counts as used.
+        let all: i64 = used + vessel.monitor.number(w[3].clone()) * 1024i64
+        if all <= 0i64 { continue }
+        if h.disk_total == 0i64 || vessel.monitor.percent(used, all) > vessel.monitor.percent(h.disk, h.disk_total) { h.disk = used; h.disk_total = all }
+    }
+    Option.Some(h)
+}
+
+pub fn percent(part: i64, whole: i64) -> i64 { if whole <= 0i64 { 0i64 } else { part * 100i64 / whole } }
+
+/// Up for less than a minute. Two looks in a row that say so mean that it started again in between.
+priv fn just_started(status: str) -> bool { status.starts_with("Up ") && (status.contains(" second") || status.contains(" seconds")) }
+
+priv fn containers(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Option<Vec<Seen>> {
+    let format: str = "{{.ID}}\t{{.State}}\t{{.Status}}\t{{.Label \"vessel.server\"}}\t{{.Label \"vessel.project\"}}\t{{.Label \"vessel.environment\"}}\t{{.Label \"vessel.workload\"}}"
+    let got = run(vessel.exec.RunSpec { argv: ["docker", "ps", "-a", "--no-trunc", "--filter", "label=vessel.workload", "--format", format], timeout_ns: SHORT_NS })
+    if !got.ok { return Option.None }
+    let out: Vec<Seen> = []
+    for line in got.stdout.split("\n") {
+        let f: Vec<str> = []
+        for x in line.split("\t") { f.push(x.trim().clone()) }
+        if f.len() < 7u64 { continue }
+        out.push(Seen {
+            id: f[0].clone(), target: vessel.deploy.job_target(f[3].clone(), f[4].clone(), f[5].clone(), f[6].clone()),
+            good: f[1] == "running" && !f[2].contains("(unhealthy)") && !vessel.monitor.just_started(f[2].clone()),
+        })
+    }
+    Option.Some(out)
+}
+
+priv fn keep(s: vessel.monitor.Sample) needs { sql.Db } fails { vessel.err.VError } {
+    try { let _ = sql.exec("INSERT OR REPLACE INTO usage(name, at, cpu, memory, max_memory) VALUES(?, ?, ?, ?, ?)", [sql.text(s.name), sql.int(s.at), sql.int(s.cpu), sql.int(s.memory), sql.int(s.max_memory)])? } catch { e => fail vessel.store.storage_error(e) }
+}
+
+priv fn measure(all: Vec<Seen>, now: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db } fails { vessel.err.VError } {
+    if all.len() == 0u64 { return }
+    // Without ids: one that goes away meanwhile would otherwise fail the whole command.
+    let got = run(vessel.exec.RunSpec { argv: ["docker", "stats", "--no-stream", "--no-trunc", "--format", "{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}"], timeout_ns: SHORT_NS })
+    if !got.ok { return }
+    let sums: Vec<vessel.monitor.Sample> = []
+    for line in got.stdout.split("\n") {
+        let f: Vec<str> = []
+        for x in line.split("\t") { f.push(x.trim().clone()) }
+        if f.len() < 3u64 { continue }
+        for s in all {
+            if s.id != f[0] { continue }
+            let memory: Vec<str> = []
+            for x in f[2].split("/") { memory.push(x.trim().clone()) }
+            let one = Sample { name: s.target.clone(), at: now, cpu: vessel.monitor.cores_of(f[1].clone()), memory: vessel.monitor.bytes_of(memory.get_cloned(0u64) ?? ""), max_memory: vessel.monitor.bytes_of(memory.get_cloned(1u64) ?? "") }
+            // During an update an app has two containers.
+            let found: bool = false
+            for i in 0u64..sums.len() {
+                if sums[i].name != one.name { continue }
+                found = true
+                sums[i].cpu = sums[i].cpu + one.cpu
+                sums[i].memory = sums[i].memory + one.memory
+            }
+            if !found { sums.push(one) }
+        }
+    }
+    for s in sums { vessel.monitor.keep(s.clone())? }
+}
+
+// ---- problems
+
+priv fn list_problems() -> Vec<vessel.monitor.ProblemRow> needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.query_as<ProblemRow>("SELECT key, title, since, seen, told FROM problems ORDER BY since, key", [])? } catch { e => fail vessel.store.storage_error(e) }
+}
+
+priv fn queue(event: str, title: str, at: i64) needs { sql.Db } fails { vessel.err.VError } {
+    for c in vessel.monitor.channels()? {
+        try { let _ = sql.exec("INSERT INTO messages(channel, event, title, at) VALUES(?, ?, ?, ?)", [sql.text(c.name.clone()), sql.text(event.clone()), sql.text(title.clone()), sql.int(at)])? } catch { e => fail vessel.store.storage_error(e) }
+    }
+}
+
+priv fn lasted(ns: i64) -> str {
+    let m: i64 = ns / MINUTE_NS
+    if m < 2i64 { "a minute" } else if m < 120i64 { "${m} minutes" } else if m < 2880i64 { "${m / 60i64} hours" } else { "${m / 1440i64} days" }
+}
+
+/// `now_wrong` against what was known. `unknown`: a problem of this kind may still be there, nobody could look.
+priv fn settle(now_wrong: Vec<(str, str)>, watched: Vec<str>, unknown: bool, now: i64) needs { sql.Db } fails { vessel.err.VError } {
+    let known: Vec<vessel.monitor.ProblemRow> = vessel.monitor.list_problems()?
+    for (key, title) in now_wrong {
+        let row = ProblemRow { key: key.clone(), title: title.clone(), since: now, seen: 0i64, told: 0i64 }
+        for k in known { if k.key == key { row = k.clone() } }
+        row.seen = row.seen + 1i64
+        row.title = title.clone()
+        // A container that is just being replaced is gone for a moment.
+        if row.told == 0i64 && (row.seen >= 2i64 || !key.starts_with("app:")) {
+            row.told = 1i64
+            vessel.monitor.queue("problem", title.clone(), now)?
+        }
+        try { let _ = sql.exec("INSERT OR REPLACE INTO problems(key, title, since, seen, told) VALUES(?, ?, ?, ?, ?)", [sql.text(row.key.clone()), sql.text(row.title.clone()), sql.int(row.since), sql.int(row.seen), sql.int(row.told)])? } catch { e => fail vessel.store.storage_error(e) }
+    }
+    for k in known {
+        let still: bool = false
+        for (key, _) in now_wrong { if key == k.key { still = true } }
+        if still || (unknown && k.key.starts_with("app:")) { continue }
+        // An app that was stopped or removed on purpose is not well again, just no problem any more.
+        if k.told == 1i64 && watched.contains(k.key.clone()) { vessel.monitor.queue("solved", "${k.title} (for ${vessel.monitor.lasted(now - k.since)})", now)? }
+        try { let _ = sql.exec("DELETE FROM problems WHERE key = ?", [sql.text(k.key.clone())])? } catch { e => fail vessel.store.storage_error(e) }
+    }
+}
+
+priv fn full(key: str, what: str, part: i64, whole: i64, from: i64) -> Option<(str, str)> needs { sql.Db } fails { vessel.err.VError } {
+    let p: i64 = vessel.monitor.percent(part, whole)
+    let before: bool = false
+    for k in vessel.monitor.list_problems()? { if k.key == key { before = true } }
+    if p >= from || (before && p >= from - MARGIN) { Option.Some((key.clone(), "${what} of the server is ${from}% full or more")) } else { Option.None }
+}
+
+/// Jobs that failed since the last look. A backup that could not even begin has no job.
+priv fn failures(now: i64) needs { sql.Db } fails { vessel.err.VError } {
+    let mark: i64 = vessel.monitor.number(vessel.store.get_meta(MARK.clone())?)
+    let until: i64 = now - LAG_NS
+    // The first look: what failed long ago is no news.
+    if mark > 0i64 {
+        let rows: Vec<FailureRow> = try {
+            let all: Vec<FailureRow> = sql.query_as<FailureRow>("SELECT kind, target, updated_at AS at FROM jobs WHERE state IN ('failed', 'interrupted') AND updated_at > ? AND updated_at <= ? ORDER BY updated_at", [sql.int(mark), sql.int(until)])?
+            let early: Vec<FailureRow> = sql.query_as<FailureRow>("SELECT action AS kind, target, at FROM events WHERE principal = ? AND outcome = 'failed' AND at > ? AND at <= ? ORDER BY at", [sql.text(vessel.backup.SCHEDULER.clone()), sql.int(mark), sql.int(until)])?
+            for e in early {
+                // A job that failed writes an event too, about when it ends.
+                let same: bool = false
+                for j in all { if j.kind == e.kind && j.target == e.target { same = true } }
+                if !same { all.push(e.clone()) }
+            }
+            all
+        } catch { e => fail vessel.store.storage_error(e) }
+        for r in rows {
+            // Whoever opened the pull request sees it there.
+            if r.target.contains("/${vessel.preview.store.ENVIRONMENT}/") { continue }
+            vessel.monitor.queue("failed", "${r.kind} of ${r.target} failed", r.at)?
+        }
+    }
+    if until > mark { vessel.store.set_meta(MARK.clone(), "${until}")? }
+}
+
+/// Everything once: measure, compare, tell. Called every minute.
+pub fn tick(state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    let wrong: Vec<(str, str)> = []
+    let watched: Vec<str> = ["docker", "disk", "memory", "cloudflare"]
+    match vessel.monitor.read_host(state_dir, now, run)? {
+        Option.Some(h) => {
+            vessel.store.set_meta(HOST.clone(), std.json.encode(h.clone()))?
+            vessel.monitor.keep(Sample { name: "", at: now, cpu: h.cpu, memory: h.memory, max_memory: h.memory_total })?
+            match vessel.monitor.full("disk", "The disk", h.disk, h.disk_total, DISK_FULL)? { Option.Some(p) => wrong.push(p), Option.None => () }
+            match vessel.monitor.full("memory", "The memory", h.memory, h.memory_total, MEMORY_FULL)? { Option.Some(p) => wrong.push(p), Option.None => () }
+        }
+        Option.None => (),
+    }
+    let seen: Option<Vec<Seen>> = vessel.monitor.containers(run)
+    let unknown: bool = seen.is_none()
+    match seen {
+        Option.None => wrong.push(("docker", "Docker does not answer")),
+        Option.Some(all) => {
+            vessel.monitor.measure(all.clone(), now, run)?
+            for s in vessel.store.list_servers()? {
+                for p in vessel.store.list_placements(s.alias.clone())? {
+                    if p.active_release == 0i64 || p.status == vessel.lifecycle.STOPPED || p.status == vessel.lifecycle.REMOVING || p.environment == vessel.preview.store.ENVIRONMENT { continue }
+                    let target: str = vessel.deploy.job_target(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())
+                    watched.push("app:${target}")
+                    // A deploy says itself how it ends.
+                    if vessel.store.open_jobs(target.clone(), now)?.len() > 0u64 { continue }
+                    let good: bool = false
+                    for c in all { if c.target == target && c.good { good = true } }
+                    if !good { wrong.push(("app:${target}", "${target} does not run properly")) }
+                }
+            }
+        }
+    }
+    if vessel.tunnel.lost(run)? { wrong.push(("cloudflare", "cloudflared is not connected, so no address of this server works")) }
+    vessel.monitor.settle(wrong, watched, unknown, now)?
+    vessel.monitor.failures(now)?
+    try {
+        let _ = sql.exec("DELETE FROM usage WHERE at < ?", [sql.int(now - DAY_NS)])?
+        // Nobody wants to read them later than that.
+        let _ = sql.exec("DELETE FROM messages WHERE at < ?", [sql.int(now - DAY_NS)])?
+    } catch { e => fail vessel.store.storage_error(e) }
+    vessel.monitor.deliver(run)?
+}
+
+// ---- telling
+
+pub fn channels() -> Vec<vessel.monitor.Channel> needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.get_meta(CHANNELS.clone())?
+    if text.len() == 0u64 { return [] }
+    match vessel.model.decode_json<Vec<vessel.monitor.Channel>>(text) { Result.Ok(v) => v, Result.Err(_) => fail vessel.err.VError.Storage { message: "the stored channels for alerts cannot be read" } }
+}
+
+priv fn host_name() -> str needs { sql.Db } fails { vessel.err.VError } {
+    match vessel.model.decode_json<vessel.monitor.Host>(vessel.store.get_meta(HOST.clone())?) { Result.Ok(h) => h.name.clone(), Result.Err(_) => "" }
+}
+
+priv fn local(address: str) -> bool { address.starts_with("http://127.0.0.1:") }
+
+/// One message. The address goes in on standard input: an argument could be read by every user of the machine.
+priv fn send(c: vessel.monitor.Channel, address: str, host: str, m: MessageRow, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str {
+    let word: str = if m.event == "problem" { "Problem" } else if m.event == "solved" { "Solved" } else if m.event == "failed" { "Failed" } else { "Test" }
+    let text: str = "${if host.len() > 0u64 { "[${host}] " } else { "" }}${word}: ${m.title}"
+    let t: str = std.json.encode(text.clone())
+    let body: str = if c.kind == "discord" { "{\"content\":${t},\"allowed_mentions\":{\"parse\":[]}}" }
+        else if c.kind == "slack" { "{\"text\":${t}}" }
+        else if c.kind == "telegram" { "{\"chat_id\":${std.json.encode(c.chat.clone())},\"text\":${t}}" }
+        else if c.kind == "ntfy" { text.clone() }
+        else { "{\"event\":${std.json.encode(m.event.clone())},\"server\":${std.json.encode(host)},\"title\":${std.json.encode(m.title.clone())},\"text\":${t},\"at\":${m.at}}" }
+    let url: str = if c.kind == "telegram" && !vessel.monitor.local(address.clone()) { "https://api.telegram.org/bot${address}/sendMessage" } else { address.clone() }
+    let r = run(vessel.exec.RunSpec {
+        argv: ["curl", "--disable", "--config", "-", "--globoff", "--proto", if vessel.monitor.local(address.clone()) { "=http" } else { "=https" }, "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "15",
+            "-H", if c.kind == "ntfy" { "Content-Type: text/plain" } else { "Content-Type: application/json" }, "--data-raw", body],
+        stdin: "url = \"${url}\"\n", timeout_ns: SHORT_NS,
+    })
+    if !r.ok { return vessel.deploy.clip(vessel.deploy.redact_text(if r.stderr.trim().len() > 0u64 { r.stderr.trim().clone() } else { "no answer" }, address), 200u64) }
+    if r.stdout.trim().starts_with("2") { "" } else { "it answered with HTTP ${vessel.deploy.clip(r.stdout.trim().clone(), 10u64)}" }
+}
+
+priv fn unseal(c: vessel.monitor.Channel, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    vessel.settings.unlock([vessel.settings.NamedValue { name: "the alert channel ${c.name}", value: c.sealed.clone() }], run)?[0].value.clone()
+}
+
+priv fn deliver(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db } fails { vessel.err.VError } {
+    let host: str = vessel.monitor.host_name()?
+    for c in vessel.monitor.channels()? {
+        let rows: Vec<MessageRow> = try { sql.query_as<MessageRow>("SELECT id, channel, event, title, at, error FROM messages WHERE channel = ? ORDER BY id LIMIT ?", [sql.text(c.name.clone()), sql.int(MAX_SENT)])? } catch { e => fail vessel.store.storage_error(e) }
+        if rows.len() == 0u64 { continue }
+        let address: str = ""
+        let error: str = try { address = vessel.monitor.unseal(c.clone(), run)?; "" } catch { e => vessel.err.detail(e.clone()).message }
+        for m in rows {
+            if error.len() == 0u64 { error = vessel.monitor.send(c.clone(), address.clone(), host.clone(), m.clone(), run) }
+            // The next minute tries again, in the same order.
+            if error.len() > 0u64 {
+                try { let _ = sql.exec("UPDATE messages SET error = ? WHERE id = ?", [sql.text(error.clone()), sql.int(m.id)])? } catch { e => fail vessel.store.storage_error(e) }
+                break
+            }
+            try { let _ = sql.exec("DELETE FROM messages WHERE id = ?", [sql.int(m.id)])? } catch { e => fail vessel.store.storage_error(e) }
+        }
+    }
+}
+
+// ---- what people ask for
+
+priv fn require(role: str, op: str) fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), op.clone()) { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot use '${op}'" } }
+}
+
+pub fn list(role: str) -> vessel.monitor.AlertList needs { sql.Db } fails { vessel.err.VError } {
+    vessel.monitor.require(role, "alerts.list")?
+    let out = AlertList {}
+    for c in vessel.monitor.channels()? {
+        let rows: Vec<MessageRow> = try { sql.query_as<MessageRow>("SELECT id, channel, event, title, at, error FROM messages WHERE channel = ? ORDER BY id", [sql.text(c.name.clone())])? } catch { e => fail vessel.store.storage_error(e) }
+        let info = ChannelInfo { name: c.name.clone(), kind: c.kind.clone(), chat: c.chat.clone(), at: c.at, by: c.by.clone(), waiting: rows.len().to_i64() }
+        if rows.len() > 0u64 { info.error = rows[0].error.clone() }
+        out.channels.push(info)
+    }
+    out
+}
+
+/// Adds a channel, or changes the one of this name.
+pub fn set(req: vessel.monitor.SetRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.monitor.AlertList needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.monitor.require(role.clone(), "alerts.set")?
+    if !vessel.model.valid_name(req.name.clone()) { fail vessel.err.VError.BadRequest { message: "a channel needs a name of small letters, digits, '-' and '_'" } }
+    let kinds: Vec<str> = ["discord", "slack", "telegram", "ntfy", "webhook"]
+    if !kinds.contains(req.kind.clone()) { fail vessel.err.VError.BadRequest { message: "unknown kind '${req.kind}' (use discord, slack, telegram, ntfy or webhook)" } }
+    let address: str = req.address.trim().clone()
+    if !vessel.github.plain_token(address.clone()) { fail vessel.err.VError.BadRequest { message: "the address is empty or has characters that do not belong there" } }
+    if req.kind == "telegram" {
+        if req.chat.len() == 0u64 || req.chat.len() > 64u64 || !vessel.model.only(req.chat.clone(), "-_@") { fail vessel.err.VError.BadRequest { message: "Telegram needs the id of a chat too, such as -1001234567890 or @channel" } }
+        if !vessel.model.only(address.clone(), ":_-") && !vessel.monitor.local(address.clone()) { fail vessel.err.VError.BadRequest { message: "for Telegram, give the token of the bot instead of an address" } }
+    } else if !address.starts_with("https://") && !vessel.monitor.local(address.clone()) {
+        fail vessel.err.VError.BadRequest { message: "the address has to begin with https:// (or http://127.0.0.1: for this server itself)" }
+    }
+    let next: Vec<vessel.monitor.Channel> = []
+    for c in vessel.monitor.channels()? { if c.name != req.name { next.push(c.clone()) } }
+    if next.len() >= MAX_CHANNELS { fail vessel.err.VError.BadRequest { message: "${MAX_CHANNELS} channels are the most" } }
+    let (public, new_key) = vessel.settings.recipient(state_dir, run)?
+    let at: i64 = vessel.store.now_ns()
+    next.push(Channel { name: req.name.clone(), kind: req.kind.clone(), chat: if req.kind == "telegram" { req.chat.clone() } else { "" }, sealed: vessel.settings.encrypt(public, address, run)?, at, by: principal.clone() })
+    vessel.store.set_meta(CHANNELS.clone(), std.json.encode(next))?
+    vessel.store.insert_event(at, principal, role.clone(), "alerts.set", req.name.clone(), "ok", req.kind.clone())?
+    let out = vessel.monitor.list(role)?
+    out.new_key = new_key
+    out
+}
+
+priv fn find(name: str) -> vessel.monitor.Channel needs { sql.Db } fails { vessel.err.VError } {
+    for c in vessel.monitor.channels()? { if c.name == name { return c.clone() } }
+    fail vessel.err.VError.NotFound { what: "alert channel '${name}'" }
+}
+
+pub fn remove(name: str, principal: str, role: str) -> vessel.monitor.AlertList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.monitor.require(role.clone(), "alerts.remove")?
+    let _ = vessel.monitor.find(name.clone())?
+    let next: Vec<vessel.monitor.Channel> = []
+    for c in vessel.monitor.channels()? { if c.name != name { next.push(c.clone()) } }
+    vessel.store.set_meta(CHANNELS.clone(), std.json.encode(next))?
+    try { let _ = sql.exec("DELETE FROM messages WHERE channel = ?", [sql.text(name.clone())])? } catch { e => fail vessel.store.storage_error(e) }
+    vessel.store.insert_event(vessel.store.now_ns(), principal, role.clone(), "alerts.remove", name, "ok", "")?
+    vessel.monitor.list(role)?
+}
+
+/// Sends a message right now.
+pub fn check(name: str, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.monitor.TestResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.monitor.require(role, "alerts.test")?
+    let c = vessel.monitor.find(name.clone())?
+    let m = MessageRow { id: 0i64, channel: name.clone(), event: "test", title: "alerts from Vessel arrive here", at: vessel.store.now_ns(), error: "" }
+    let error: str = vessel.monitor.send(c.clone(), vessel.monitor.unseal(c, run)?, vessel.monitor.host_name()?, m, run)
+    TestResult { name: name.clone(), delivered: error.len() == 0u64, error }
+}
+
+/// The newest numbers, and what is wrong right now.
+pub fn usage(role: str) -> vessel.monitor.Usage needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.monitor.require(role, "usage")?
+    let host: vessel.monitor.Host = match vessel.model.decode_json<vessel.monitor.Host>(vessel.store.get_meta(HOST.clone())?) { Result.Ok(h) => h, Result.Err(_) => Host {} }
+    let out = Usage { host }
+    // Older ones are of an app that does not run any more.
+    let rows: Vec<vessel.monitor.Sample> = try {
+        sql.query_as<Sample>("SELECT name, max(at) AS at, cpu, memory, max_memory FROM usage WHERE name <> '' AND at > ? GROUP BY name ORDER BY name", [sql.int(vessel.store.now_ns() - 3i64 * MINUTE_NS)])?
+    } catch { e => fail vessel.store.storage_error(e) }
+    for s in vessel.store.list_servers()? {
+        for p in vessel.store.list_placements(s.alias.clone())? {
+            let target: str = vessel.deploy.job_target(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())
+            for r in rows { if r.name == target { out.apps.push(AppUsage { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), at: r.at, cpu: r.cpu, memory: r.memory, max_memory: r.max_memory }) } }
+        }
+    }
+    for k in vessel.monitor.list_problems()? { if k.told == 1i64 { out.problems.push(k.clone()) } }
+    out
+}
+
+/// The last day: the highest numbers of every five minutes, so that a short peak stays visible.
+pub fn history(q: vessel.monitor.HistoryRequest, role: str) -> vessel.monitor.History needs { sql.Db } fails { vessel.err.VError } {
+    vessel.monitor.require(role, "usage.history")?
+    let name: str = if q.workload.len() == 0u64 { "" } else { vessel.deploy.job_target(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone()) }
+    let rows: Vec<vessel.monitor.Sample> = try { sql.query_as<Sample>("SELECT name, max(at) AS at, max(cpu) AS cpu, max(memory) AS memory, max(max_memory) AS max_memory FROM usage WHERE name = ? GROUP BY at / 300000000000 ORDER BY 2", [sql.text(name)])? } catch { e => fail vessel.store.storage_error(e) }
+    let out = History {}
+    for r in rows { out.points.push(Point { at: r.at, cpu: r.cpu, memory: r.memory }) }
+    out
+}

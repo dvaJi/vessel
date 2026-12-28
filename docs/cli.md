@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -11,7 +11,7 @@
 - **Deploy/rollback outcome:** a deployment or rollback that executes and fails prints its **job JSON** (or rollback outcome JSON) and exits `1`. Policy/validation errors (before side effects) still exit `2` with the error envelope.
 - **Flags:** `--flag value` pairs may appear before, between or after positional words. Unknown flags fail with `bad_request`. `--dry-run`, `--json`, `--help`/`-h` take no value.
 - **Defaults:** `--db .vessel/vessel.db`, `--inventory vessel-inventory.json`, `--state-dir .vessel/data`, `--socket /run/vessel/daemon.sock`, `--provider memory`, `--cloudflare-config /etc/vessel/cloudflare-curl.conf`.
-- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 6`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
+- **Local identity:** local CLI commands run as principal `operator`, role `administrator`, and initialize the SQLite schema automatically on first use (setting `PRAGMA synchronous = FULL` and `meta.schema_version = 7`; a newer DB schema is refused with `unsupported`). The local DB must be writable by the invoking user (`vessel rpc` is the DB-free alternative for remote principals).
 - **Environment default:** `--env` defaults to `production` for `deploy`, `rollback`, `stop`, `start`, `remove`, `logs`, `history` (and `--env` is not a `plan` flag; the manifest carries `environment`). If your placement is `staging`, pass `--env staging` to those commands.
 - **Project resolution:** `deploy`, `rollback`, `stop`, `start`, `remove`, `logs`, `history` resolve the project from an existing placement by `(server, environment, workload)`. If exactly one matches it is selected; if several match, pass `--project NAME`.
 
@@ -35,6 +35,9 @@
 | `previews list` | [Previews](previews.md) of an app's pull requests | yes | observer+ |
 | `previews remove` | Take one down until its next commit | yes | deployment_agent, administrator |
 | `previews approve` | Allow one commit of a fork | yes | administrator |
+| `usage` | What the server and its apps [use](monitoring.md), and what is wrong right now | yes | observer+ |
+| `alerts list` | [Channels](monitoring.md) that get a message about problems | yes | observer+ |
+| `alerts set`, `test`, `remove` | Change them, or send a message now | yes | administrator |
 | `cloudflare connect`, `disconnect` | The server's [connection to Cloudflare](domains.md) | yes | administrator |
 | `cloudflare status` | Whether it is connected, and its domains | yes | observer+ |
 | `github connect`, `disconnect`, `repos`, `branches` | The server's connection to GitHub | yes | administrator |
@@ -124,7 +127,7 @@ For each server in the inventory, runs the fixed argv `ssh -o BatchMode=yes -o C
 Prints the control DB schema version and counters:
 
 ```json
-{"schema_version":6,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
+{"schema_version":7,"servers":1,"placements":3,"releases":0,"routes":2,"jobs":0,"plans":1}
 ```
 
 ### `vessel plan --file MANIFEST.json [--server ALIAS] [--inventory PATH]`
@@ -196,6 +199,16 @@ Prints the job row:
 - Exit code `0` when `state` is `done`; `1` when `state` is `failed` (the job JSON still prints; `stage` is the failed step, `result` holds the error).
 - The same `--idempotency-key` with the same request returns the stored job (no new release); a different request under the same key fails with `conflict`.
 - Job output is clipped to 32 KiB; `pull`, `up` and `readiness` lines include exit code and clipped stdout/stderr; a failure with a previous active release includes a `compensate:` line, or `kept serving` when the old container was never stopped. Without a readiness path the line is `running: ok`. Behind the proxy there are also `switch:` and `remove release N:` lines, and the job ends about 10 seconds after traffic moved.
+
+### `vessel usage` and `vessel alerts`
+
+```sh
+vessel usage
+vessel alerts list | test NAME | remove NAME
+vessel alerts set NAME --kind discord|slack|telegram|ntfy|webhook [--chat ID]   # standard input: the address
+```
+
+What they do: [Use and alerts](monitoring.md). `usage` prints `{host, apps, problems}` with `cpu` in thousandths of a core, everything else in bytes and times in nanoseconds; the daemon measures, so without it there are no numbers. `alerts test` exits `1` when the message did not arrive.
 
 ### `vessel cloudflare`
 
@@ -421,7 +434,7 @@ You can run it again. Services that are there are listed in `kept` and their fil
 
 ### `vessel version` / `--version`
 
-`{"version":"0.3.0","schema_version":6}`. `schema_version` is that of the control database.
+`{"version":"0.3.0","schema_version":7}`. `schema_version` is that of the control database.
 
 ### `vessel update [--check] [--to v0.2.0] [--restart]`
 

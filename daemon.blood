@@ -30,6 +30,8 @@ pub fn resolve_identity(fd: std.os.Fd) -> Result<vessel.rpc.Identity, vessel.err
 pub const SCHEDULE_SECONDS: u64 = 20u64
 /// How often it looks for new commits in branches that are followed.
 pub const WATCH_SECONDS: u64 = 60u64
+/// How often it measures and looks for problems.
+pub const MONITOR_SECONDS: u64 = 60u64
 pub const READ_TIMEOUT_NS: u64 = 10_000_000_000u64
 /// How long a client waits for a reply. Deploys answer at once, but `apply` talks to the edge provider first.
 pub const REPLY_TIMEOUT_NS: u64 = 180_000_000_000u64
@@ -271,6 +273,27 @@ priv fn watch_loop(db_path: str, state_dir: str, provider: str, cloudflare_confi
     }
 }
 
+/// Measures and tells about problems until the daemon stops. A thread of its own, as Docker and the chat services
+/// may be slow just when something is wrong.
+priv fn monitor_loop(db_path: str, state_dir: str, stopping: std.sync.Channel<bool>, base: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let seconds: u64 = 0u64
+    while !stopping.is_closed() {
+        if seconds % vessel.daemon.MONITOR_SECONDS == 0u64 {
+            let _ = try {
+                provide { sql.sqlite.Open(db_path.clone(), .{}) } {
+                    vessel.store.make_durable()?
+                    vessel.monitor.tick(state_dir.clone(), { spec => vessel.exec.live_run_in(base, spec) })?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+        seconds = seconds + 1u64
+    }
+}
+
 /// Looks for scheduled backups that are due until the daemon stops. Waits in short steps, so that the end
 /// of the daemon does not wait for it.
 priv fn schedule_loop(db_path: str, backups: std.sync.Channel<vessel.deploy.JobWork>, stopping: std.sync.Channel<bool>) needs { std.sys.Clock, std.sys.Fs } {
@@ -354,10 +377,12 @@ pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, clou
         let keeper = fork { vessel.daemon.work_loop(db_path.clone(), backups, base.clone()) }
         let maker = fork { vessel.daemon.build_loop(db_path.clone(), builds, queue, base.clone()) }
         let watcher = fork { vessel.daemon.watch_loop(db_path.clone(), state_dir.clone(), provider.clone(), cloudflare_config.clone(), builds, queue, stopping, base.clone()) }
+        let monitor = fork { vessel.daemon.monitor_loop(db_path.clone(), state_dir.clone(), stopping, base.clone()) }
         let clock = fork { vessel.daemon.schedule_loop(db_path.clone(), backups, stopping) }
         vessel.daemon.accept_loop(listener, state_dir, provider, cloudflare_config, queue, backups, builds)
         stopping.close()
         clock.join_ok()
+        monitor.join_ok()
         watcher.join_ok()
         // The builds first: the last of them may still have a deploy to hand over.
         builds.close()
