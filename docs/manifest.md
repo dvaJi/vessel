@@ -1,6 +1,6 @@
 # Manifests, inventory and generated Compose
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel uses two JSON documents plus a generated Compose file per release:
 
@@ -111,6 +111,8 @@ Editing: `vessel server add/list` and `vessel zone add` rewrite `--inventory PAT
 | `database` | no | `""` | `postgres`, `mysql`, `mongodb` or `valkey`: this workload is a [database](databases.md#a-database-you-have-already), which Vessel can back up. Needs a volume, one replica, no routes, no `_` in its name, and a version in the image's tag |
 | `sqlite` | no | `""` | path in the volume of the app's [SQLite file](databases.md#an-app-that-uses-sqlite), such as `app.db`, which Vessel can then back up. Letters, digits and `._-/`, no leading `/`. Needs a volume and one replica; not together with `database` |
 | `readiness_timeout` | no | `0` | seconds the app may take to answer `readiness`, up to 900; `0` keeps the default, about 5 s, or 30 s when the old release still serves |
+| `release_command` | no | `[]` | command that [runs before](tasks.md#before-each-deploy) a new release starts; if it fails, so does the deploy |
+| `tasks` | no | `[]` | [commands on a schedule](tasks.md#on-a-schedule): `name`, `schedule` (five cron fields, UTC), `command`, `timeout=3600` |
 | `exposure` | no | `""` | optional; only `internal` (or empty) is valid for a workload without routes |
 | `routes` | no | `[]` | see below |
 
@@ -159,7 +161,7 @@ The app needs a `port` and a name of at most 48 characters.
 - manifest: version 1, project/environment required and valid slugs, destination required.
 - destination must exist in the inventory; its `arch` must be valid; a workload's `arches` (when set) must include the destination arch.
 - at least one workload; unique valid workload names; image present; replicas ≥ 1; `mount_path` starts with `/`; `update` empty or `recreate`.
-- secrets names valid; volume names valid and unique; `env` names valid and unique per workload; `readiness_timeout` ≤ 900.
+- secrets names valid; volume names valid and unique; `env` names valid and unique per workload; `readiness_timeout` ≤ 900; task names valid and unique, at most 20 per workload, schedules valid, `timeout` ≤ 86400.
 - exposure:
   - workload with no routes: `exposure` must be `""` or `internal`.
   - workload with routes: `exposure` must be `""`; a routed workload needs `port` 1–65535 and a valid effective host port; host ports unique across routed workloads; `readiness` starts with `/`.

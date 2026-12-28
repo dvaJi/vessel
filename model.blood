@@ -61,6 +61,17 @@ pub struct GitSource {
     pub previews: PreviewSpec = PreviewSpec {},
 }
 
+/// A command of an app that runs on a schedule, in a container of its own.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TaskSpec {
+    pub name: str,
+    /// Minute, hour, day, month and weekday as in cron, in UTC.
+    pub schedule: str,
+    pub command: Vec<str>,
+    /// Seconds until it is ended; 0 is an hour.
+    pub timeout: u64 = 0,
+}
+
 @derive(std.Json, std.Eq, std.Show)
 pub struct WorkloadSpec {
     pub name: str,
@@ -91,6 +102,9 @@ pub struct WorkloadSpec {
     /// SQLite file of this app, as a path in its volume. Vessel can then back it up and restore it.
     pub sqlite: str = "",
     pub git: GitSource = GitSource {},
+    /// Runs once in a container of the new release, before it takes over. If it fails, so does the deploy.
+    pub release_command: Vec<str> = [],
+    pub tasks: Vec<TaskSpec> = [],
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -457,6 +471,7 @@ pub fn validate_manifest(m: Manifest, inv: Inventory) -> Vec<str> {
         if w.sqlite.len() > 0u64 {
             for issue in vessel.db.sqlite_issues(w.clone()) { issues.push("workload '${wname}' ${issue}") }
         }
+        for issue in vessel.task.issues(w.clone()) { issues.push("workload '${wname}' ${issue}") }
         if w.readiness_timeout > MAX_READINESS_TIMEOUT {
             issues.push("workload '${wname}' readiness_timeout must be at most ${MAX_READINESS_TIMEOUT} seconds")
         }

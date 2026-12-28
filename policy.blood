@@ -33,7 +33,7 @@ pub fn allowed(role: str, op: str) -> bool {
         return can_read(role, op)
     }
     if role == ROLE_DEPLOYMENT_AGENT {
-        return op == "plan.create" || op == "deploy" || op == "rollback" || op == "settings.set" || op == "app.logs" || op == "app.restart" || op == "app.stop" || op == "app.start" || op == "db.connect" || op == "backup.run" || op == "backup.plan" || op == "build" || op == "build.log" || op == "build.auto" || op == "preview.remove"
+        return op == "plan.create" || op == "deploy" || op == "rollback" || op == "settings.set" || op == "app.logs" || op == "app.run" || op == "app.restart" || op == "app.stop" || op == "app.start" || op == "db.connect" || op == "backup.run" || op == "backup.plan" || op == "build" || op == "build.log" || op == "build.auto" || op == "preview.remove"
     }
     if role == ROLE_PRODUCTION_CI {
         return op == "deploy" || op == "rollback" || op == "build"
@@ -45,7 +45,7 @@ pub fn allowed(role: str, op: str) -> bool {
 }
 
 pub fn env_allowed(role: str, op: str, environment: str) -> bool {
-    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create" || op == "settings.set" || op == "app.logs" || op == "app.restart" || op == "app.stop" || op == "app.start" || op == "db.connect" || op == "backup.run" || op == "backup.plan" || op == "build" || op == "build.log" || op == "build.auto") {
+    if role == ROLE_DEPLOYMENT_AGENT && (op == "deploy" || op == "rollback" || op == "plan.create" || op == "settings.set" || op == "app.logs" || op == "app.run" || op == "app.restart" || op == "app.stop" || op == "app.start" || op == "db.connect" || op == "backup.run" || op == "backup.plan" || op == "build" || op == "build.log" || op == "build.auto") {
         return environment != "production"
     }
     true

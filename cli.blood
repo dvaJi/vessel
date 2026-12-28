@@ -46,6 +46,9 @@ pub struct Args {
     pub on: str = "",
     pub lines: str = "",
     pub yes: bool = false,
+    pub follow: bool = false,
+    /// Everything after `--`, untouched.
+    pub rest: Vec<str> = [],
     pub source: str = "",
     pub base: str = "",
     pub port: str = "",
@@ -120,7 +123,8 @@ For a server you logged in to, from your own computer or on the server itself (a
   ps | usage | jobs [JOB_ID]
   up MANIFEST.json [--dry-run]         (plans, applies and deploys)
   deploy APP [IMAGE] | build APP | rollback APP [RELEASE] | restart APP | stop APP | start APP
-  logs APP [--lines N] | history APP
+  logs APP [--lines N] [--follow] | history APP
+  run APP -- COMMAND... | tasks APP | run APP TASK | terminal APP
   env APP | env set APP NAME=VALUE... | env unset APP NAME... | env secret APP NAME   (value on standard input)
   remove APP --yes [--delete-data]
   APP is the name, or PROJECT/NAME@ENVIRONMENT where that is not clear.
@@ -345,6 +349,12 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             i = i + 1u64
         } else if t == "--restart" {
             args.restart = true
+            i = i + 1u64
+        } else if t == "--" {
+            for j in (i + 1u64)..argv.len() { args.rest.push(argv[j].clone()) }
+            i = argv.len()
+        } else if t == "--follow" {
+            args.follow = true
             i = i + 1u64
         } else if t == "--yes" {
             args.yes = true
@@ -1279,6 +1289,63 @@ priv fn ask_server(l: vessel.client.Login, share: str, line: str) -> Result<str,
     try { Result.Ok(vessel.daemon.exchange(if l.socket.len() > 0u64 { l.socket.clone() } else { vessel.cli.DEFAULT_SOCKET.clone() }, line)?) } catch { e => Result.Err(e) }
 }
 
+/// `stty` for the terminal that this command runs in.
+priv fn stty(words: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("stty")
+    for w in words { std.sys.arg(mut cmd, w.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Inherit
+    // In a group of its own it would be stopped for touching the terminal.
+    options.own_group = false
+    try { let child = std.sys.spawn_io(cmd, options)?; Option.Some(std.sys.IoChild.close(move child)?.stdout.trim().clone()) } catch { _ => Option.None }
+}
+
+priv fn window() -> (i64, i64) needs { std.sys.Process } {
+    let s: Vec<str> = (vessel.cli.stty(["size"]) ?? "").split(" ")
+    if s.len() != 2u64 { return (0i64, 0i64) }
+    try { (std.num.parse_i64(s[0].clone())?, std.num.parse_i64(s[1].clone())?) } catch { _ => (0i64, 0i64) }
+}
+
+/// A shell in the container of an app, in the terminal of the person.
+priv fn run_terminal(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>) needs { std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    if !(std.os.target() is .Linux | .MacOs) { fail vessel.err.VError.Unsupported { message: "`vessel terminal` does not work on Windows yet; open the terminal in the panel, or run one command: vessel run APP -- COMMAND" } }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail vessel.err.VError.BadRequest { message: "this needs a terminal; to run one command: vessel run APP -- COMMAND" } }
+    let p = vessel.client.one(w, 1u64, ask)?
+    let (rows, cols) = vessel.cli.window()
+    let before: str = vessel.cli.stty(["-g"]) ?? ""
+    // Some terminals do not know their size.
+    if rows < 1i64 || cols < 1i64 { rows = 24i64; cols = 80i64 }
+    if before.len() == 0u64 { fail vessel.err.VError.Unsupported { message: "cannot set up this terminal; is `stty` there?" } }
+    let opened = vessel.client.call<vessel.terminal.Opened>("terminal.open", std.json.encode(vessel.terminal.OpenRequest { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), rows, cols }), ask)?
+    // Every key goes to the app as it is; a read waits a tenth of a second at most.
+    let _ = vessel.cli.stty(["raw", "-echo", "min", "0", "time", "1"])
+    let outcome: Result<(), vessel.err.VError> = try {
+        let first = vessel.terminal.decoded(opened.output.clone())?
+        try { std.sys.Stdio.write_out(first.view_of())? } catch { _ => fail vessel.err.VError.Execution { message: "cannot write to the terminal" } }
+        let ended: bool = false
+        let turn: u64 = 0u64
+        let size: (i64, i64) = (rows, cols)
+        while !ended {
+            let typed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+            let _ = try { std.sys.Stdio.read_in_max(mut typed, 16384u64)? } catch { _ => fail vessel.err.VError.Execution { message: "cannot read the keyboard" } }
+            let q = vessel.terminal.TypeRequest { id: opened.id, input: vessel.terminal.encoded(typed) }
+            turn = turn + 1u64
+            if turn % 10u64 == 0u64 {
+                let now = vessel.cli.window()
+                if now != size && now.0 > 0i64 { size = now; q.rows = now.0; q.cols = now.1 }
+            }
+            let got = vessel.client.call<vessel.terminal.Written>("terminal.type", std.json.encode(q), ask)?
+            let out = vessel.terminal.decoded(got.output.clone())?
+            try { std.sys.Stdio.write_out(out.view_of())? } catch { _ => fail vessel.err.VError.Execution { message: "cannot write to the terminal" } }
+            ended = got.ended
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    let _ = vessel.cli.stty([before])
+    let _ = vessel.cli.emit("")
+    match outcome { Result.Ok(_) => (), Result.Err(e) => fail e }
+}
+
 /// Everything for a server that somebody logged in to. No database here.
 pub fn run_client(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     try {
@@ -1317,7 +1384,7 @@ pub fn run_client(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             let w = vessel.client.Wish {
                 words: args.words.clone(), project: args.project.clone(), environment: args.environment.clone(), image: args.image.clone(), commit: args.commit.clone(),
                 lines: if args.lines.len() > 0u64 { vessel.cli.parse_i64_arg(args.lines.clone(), "--lines")? } else { 0i64 },
-                json: args.json, yes: args.yes, dry_run: args.dry_run, no_cache: args.no_cache, delete_data: args.delete_data,
+                json: args.json, yes: args.yes, dry_run: args.dry_run, no_cache: args.no_cache, delete_data: args.delete_data, follow: args.follow, rest: args.rest.clone(),
             }
             if cmd == "up" {
                 let file: str = if word.len() > 0u64 { word } else { args.file.clone() }
@@ -1326,6 +1393,10 @@ pub fn run_client(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
                 if args.inventory.len() > 0u64 { w.inventory = vessel.cli.read_text_file(args.inventory.clone())? }
             }
             if cmd == "env" && word == "secret" { w.stdin = vessel.cli.read_stdin()? }
+            if cmd == "terminal" {
+                vessel.cli.run_terminal(w, { line => vessel.cli.ask_server(l.clone(), share, line) })?
+                return 0u8
+            }
             let good: bool = vessel.client.command(w, { line => vessel.cli.ask_server(l.clone(), share, line) }, { text => let _ = vessel.cli.emit(text) })?
             return if good { 0u8 } else { 1u8 }
         }

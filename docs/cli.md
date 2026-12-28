@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -51,7 +51,7 @@
 | `logs` | Recent jobs (with outputs) for a workload | yes | observer+ |
 | `history` | Releases for a workload, newest first | yes | observer+ |
 | `login`, `logins`, `use`, `logout`, `whoami` | Servers to use [from your computer](remote.md) | no | any |
-| `ps`, `up`, `env`, `jobs`, `restart` | Short commands for the server that you logged in to | no | like the operation behind it |
+| `ps`, `up`, `env`, `jobs`, `restart`, `run`, `tasks`, `terminal` | Short commands for the server that you logged in to | no | like the operation behind it |
 | `access add`, `list`, `remove` | Let a [person](remote.md#let-yourself-in) in over SSH | yes | root on the server |
 | `principal list`, `principal remove` | Show the daemon's principals, or remove one | yes | local only |
 | `principal add` | Register a daemon principal (`uid` → role) | yes | local only |
@@ -500,6 +500,8 @@ Prints usage text (no database touched).
 | `--role ROLE` / `--uid UID` | `principal add`, `access add` (`--role` also `panel user add`) | role and local uid |
 | `--on NAME` | [short commands](remote.md) | a server other than the current one |
 | `--lines N` | `logs` | how many lines |
+| `--follow` | `logs` | goes on with new lines, on a server that you logged in to |
+| `-- WORDS...` | `run` | everything after it is the command |
 | `--yes` | `remove` | needed on a server that you logged in to |
 | `--dir DIR` | `panel` | the panel's own directory (default `.vessel/panel`) |
 | `--email ADDRESS` | `panel user add` | the person's address at Cloudflare Access |

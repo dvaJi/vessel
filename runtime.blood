@@ -15,6 +15,8 @@ pub struct AppQuery {
     pub workload: str,
     /// Only `app.logs` reads it: lines from the end, 200 when 0.
     pub lines: i64 = 0i64,
+    /// Only `app.logs` reads it: the time in front of the last line that is known, for the lines after it.
+    pub since: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -68,11 +70,26 @@ pub fn ps(project: str, environment: str, workload: str) -> vessel.exec.RunSpec 
 }
 
 /// Both output streams of a release's containers, in order.
-pub fn logs_spec(compose_path: str, service: str, lines: i64) -> vessel.exec.RunSpec {
-    vessel.exec.RunSpec {
-        argv: ["docker", "compose", "-f", compose_path.clone(), "logs", "--no-color", "--no-log-prefix", "--timestamps", "--tail", "${lines}", service.clone()],
-        timeout_ns: 15_000_000_000u64,
-    }
+pub fn logs_spec(compose_path: str, service: str, lines: i64, since: str) -> vessel.exec.RunSpec {
+    let argv: Vec<str> = ["docker", "compose", "-f", compose_path.clone(), "logs", "--no-color", "--no-log-prefix", "--timestamps", "--tail", "${lines}"]
+    if since.len() > 0u64 { argv.push("--since"); argv.push(since.clone()) }
+    argv.push(service.clone())
+    vessel.exec.RunSpec { argv, timeout_ns: 15_000_000_000u64 }
+}
+
+/// A time as Docker writes it, such as 2026-01-02T03:04:05.123456789Z.
+pub fn valid_time(s: str) -> bool {
+    if s.len() < 20u64 || s.len() > 30u64 || !s.ends_with("Z") { return false }
+    for i in 0u64..s.len() { let c: u8 = s.byte(i); if !((c >= '0' && c <= '9') || c == '-' || c == ':' || c == '.' || c == 'T' || c == 'Z') { return false } }
+    true
+}
+
+/// The lines after the one from `since`. Docker counts that one in.
+pub fn after(text: str, since: str) -> str {
+    if since.len() == 0u64 { return text.clone() }
+    let out: Vec<str> = []
+    for line in text.split("\n") { if !line.starts_with("${since} ") { out.push(line.clone()) } }
+    std.text.join(out, "\n")
 }
 
 pub fn restart_spec(ids: Vec<str>) -> vessel.exec.RunSpec {
@@ -96,6 +113,9 @@ priv fn parse_ps(text: str) -> Vec<vessel.runtime.Container> {
     }
     out
 }
+
+/// The containers of a workload; none when Docker does not say.
+pub fn containers(project: str, environment: str, workload: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> Vec<vessel.runtime.Container> { vessel.runtime.parse_ps(run(vessel.runtime.ps(project, environment, workload)).stdout.clone()) }
 
 priv fn require_placement(q: vessel.runtime.AppQuery) -> vessel.store.PlacementRow needs { sql.Db } fails { vessel.err.VError } {
     match vessel.store.get_placement(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())? {
@@ -124,6 +144,7 @@ pub fn logs(q: vessel.runtime.AppQuery, role: str, run: (vessel.exec.RunSpec) ->
     if q.lines < 0i64 || q.lines > vessel.runtime.MAX_LINES {
         fail vessel.err.VError.BadRequest { message: "lines must be 0..${vessel.runtime.MAX_LINES}" }
     }
+    if q.since.len() > 0u64 && !vessel.runtime.valid_time(q.since.clone()) { fail vessel.err.VError.BadRequest { message: "since must be a time from the log, such as 2026-01-02T03:04:05.123Z" } }
     let placement = vessel.runtime.require_placement(q.clone())?
     let rel: vessel.store.ReleaseRow = match vessel.store.get_release(placement.active_release)? {
         Option.Some(r) => r,
@@ -132,11 +153,11 @@ pub fn logs(q: vessel.runtime.AppQuery, role: str, run: (vessel.exec.RunSpec) ->
     let spec: vessel.model.WorkloadSpec = vessel.deploy.load_spec(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?
     let secrets: Vec<vessel.settings.NamedValue> = vessel.settings.unlock(vessel.settings.started_with(rel.id)?, run)?
     let lines: i64 = if q.lines == 0i64 { 200i64 } else { q.lines }
-    let res: vessel.exec.RunResult = run(vessel.runtime.logs_spec(rel.compose_path.clone(), vessel.deploy.service_of(rel.clone()), lines))
+    let res: vessel.exec.RunResult = run(vessel.runtime.logs_spec(rel.compose_path.clone(), vessel.deploy.service_of(rel.clone()), lines, q.since.clone()))
     if !res.ok {
         fail vessel.err.VError.Execution { message: if res.timed_out { "Docker did not answer in time" } else { "Docker has no logs for release ${rel.id}" } }
     }
-    let clean: str = vessel.settings.redact(vessel.deploy.redact_secrets(res.stdout.clone(), spec, q.project.clone(), q.environment.clone()), secrets)
+    let clean: str = vessel.settings.redact(vessel.deploy.redact_secrets(vessel.runtime.after(res.stdout.clone(), q.since.clone()), spec, q.project.clone(), q.environment.clone()), secrets)
     vessel.runtime.AppLogs { release: rel.id, text: vessel.runtime.tail(clean, vessel.runtime.MAX_LOG_BYTES) }
 }
 

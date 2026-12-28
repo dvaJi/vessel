@@ -118,7 +118,7 @@ pub fn encode_response(resp: vessel.rpc.Response) -> str {
     std.json.encode(resp)
 }
 
-priv fn respond(id: str, outcome: Result<str, vessel.err.VError>) -> vessel.rpc.Response {
+pub fn respond(id: str, outcome: Result<str, vessel.err.VError>) -> vessel.rpc.Response {
     match outcome {
         Result.Ok(text) => vessel.rpc.Response {
             v: 1u64,
@@ -168,7 +168,7 @@ pub fn acting(peer: vessel.rpc.Identity, req: vessel.rpc.Request) -> Result<vess
     Result.Ok(vessel.rpc.Identity { name: "panel/${req.actor}", role: req.actor_role.clone() })
 }
 
-priv fn payload<T: std.Json>(req: vessel.rpc.Request) -> T fails { vessel.err.VError } {
+pub fn payload<T: std.Json>(req: vessel.rpc.Request) -> T fails { vessel.err.VError } {
     match vessel.model.decode_json<T>(if req.payload.len() == 0u64 { "{}" } else { req.payload.clone() }) { Result.Ok(v) => v, Result.Err(e) => fail e }
 }
 
@@ -347,7 +347,12 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
         }
         let outcome: Result<str, vessel.err.VError> = try {
             match vessel.store.get_job(parsed.id)? {
-                Option.Some(j) => Result.Ok(std.json.encode(j.clone())),
+                Option.Some(j) => {
+                    let shown = j.clone()
+                    // What a task writes is the app's own output, so it is for those who may read its log.
+                    if vessel.task.owns(shown.kind.clone()) && (!vessel.policy.allowed(identity.role.clone(), "app.logs") || !vessel.policy.env_allowed(identity.role.clone(), "app.logs", shown.target.split("/").get_cloned(2u64) ?? "production")) { shown.output = "" }
+                    Result.Ok(std.json.encode(shown))
+                }
                 Option.None => Result.Err(vessel.err.VError.NotFound { what: "job ${parsed.id}" }),
             }
         } catch {
@@ -533,6 +538,15 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
         } catch {
             e => Result.Err(e),
         }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "app.run" {
+        let outcome: Result<str, vessel.err.VError> = try {
+            let prepared = vessel.task.prepare(vessel.rpc.payload<vessel.task.RunRequest>(req)?, identity.name.clone(), identity.role.clone())?
+            match prepared.work.clone() { Option.Some(work) => submit(work), Option.None => () }
+            Result.Ok(std.json.encode(prepared.job))
+        } catch { e => Result.Err(e) }
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 

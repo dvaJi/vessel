@@ -1,6 +1,6 @@
 # Daemon and RPC
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 The daemon owns the per-host control database and executes deployments. Agents and CI reach it through `vessel rpc`, a DB-free stdio bridge that forwards one request line over a Unix-domain socket. Identity comes from the socket peer's **uid**, never from the request payload.
 
@@ -41,7 +41,7 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 | Role | Ops allowed (RPC) | Environment restriction |
 |---|---|---|
 | `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets`, `build.list`, `builder.get`, `github.status`, `cloudflare.status`, `usage`, `usage.history`, `alerts.list` | — |
-| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `app.stop`, `app.start`, `db.connect`, `backup.run`, `backup.plan`, `build`, `build.log`, `build.auto` | none of these in `production` |
+| `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.run`, `terminal.open`, `app.restart`, `app.stop`, `app.start`, `db.connect`, `backup.run`, `backup.plan`, `build`, `build.log`, `build.auto` | none of these in `production` |
 | `production_ci` | those reads + `deploy`, `rollback`, `build` | no plan/apply; placements must already exist; production requires an image digest, or a build made on this server |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
 | `administrator` | everything; only this role may use `app.remove`, `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*`, `cloudflare.*` and `alerts.*` ops | — |
@@ -120,7 +120,10 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `settings.set` | `SetRequest {server, project, environment="production", workload="", build=false, secret=false, values=[{name, value}], dotenv=""}` | `ChangeResult {changed, redeploy_needed, new_key}` | deployment_agent (non-production), administrator; `dotenv` takes the text of a `.env` file; the whole request has to fit in 64 KiB |
 | `settings.unset` | `UnsetRequest {server, project, environment="production", workload="", build=false, names}` | `ChangeResult` | same as `settings.set` |
 | `app.get` | `AppQuery {server, project, environment="production", workload}` | `AppInfo {placement, spec, containers, live_error, volume}` | observer+; asks Docker now. `live_error` says why `containers` is unknown |
-| `app.logs` | `AppQuery` with `lines=200` | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
+| `app.logs` | `AppQuery` with `lines=200`; `since`: the time in front of the last known line, for the lines after it | `AppLogs {release, text}` | deployment_agent (non-production), administrator; secret values are replaced by `***` |
+| `app.run` | `RunRequest {server, project, environment="production", workload, task="", command=[]}`: a [task](tasks.md) or a command | `JobRow` of kind `task` | same as `app.logs`. `job.get` leaves out the output of such a job for everybody else |
+| `terminal.open` | `OpenRequest {server, project, environment="production", workload, rows=30, cols=100, plain=false}` | `{id, output}` | same as `app.logs`; 10 at once per server |
+| `terminal.type` | `{id, input="", rows=0, cols=0, close=false}`; `input` and `output` are Base64 | `{output, ended}`: what was written since the last request | who opened it. Ask at least once a minute, or it is closed |
 | `app.restart` | `RestartRequest {server, project, environment="production", workload, idempotency_key=""}` | `JobRow` | same as `app.logs`; a job like `deploy` |
 | `app.stop`, `app.start` | `AppRequest {server, project, environment="production", workload}` | `JobRow` | same as `app.logs`; a job like `deploy`. `conflict` while the app has another job |
 | `app.remove` | `RemoveRequest {server, project, environment="production", workload, delete_data=false}` | `JobRow` | administrator; DNS records go before the answer, the rest in the job. Call it again if the job failed. Not for previews |

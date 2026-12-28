@@ -13,6 +13,7 @@ const DOC_SUMMARIES: Record<string, string> = {
   domains: "One Cloudflare token per server: Vessel makes and runs the tunnel, its rules and the DNS records.",
   monitoring: "Processor, memory and disk of the server and its apps, and alerts to Discord, Slack, Telegram, ntfy or a webhook.",
   remote: "Log in to a server over SSH and use short commands from your own computer; let people in with a key and a role.",
+  tasks: "Scheduled tasks, a command before each deploy, one-off commands, live logs and a shell in the container of an app.",
   previews: "An address for every open pull request, set up with the proxy and a wildcard rule, own variables, approval of forks, clean-up.",
   builds: "Connect GitHub as an App or with a token, build with a Dockerfile or Railpack, build every commit, secrets for builds, limits.",
   "daemon-rpc": "Daemon socket lifecycle, peer-uid identity, role matrix, NDJSON protocol and every RPC op.",

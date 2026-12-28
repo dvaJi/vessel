@@ -92,7 +92,7 @@ struct Page { before_id: i64 = 0i64 }
 @derive(std.Json)
 struct Events { events: Vec<vessel.panel.store.EventRow> }
 
-priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.restart app.stop app.start app.remove audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore build build.list build.log build.auto builder.get builder.set github.status github.app github.token github.disconnect github.repos github.branches usage usage.history alerts.list alerts.set alerts.remove alerts.test cloudflare.status cloudflare.connect cloudflare.disconnect preview.list preview.approve preview.remove "
+priv const OPS: str = " whoami status servers.list placements.list jobs.list routes.list job.get logs history deploy rollback apply settings.list settings.set settings.unset app.get app.logs app.run terminal.open terminal.type app.restart app.stop app.start app.remove audit.list db.list db.connect backup.list backup.targets backup.target.set backup.target.remove backup.plan backup.run restore build build.list build.log build.auto builder.get builder.set github.status github.app github.token github.disconnect github.repos github.branches usage usage.history alerts.list alerts.set alerts.remove alerts.test cloudflare.status cloudflare.connect cloudflare.disconnect preview.list preview.approve preview.remove "
 
 /// The host part of the public address, or "".
 pub fn public_host(cfg: vessel.panel.Config) -> str { cfg.public_url.replace("https://", "") }
@@ -255,7 +255,7 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
     if action == "call" {
         let c = vessel.panel.decoded<Call>(body)?
         if c.op.contains(" ") || !OPS.contains(" ${c.op} ") { fail vessel.err.VError.BadRequest { message: "the panel does not pass on '${c.op}'" } }
-        if c.op == "deploy" || c.op == "rollback" || c.op == "app.restart" || c.op == "app.stop" || c.op == "app.start" || c.op == "build" || c.op == "build.auto" {
+        if c.op == "deploy" || c.op == "rollback" || c.op == "app.restart" || c.op == "app.run" || c.op == "terminal.open" || c.op == "app.stop" || c.op == "app.start" || c.op == "build" || c.op == "build.auto" {
             let scope = vessel.panel.decoded<Scope>(c.payload.clone())?
             if scope.environment == "production" && !(c.op == "rollback" && scope.dry_run) && !(c.op == "build.auto" && !scope.auto) && (scope.workload.len() == 0u64 || c.confirm != scope.workload) {
                 fail vessel.err.VError.BadRequest { message: "this changes production: type the name of the app to confirm" }

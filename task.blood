@@ -1,0 +1,253 @@
+// vessel.task - commands in a container of their own: on a schedule, before a deploy, or because somebody asked.
+//
+// Each runs in a new container of a release, with its image, variables, secrets, volume and network, and without
+// its address. The app itself goes on undisturbed. Docker removes the container when the command ends.
+namespace vessel.task;
+
+pub const JOB: str = "task"
+/// Who runs a task on its schedule, in jobs and events.
+pub const CLOCK: str = "schedule"
+/// Longest that a task or a command may run, in seconds.
+pub const MAX_TIMEOUT: u64 = 86400u64
+pub const DEFAULT_TIMEOUT: u64 = 3600u64
+const RELEASE_TIMEOUT_S: u64 = 900u64
+const SHORT_NS: u64 = 30_000_000_000u64
+const MINUTE_NS: i64 = 60_000_000_000i64
+/// Runs of one task that are kept in the list of jobs.
+const KEEP: i64 = 20i64
+/// The minute up to which schedules were looked at.
+const LOOKED: str = "tasks.looked"
+const LABEL: str = "vessel.task"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RunRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    /// A task of the app, or "" with `command`.
+    pub task: str = "",
+    pub command: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct Detail { name: str, command: Vec<str>, timeout: u64 }
+
+pub fn owns(kind: str) -> bool { kind == JOB }
+
+// ---- schedules
+
+priv fn number(s: str, low: i64, high: i64) -> i64 {
+    if s.len() == 0u64 || s.len() > 2u64 { return -1i64 }
+    let n: i64 = try { std.num.parse_i64(s.clone())? } catch { _ => return -1i64 }
+    if n < low || n > high { -1i64 } else { n }
+}
+
+/// The values that a field of a schedule names, or none when it is wrong.
+pub fn field(s: str, low: i64, high: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in s.split(",") {
+        let halves: Vec<str> = part.split("/")
+        if halves.len() > 2u64 { return [] }
+        let step: i64 = if halves.len() == 2u64 { vessel.task.number(halves[1].clone(), 1i64, 59i64) } else { 1i64 }
+        if step < 0i64 { return [] }
+        let from: i64 = low
+        let to: i64 = high
+        if halves[0] != "*" {
+            let ends: Vec<str> = halves[0].split("-")
+            if ends.len() > 2u64 { return [] }
+            from = vessel.task.number(ends[0].clone(), low, high)
+            // 5/10 alone goes up to the end, as in every cron.
+            to = if ends.len() == 2u64 { vessel.task.number(ends[1].clone(), low, high) } else if halves.len() == 2u64 { high } else { from }
+            if from < 0i64 || to < from { return [] }
+        }
+        while from <= to { if !out.contains(from) { out.push(from) }; from = from + step }
+    }
+    out
+}
+
+pub fn valid_schedule(s: str) -> bool {
+    let f: Vec<str> = s.split(" ")
+    f.len() == 5u64 && vessel.task.field(f[0].clone(), 0i64, 59i64).len() > 0u64 && vessel.task.field(f[1].clone(), 0i64, 23i64).len() > 0u64
+        && vessel.task.field(f[2].clone(), 1i64, 31i64).len() > 0u64 && vessel.task.field(f[3].clone(), 1i64, 12i64).len() > 0u64 && vessel.task.field(f[4].clone(), 0i64, 7i64).len() > 0u64
+}
+
+/// Month and day of a day that is counted from 1970-01-01.
+priv fn date(days: i64) -> (i64, i64) {
+    // Years that begin in March, so that the leap day is the last one (H. Hinnant, civil_from_days).
+    let z: i64 = days + 719_468i64
+    let of_era: i64 = z % 146_097i64
+    let year: i64 = (of_era - of_era / 1460i64 + of_era / 36_524i64 - of_era / 146_096i64) / 365i64
+    let of_year: i64 = of_era - (365i64 * year + year / 4i64 - year / 100i64)
+    let m: i64 = (5i64 * of_year + 2i64) / 153i64
+    (if m < 10i64 { m + 3i64 } else { m - 9i64 }, of_year - (153i64 * m + 2i64) / 5i64 + 1i64)
+}
+
+/// Whether a schedule names a minute, counted from 1970 in UTC.
+pub fn names(s: str, minute: i64) -> bool {
+    let f: Vec<str> = s.split(" ")
+    if f.len() != 5u64 { return false }
+    if !vessel.task.field(f[0].clone(), 0i64, 59i64).contains(minute % 60i64) || !vessel.task.field(f[1].clone(), 0i64, 23i64).contains(minute / 60i64 % 24i64) { return false }
+    let days: i64 = minute / 1440i64
+    let (month, day) = vessel.task.date(days)
+    if !vessel.task.field(f[3].clone(), 1i64, 12i64).contains(month) { return false }
+    // Day 0 was a Thursday; Sunday is 0 and 7.
+    let of_week: i64 = (days + 4i64) % 7i64
+    let week: Vec<i64> = vessel.task.field(f[4].clone(), 0i64, 7i64)
+    let by_week: bool = week.contains(of_week) || (of_week == 0i64 && week.contains(7i64))
+    let by_day: bool = vessel.task.field(f[2].clone(), 1i64, 31i64).contains(day)
+    // As in every cron: with both given, one of them is enough.
+    if !f[2].starts_with("*") && !f[4].starts_with("*") { by_day || by_week } else { by_day && by_week }
+}
+
+/// What is wrong with the commands of a workload.
+pub fn issues(w: vessel.model.WorkloadSpec) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.release_command.len() > 0u64 && w.release_command[0].len() == 0u64 { out.push("release_command begins with an empty word") }
+    if w.tasks.len() > 20u64 { out.push("has more than 20 tasks") }
+    let seen: Vec<str> = []
+    for t in w.tasks {
+        if !vessel.model.valid_name(t.name.clone()) { out.push("task name '${t.name}' is invalid") }
+        if seen.contains(t.name.clone()) { out.push("has two tasks '${t.name}'") }
+        seen.push(t.name.clone())
+        if !vessel.task.valid_schedule(t.schedule.clone()) { out.push("task '${t.name}' needs a schedule of five fields, such as '0 3 * * *' for 3:00 UTC") }
+        if t.command.len() == 0u64 || t.command[0].len() == 0u64 { out.push("task '${t.name}' needs a command") }
+        if t.timeout > MAX_TIMEOUT { out.push("task '${t.name}' timeout must be at most ${MAX_TIMEOUT} seconds") }
+    }
+    out
+}
+
+// ---- running
+
+priv fn container(project: str, environment: str, workload: str, job: i64) -> str { "vessel-task-${project}-${environment}-${workload}-${job}" }
+
+/// The container's name says which job it belongs to; the label finds all of an app. It must not carry the label
+/// of the app itself, or it would count as one of its containers.
+pub fn run_spec(rel: vessel.store.ReleaseRow, job: i64, command: Vec<str>, env: Vec<str>, timeout_s: u64) -> vessel.exec.RunSpec {
+    let argv: Vec<str> = [
+        "docker", "compose", "--progress", "quiet", "-f", rel.compose_path.clone(), "run", "--rm", "--no-deps", "-T", "--name", vessel.task.container(rel.project.clone(), rel.environment.clone(), rel.workload.clone(), job),
+        "-l", "vessel.workload=", "-l", "${LABEL}=${rel.server}/${rel.project}/${rel.environment}/${rel.workload}", vessel.deploy.service_of(rel.clone()),
+    ]
+    for c in command { argv.push(c.clone()) }
+    vessel.exec.RunSpec { argv, env: env.clone(), timeout_ns: timeout_s * 1_000_000_000u64 }
+}
+
+/// Runs a command in a container of a release. Returns its output, cleaned of secrets, and why it failed, or "".
+priv fn run_in(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, secrets: Vec<vessel.settings.NamedValue>, job: i64, command: Vec<str>, timeout_s: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { std.sys.Fs } {
+    let res = run(vessel.task.run_spec(rel.clone(), job, command, vessel.settings.entries(secrets.clone()), timeout_s))
+    // Ending the client does not end the container.
+    if !res.ok { let _ = run(vessel.exec.RunSpec { argv: ["docker", "rm", "-f", vessel.task.container(rel.project.clone(), rel.environment.clone(), rel.workload.clone(), job)], timeout_ns: SHORT_NS }) }
+    let both: str = "${res.stdout}${if res.stdout.len() > 0u64 && !res.stdout.ends_with("\n") { "\n" } else { "" }}${res.stderr}"
+    let clean: str = vessel.settings.redact(vessel.deploy.redact_secrets(both, spec, rel.project.clone(), rel.environment.clone()), secrets)
+    let why: str = if res.ok { "" } else if res.timed_out { "it was not done after ${timeout_s} seconds" } else if res.error.len() > 0u64 { res.error.clone() } else { "exit code ${res.exit_code}" }
+    (vessel.runtime.tail(clean, 32768u64), why)
+}
+
+/// The release command of a new release, while the old one still serves. Returns a line for the log and why the
+/// deploy must not go on, or "".
+pub fn before_release(rel: vessel.store.ReleaseRow, spec: vessel.model.WorkloadSpec, job: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> (str, str) needs { sql.Db, std.sys.Fs } fails { vessel.err.VError } {
+    let secrets = vessel.settings.unlock(vessel.settings.needed_now(rel.clone())?, run)?
+    let (text, why) = vessel.task.run_in(rel, spec.clone(), secrets, job, spec.release_command.clone(), RELEASE_TIMEOUT_S, run)
+    ("release command: ${if why.len() == 0u64 { "ok" } else { why.clone() }}\n${text}${if text.len() > 0u64 && !text.ends_with("\n") { "\n" } else { "" }}", why)
+}
+
+priv fn queued(p: vessel.store.PlacementRow, d: Detail, principal: str, role: str) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns()
+    let target: str = vessel.deploy.job_target(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())
+    let id: i64 = vessel.store.insert_job(principal.clone(), role.clone(), JOB.clone(), target.clone(), "", "", "task|${target}|${d.name}", now)?
+    vessel.store.set_job_progress(id, "queued", if d.name.len() > 0u64 { d.name.clone() } else { "command" }, std.json.encode(vessel.deploy.JobResult {}), "", now)?
+    let work = vessel.deploy.JobWork {
+        job_id: id, kind: JOB.clone(), server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(),
+        release: p.active_release, image: "", principal: principal.clone(), role: role.clone(), detail: std.json.encode(d),
+    }
+    vessel.deploy.Prepared { job: vessel.deploy.require_job(id)?, work: Option.Some(work) }
+}
+
+priv fn find_task(w: vessel.model.WorkloadSpec, name: str) -> Option<vessel.model.TaskSpec> {
+    for t in w.tasks { if t.name == name { return Option.Some(t.clone()) } }
+    Option.None
+}
+
+/// Records a `queued` task that somebody asked for, or a command of their own.
+pub fn prepare(q: vessel.task.RunRequest, principal: str, role: str) -> vessel.deploy.Prepared needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), "app.run") || !vessel.policy.env_allowed(role.clone(), "app.run", q.environment.clone()) {
+        fail vessel.err.VError.Forbidden { message: "role '${role}' cannot run commands in '${q.environment}'" }
+    }
+    let p: vessel.store.PlacementRow = match vessel.store.get_placement(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())? {
+        Option.Some(p) => p,
+        Option.None => fail vessel.err.VError.NotFound { what: "app '${q.workload}' in '${q.server}/${q.project}/${q.environment}'" },
+    }
+    vessel.lifecycle.require_staying(p.clone())?
+    if p.active_release == 0i64 { fail vessel.err.VError.Conflict { message: "'${q.workload}' has no active release; deploy it first" } }
+    if (q.task.len() > 0u64) == (q.command.len() > 0u64) { fail vessel.err.VError.BadRequest { message: "give the name of a task or a command" } }
+    let d = Detail { name: "", command: q.command.clone(), timeout: DEFAULT_TIMEOUT }
+    if q.task.len() > 0u64 {
+        let spec = vessel.deploy.load_spec(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())?
+        match vessel.task.find_task(spec, q.task.clone()) {
+            Option.Some(t) => { d = vessel.task.detail_of(t.clone()) }
+            Option.None => fail vessel.err.VError.NotFound { what: "task '${q.task}' of '${q.workload}'" },
+        }
+    }
+    let made = vessel.task.queued(p, d, principal.clone(), role.clone())?
+    // Which command it was, stays in the audit log only by its first word: the rest may hold a secret.
+    vessel.store.insert_event(vessel.store.now_ns(), principal, role, "task", made.job.target.clone(), "ok", if q.task.len() > 0u64 { "task ${q.task}" } else { "command ${vessel.deploy.clip(q.command[0].clone(), 80u64)}" })?
+    made
+}
+
+priv fn detail_of(t: vessel.model.TaskSpec) -> Detail { Detail { name: t.name.clone(), command: t.command.clone(), timeout: if t.timeout > 0u64 { t.timeout } else { DEFAULT_TIMEOUT } } }
+
+/// Starts the tasks whose minute has come. What was missed while the daemon was away, a day at most, runs once.
+/// A task that still runs is not started a second time.
+pub fn tick(submit: (vessel.deploy.JobWork) -> ()) needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let now: i64 = vessel.store.now_ns() / MINUTE_NS
+    let text: str = vessel.store.get_meta(LOOKED.clone())?
+    let last: i64 = if text.len() == 0u64 { now } else { try { std.num.parse_i64(text)? } catch { _ => now } }
+    if last == now && text.len() > 0u64 { return }
+    // First, so that a task that makes this fail is not started over and over.
+    vessel.store.set_meta(LOOKED.clone(), "${now}")?
+    if now - last > 1440i64 { last = now - 1440i64 }
+    for p in vessel.store.list_placements("")? {
+        if p.active_release == 0i64 || p.status == vessel.lifecycle.STOPPED || p.status == vessel.lifecycle.REMOVING { continue }
+        let spec: vessel.model.WorkloadSpec = try { vessel.deploy.load_spec(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())? } catch { _ => continue }
+        for t in spec.tasks {
+            let due: bool = false
+            let m: i64 = last + 1i64
+            while m <= now && !due { due = vessel.task.names(t.schedule.clone(), m); m = m + 1i64 }
+            if !due { continue }
+            let place: str = "task|${vessel.deploy.job_target(p.server.clone(), p.project.clone(), p.environment.clone(), p.workload.clone())}|${t.name}"
+            if vessel.store.runs_now(place.clone())? { continue }
+            match vessel.task.queued(p.clone(), vessel.task.detail_of(t.clone()), CLOCK.clone(), "administrator")?.work { Option.Some(w) => submit(w.clone()), Option.None => () }
+            vessel.store.keep_newest(place, CLOCK.clone(), KEEP)?
+        }
+    }
+}
+
+pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    let d: Detail = match vessel.model.decode_json<Detail>(work.detail.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+    let stage: str = if d.name.len() > 0u64 { d.name.clone() } else { "command" }
+    let outcome: Result<(str, str), vessel.err.VError> = try {
+        // What is active now: a deploy may have come before it in the meantime.
+        let p: vessel.store.PlacementRow = match vessel.store.get_placement(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())? { Option.Some(p) => p, Option.None => fail vessel.err.VError.NotFound { what: "app '${work.workload}'" } }
+        let rel: vessel.store.ReleaseRow = match vessel.store.get_release(p.active_release)? { Option.Some(r) => r, Option.None => fail vessel.err.VError.NotFound { what: "an active release of '${work.workload}'" } }
+        vessel.store.set_job_progress(work.job_id, "running", stage.clone(), std.json.encode(vessel.deploy.JobResult { image: rel.image.clone() }), "", vessel.store.now_ns())?
+        let spec = vessel.deploy.load_spec(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone())?
+        let secrets = vessel.settings.unlock(vessel.settings.started_with(rel.id)?, run)?
+        Result.Ok(vessel.task.run_in(rel, spec, secrets, work.job_id, d.command.clone(), d.timeout, run))
+    } catch { e => Result.Err(e) }
+    let (text, why): (str, str) = match outcome { Result.Ok(o) => o, Result.Err(e) => ("", vessel.err.detail(e.clone()).message.clone()) }
+    let out: str = if why.len() == 0u64 { text } else { "${text}${if text.len() > 0u64 && !text.ends_with("\n") { "\n" } else { "" }}failed: ${why}\n" }
+    vessel.store.set_job_progress(work.job_id, if why.len() == 0u64 { "done" } else { "failed" }, stage, std.json.encode(vessel.deploy.JobResult { error: why }), out, vessel.store.now_ns())?
+}
+
+/// Removes the container of a job that the end of the daemon interrupted.
+pub fn drop_left(target: str, job: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) {
+    let p: Vec<str> = target.split("/")
+    if p.len() == 4u64 { let _ = run(vessel.exec.RunSpec { argv: ["docker", "rm", "-f", vessel.task.container(p[1].clone(), p[2].clone(), p[3].clone(), job)], timeout_ns: SHORT_NS }) }
+}
+
+/// Ends the commands of an app that is removed; they hold its volume and network.
+pub fn end_all(place: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) {
+    let ps = run(vessel.exec.RunSpec { argv: ["docker", "ps", "-aq", "--filter", "label=${LABEL}=${place}"], timeout_ns: SHORT_NS })
+    if !ps.ok { return }
+    for id in ps.stdout.split("\n") { if id.trim().len() > 0u64 { let _ = run(vessel.exec.RunSpec { argv: ["docker", "rm", "-f", id.trim().clone()], timeout_ns: SHORT_NS }) } }
+}

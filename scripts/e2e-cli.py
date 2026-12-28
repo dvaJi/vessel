@@ -5,7 +5,7 @@
 
 Needs root on a machine without Vessel, Docker with Compose, age, sshd and ssh. Leaves the machine as it was.
 """
-import atexit, json, os, pwd, shutil, subprocess, sys, tempfile, time
+import atexit, json, os, pty, pwd, select, shutil, subprocess, sys, tempfile, time
 
 BIN = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else "dist/vessel")
 EXE, HOME, RUN = "/usr/local/bin/vessel", "/var/lib/vessel", "/run/vessel"
@@ -47,6 +47,35 @@ def values():
     return json.loads(must("docker", "inspect", "-f", "{{json .Config.Env}}", *box)) if len(box) == 1 else [f"{len(box)} containers"]
 
 
+def newest(kind, by):
+    return str([j for j in json.loads(cli("jobs", "--json"))["jobs"] if j["kind"] == kind and j["principal"] == by][0]["id"])
+
+
+def box2():
+    return must("docker", "ps", "-q", "--filter", "label=vessel.workload=box", "--filter", "label=vessel.project=e2ecli").strip()
+
+
+def typed(lines, until, seconds=20):
+    """`vessel terminal box` in a real terminal: types `lines` and returns what appears up to `until`."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(TMP)
+        os.execve(EXE, [EXE, "terminal", "box"], {"PATH": f"{TMP}/bin:/usr/bin:/bin", "HOME": f"{TMP}/ann", "TERM": "xterm"})
+    out, end, sent = b"", time.time() + seconds, False
+    while time.time() < end and until not in out:
+        if select.select([fd], [], [], 0.2)[0]:
+            try:
+                out += os.read(fd, 65536)
+            except OSError:
+                break
+        if not sent and (b"# " in out or b"$ " in out):
+            sent = True
+            os.write(fd, lines)
+    os.close(fd)
+    os.waitpid(pid, 0)
+    return out.decode(errors="replace")
+
+
 def clean():
     for p in (daemon, sshd):
         if p:
@@ -59,6 +88,10 @@ def clean():
     ids = run("docker", "ps", "-aq", "--filter", "label=vessel.project=e2ecli").stdout.split()
     if ids:
         run("docker", "rm", "-f", *ids)
+    left = run("docker", "ps", "-aq", "--filter", "label=vessel.task").stdout.split()
+    if left:
+        run("docker", "rm", "-f", *left)
+    run("docker", "volume", "rm", "vessel-e2ecli-staging-data")
     run("docker", "network", "rm", "vessel-e2ecli-staging")
     run("userdel", "vessel")
     for d in (HOME, RUN, TMP):
@@ -161,6 +194,57 @@ def main():
     check("removing asks first", "--yes" in cli("remove", "web", want=2))
     cli("remove", "web", "--yes", "--delete-data")
     check("removed", "no apps yet" in cli("ps") and not must("docker", "ps", "-aq", "--filter", "label=vessel.project=e2ecli"))
+    # An app with a shell, a command before each deploy, and a task.
+    job = {"name": "box", "image": "busybox:1.37", "command": ["sh", "-c", "while true; do echo tick; sleep 1; done"], "volume": "data", "mount_path": "/data",
+           "release_command": ["sh", "-c", "echo migrated $COLOR; echo done >> /data/migrations"],
+           "tasks": [{"name": "beat", "schedule": "* * * * *", "command": ["sh", "-c", "echo beat $TOKEN >> /data/beats; echo $TOKEN"]}]}
+    put = lambda: json.dump({"project": "e2ecli", "environment": "staging", "destination": "box", "workloads": [job]}, open(f"{TMP}/box.json", "w"))
+    job["tasks"][0]["schedule"] = "61 * * * *"
+    put()
+    check("a wrong schedule is refused", "five fields" in cli("up", "box.json", want=2))
+    job["tasks"][0]["schedule"] = "* * * * *"
+    put()
+    out = cli("up", "box.json")
+    began = time.time()
+    last = newest("deploy", "ann")
+    check("the release command runs before the app starts", "release command: ok\nmigrated" in cli("jobs", last) and "box: done" in out, cli("jobs", last))
+    cli("env", "set", "box", "COLOR=blue")
+    cli("env", "secret", "box", "TOKEN", stdin="hidden-too")
+    job["release_command"] = ["sh", "-c", "echo broken; exit 7"]
+    put()
+    box = must("docker", "ps", "-q", "--filter", "label=vessel.workload=box")
+    out = cli("up", "box.json", want=1)
+    check("a release command that fails stops the deploy, and the old release stays", "exit code 7" in out and "broken" in out and must("docker", "ps", "-q", "--filter", "label=vessel.workload=box") == box, out)
+    job["release_command"] = []
+    put()
+    cli("up", "box.json")
+    out = cli("run", "box", "--", "sh", "-c", "echo $COLOR; cat /data/migrations; echo $TOKEN; echo --flag")
+    check("run gives a command the variables and the volume, and hides secrets", out.split() == ["blue", "done", "***", "--flag"], out)
+    out = cli("run", "box", "--", "sh", "-c", "exit 3", want=1)
+    check("run ends with 1 when the command failed", "exit code 3" in out, out)
+    check("a viewer runs nothing, and sees no output of tasks", json.loads(cli("run", "box", "beat", want=2, who="bob"))["error"]["code"] == "forbidden")
+    cli("run", "box", "beat")
+    last = newest("task", "ann")
+    check("a viewer sees that a task ran, not what it wrote", "***" in cli("jobs", last) and "***" not in cli("jobs", last, who="bob"))
+    check("tasks are listed", "beat" in cli("tasks", "box"))
+    p = subprocess.Popen([EXE, "logs", "box", "--lines", "1", "--follow"], stdout=subprocess.PIPE, text=True, env={"PATH": f"{TMP}/bin:/usr/bin:/bin", "HOME": f"{TMP}/ann"})
+    time.sleep(6)
+    p.kill()
+    lines = p.stdout.read().split("\n")[:-1]
+    check("logs --follow shows each new line once", 4 <= len(lines) == len(set(lines)) and all(l.endswith(" tick") for l in lines), lines)
+    out = typed(b"echo $((6*7)); stty size; exit\n", b"42\r\n24 80")
+    check("a terminal in the container", "42" in out, repr(out))
+    typed(b"sleep 1234 # left\n", b"# left", 5)
+    check("its shell is there while it is open", "sleep 1234" in must("docker", "exec", box2(), "ps"))
+    time.sleep(62)
+    cli("whoami")
+    time.sleep(3)
+    check("a terminal that nobody uses any more is closed", "sleep 1234" not in must("docker", "exec", box2(), "ps"), must("docker", "exec", box2(), "ps"))
+    mine = [j for j in json.loads(cli("jobs", "--json"))["jobs"] if j["kind"] == "task" and j["principal"] == "schedule"]
+    check("the task runs every minute", 1 <= len(mine) <= (time.time() - began) // 60 + 1 and all(j["state"] == "done" for j in mine[1:]), mine)
+    check("commands leave no container behind", not must("docker", "ps", "-aq", "--filter", "label=vessel.task", "--filter", "status=exited"))
+    cli("remove", "box", "--yes", "--delete-data")
+
     must(EXE, "access", "remove", "bob")
     out = cli("ps", want=2, who="bob")
     left = [p["name"] for p in json.loads(must("setpriv", "--reuid", "vessel", "--regid", "vessel", "--clear-groups", EXE, "--db", DB, "principal", "list"))]

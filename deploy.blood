@@ -696,7 +696,7 @@ priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -
     let previous: i64 = match vessel.deploy.serving(next.clone())? { Option.Some(o) => o.id, Option.None => 0i64 }
     vessel.store.set_release_prev(next.id, previous)?
     let pending: str = std.json.encode(vessel.deploy.JobResult { release: next.id, image: work.image.clone(), error: "" })
-    vessel.store.set_job_progress(work.job_id, "running", "pull", pending, "", vessel.store.now_ns())?
+    vessel.store.set_job_progress(work.job_id, "running", "pull", pending.clone(), "", vessel.store.now_ns())?
     let log: str = ""
     let why: str = ""
     if vessel.build.is_local(next.image.clone()) {
@@ -707,11 +707,19 @@ priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -
         log = "pull: ${vessel.deploy.step_line(pull_res.clone())}\n"
         if !pull_res.ok { why = vessel.deploy.step_error(pull_res) }
     }
+    let at: str = "pull"
+    if why.len() == 0u64 && spec.release_command.len() > 0u64 {
+        at = "release command"
+        vessel.store.set_job_progress(work.job_id, "running", at.clone(), pending.clone(), log.clone(), vessel.store.now_ns())?
+        let (line, problem) = vessel.task.before_release(next.clone(), spec.clone(), work.job_id, run)?
+        log = "${log}${line}"
+        why = problem
+    }
     let done: vessel.deploy.Rollout = if why.len() == 0u64 {
         vessel.deploy.roll_out(work.clone(), next.clone(), spec.clone(), "up", log, run)?
     } else {
         // Nothing was started or stopped yet, so there is nothing to put back.
-        vessel.deploy.Rollout { stage: "pull", message: why.clone(), log: "${log}failed at pull: ${why}\n" }
+        vessel.deploy.Rollout { stage: at.clone(), message: why.clone(), log: "${log}failed at ${at}: ${why}\n" }
     }
     if done.stage.len() > 0u64 { vessel.store.set_release_state(next.id, "failed")? }
     vessel.deploy.finish(work, spec, done)?
@@ -854,6 +862,10 @@ pub fn execute(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -> vessel
     }
     if vessel.lifecycle.owns(work.kind.clone()) {
         vessel.lifecycle.execute(work, run)?
+        return
+    }
+    if vessel.task.owns(work.kind.clone()) {
+        vessel.task.execute(work, run)?
         return
     }
     if work.kind == vessel.preview.REMOVE {
@@ -1003,6 +1015,7 @@ pub fn recover_interrupted(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) 
             vessel.build.recover(job)?
             continue
         }
+        if vessel.task.owns(job.kind.clone()) || (job.kind == "deploy" && job.stage == "release command") { vessel.task.drop_left(job.target.clone(), job.id, run) }
         let known: vessel.deploy.JobResult = match vessel.model.decode_json<vessel.deploy.JobResult>(job.result.clone()) {
             Result.Ok(v) => v,
             Result.Err(_) => vessel.deploy.JobResult {},

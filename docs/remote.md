@@ -1,6 +1,6 @@
 # From your computer
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Log in to a server once, then deploy, look at logs and change variables from your own computer with short commands. It goes over SSH: there is no port to open and no password to make up.
 
@@ -45,7 +45,9 @@ vessel ps
 | `vessel deploy web IMAGE` | deploys an image. Without one, the image that runs now, for example to bring new variables |
 | `vessel build web` | [builds](builds.md) it from its repository and deploys it. `--commit`, `--no-cache` |
 | `vessel rollback web` | back to the release before. `vessel rollback web 12` for a certain one from `vessel history web` |
-| `vessel logs web` | the last lines that it wrote. `--lines 500` for more |
+| `vessel logs web` | the last lines that it wrote. `--lines 500` for more, `--follow` to [go on](tasks.md#follow-the-log) |
+| `vessel run web -- npm run seed` | runs a [command or a task](tasks.md#by-hand) of the app. `vessel tasks web` lists its tasks |
+| `vessel terminal web` | a [shell](tasks.md#open-a-terminal) in its container |
 | `vessel restart web`, `stop`, `start` | |
 | `vessel env web` | its variables, and the names of its secrets |
 | `vessel env set web COLOR=red SIZE=2` | changes variables. `vessel env unset web COLOR` removes one |
