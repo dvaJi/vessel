@@ -1,6 +1,6 @@
 # Panel
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Compose files](compose.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel panel run` serves a web page where people sign in and look after the apps of one or more servers. It is optional. The command line and agents work the same with or without it.
 
@@ -8,7 +8,7 @@
 
 | Page | What you do there |
 |---|---|
-| Apps | see every app of every server, start a new one from an image, a [GitHub repository](builds.md) or a [template](apps.md) |
+| Apps | see every app of every server, start a new one from an image, a [GitHub repository](builds.md), a [Compose file](compose.md) or a [template](apps.md) |
 | An app | build, deploy, roll back, stop, start, restart, change variables and secrets, read its output, [change its address, ports, volume or repository](#change-an-app), [remove it](#stop-and-remove) |
 | An app's previews | set up [previews](previews.md) of pull requests, allow a commit of a fork, remove one, change their variables and secrets |
 | Databases | create a database, connect an app to it, set up a bucket, back up, schedule and [restore](databases.md), also apps that use SQLite. A database has the page of an app, so it is stopped and removed there |

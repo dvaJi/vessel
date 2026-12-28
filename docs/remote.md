@@ -1,6 +1,6 @@
 # From your computer
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Compose files](compose.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Log in to a server once, then deploy, look at logs and change variables from your own computer with short commands. It goes over SSH: there is no port to open and no password to make up.
 
@@ -41,7 +41,7 @@ vessel ps
 | Command | What it does |
 |---|---|
 | `vessel ps` | your apps, how the last deploy ended, what they use, and their addresses |
-| `vessel up shop.json` | does what a [manifest](manifest.md) says: plans, applies, and deploys what changed. `--dry-run` only shows the plan |
+| `vessel up shop.json` | does what a [manifest](manifest.md) says: plans, applies, and deploys what changed. `--dry-run` only shows the plan. Takes a [Compose file](compose.md) as well |
 | `vessel deploy web IMAGE` | deploys an image. Without one, the image that runs now, for example to bring new variables |
 | `vessel build web` | [builds](builds.md) it from its repository and deploys it. `--commit`, `--no-cache` |
 | `vessel rollback web` | back to the release before. `vessel rollback web 12` for a certain one from `vessel history web` |

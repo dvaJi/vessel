@@ -5,12 +5,33 @@
 
 Needs root on a machine without Vessel, Docker with Compose, age, sshd and ssh. Leaves the machine as it was.
 """
-import atexit, json, os, pty, pwd, select, shutil, subprocess, sys, tempfile, time
+import atexit, json, os, pty, pwd, secrets, select, shutil, subprocess, sys, tempfile, time
 
 BIN = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else "dist/vessel")
 EXE, HOME, RUN = "/usr/local/bin/vessel", "/var/lib/vessel", "/run/vessel"
 DB, SOCK, PORT = f"{HOME}/vessel.db", f"{RUN}/daemon.sock", 2223
 IMAGE = "traefik/whoami:v1.11.0"
+REGISTRY, REGISTRY_IMAGE, DB_IMAGE = "localhost:5055", "registry:2.8.3", "postgres:17.5-alpine"
+COMPOSE = """
+name: e2ecli
+services:
+  web:
+    image: ${REGISTRY}/shop/web:${TAG:-1}
+    ports: ["18099:80"]
+  client:
+    image: postgres:17.5-alpine
+    command: sh -c 'until psql "$$DATABASE_URL" -tc "select 6*7"; do sleep 1; done; exec sleep 9999'
+    environment:
+      DATABASE_URL: postgres://shop:${DB_PASSWORD}@db:5432/shop
+    depends_on: {db: {condition: service_healthy}}
+  db:
+    image: postgres:17.5-alpine
+    environment:
+      - POSTGRES_USER=shop
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+    volumes: ["pg:/var/lib/postgresql/data"]
+volumes: {pg: }
+"""
 TMP = tempfile.mkdtemp(prefix="vessel-cli.")
 CFG = f"{TMP}/ann/.config/vessel/logins.json"
 daemon = sshd = None
@@ -85,19 +106,78 @@ def clean():
         run(EXE, "access", "remove", n)
         run("userdel", f"vessel-u-{n}")
         shutil.rmtree(f"/var/lib/vessel-u-{n}", ignore_errors=True)
+    run("docker", "rm", "-fv", "e2ecli-registry")
+    run("docker", "image", "rm", f"{REGISTRY}/shop/web:1")
     ids = run("docker", "ps", "-aq", "--filter", "label=vessel.project=e2ecli").stdout.split()
     if ids:
         run("docker", "rm", "-f", *ids)
     left = run("docker", "ps", "-aq", "--filter", "label=vessel.task").stdout.split()
     if left:
         run("docker", "rm", "-f", *left)
-    run("docker", "volume", "rm", "vessel-e2ecli-staging-data")
+    run("docker", "volume", "rm", "vessel-e2ecli-staging-data", "vessel-e2ecli-staging-pg")
     run("docker", "network", "rm", "vessel-e2ecli-staging")
     run("userdel", "vessel")
     for d in (HOME, RUN, TMP):
         shutil.rmtree(d, ignore_errors=True)
     if os.path.exists(EXE):
         os.remove(EXE)
+
+
+def compose_and_registry():
+    """A Compose file with a database, a client of it and an image that only a login may download."""
+    word, db_word, auth = secrets.token_hex(12), secrets.token_hex(12), f"{TMP}/auth"
+    os.makedirs(auth)
+    # The registry takes bcrypt only.
+    line = must("perl", "-e", 'print "ci:", crypt($ENV{W}, q($2b$05$) . "abcdefghijklmnopqrstuu")', env={**os.environ, "W": word})
+    must("docker", "create", "--name", "e2ecli-registry", "-p", f"127.0.0.1:{REGISTRY[-4:]}:5000", "-e", "REGISTRY_AUTH=htpasswd", "-e", "REGISTRY_AUTH_HTPASSWD_REALM=e2e", "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/users", REGISTRY_IMAGE)
+    with open(f"{auth}/users", "w") as f:
+        f.write(line + "\n")
+    must("docker", "cp", f"{auth}/users", "e2ecli-registry:/users")
+    must("docker", "start", "e2ecli-registry")
+    mine = ("docker", "--config", f"{TMP}/docker")
+    for _ in range(20):
+        if run(*mine, "login", "-u", "ci", "--password-stdin", REGISTRY, input=word).returncode == 0:
+            break
+        time.sleep(0.5)
+    must("docker", "tag", IMAGE, f"{REGISTRY}/shop/web:1")
+    must(*mine, "push", "-q", f"{REGISTRY}/shop/web:1")
+    must("docker", "image", "rm", f"{REGISTRY}/shop/web:1")
+    os.makedirs(f"{TMP}/shop")
+    with open(f"{TMP}/shop/compose.yaml", "w") as f:
+        f.write(COMPOSE)
+    with open(f"{TMP}/shop/.env", "w") as f:
+        f.write(f"REGISTRY={REGISTRY}\nDB_PASSWORD={db_word}\n")
+
+    up = ("up", "shop/compose.yaml", "--env", "staging", "--server", "box")
+    out = cli(*up, want=2)
+    check("a private image needs a login", f"cannot find '{REGISTRY}/shop/web:1'" in out, out)
+    out = cli("registry", "add", REGISTRY, "ci", want=2, stdin="wrong")
+    check("a wrong password is refused and kept nowhere", "does not accept" in out and "wrong" not in out and "no logins" in cli("registry", "list"), out)
+    cli("registry", "add", REGISTRY, "ci", want=2, stdin=word, who="bob")
+    out = cli("registry", "add", REGISTRY, "ci", stdin=word + "\n")
+    check("a login is kept", REGISTRY in out and "ci" in out and word not in out, out)
+    out = cli(*up)
+    check("a Compose file is deployed in its order", out.index("db@") < out.index("client@") and db_word not in out and "DATABASE_URL is set" in out, out)
+    box = {n: must("docker", "ps", "-q", "--filter", "label=vessel.project=e2ecli", "--filter", f"label=vessel.workload={n}").strip() for n in ("web", "client", "db")}
+    check("all of it runs", all(box.values()), box)
+    for _ in range(30):
+        said = must("docker", "logs", box["client"])
+        if "42" in said:
+            break
+        time.sleep(1)
+    check("the client reaches the database with the password from .env", "42" in said, said)
+    check("the tag became an exact image", "/shop/web:1@sha256:" in must("docker", "inspect", "-f", "{{.Config.Image}}", box["web"]))
+    seen = must("docker", "inspect", box["db"])
+    check("the database has its password from a file", db_word not in seen and "POSTGRES_PASSWORD_FILE=" in seen)
+    everything = "".join(open(os.path.join(d, n), errors="replace").read() for d, _, names in os.walk(HOME) for n in names)
+    check("no password is on the disk in the open", word not in everything and db_word not in everything and "auths" not in everything)
+    check("Docker's login is gone", not [n for n in (os.listdir(f"{HOME}/state/keys/registry") if os.path.exists(f"{HOME}/state/keys/registry") else [])])
+    out = cli(*up)
+    check("a second time changes nothing", out.count("nothing to deploy") == 3 and "stays as it was" in out, out)
+    for n in ("web", "client", "db"):
+        cli("remove", n, "--yes", "--delete-data")
+    out = cli("registry", "remove", REGISTRY)
+    check("a login can be removed", "no logins" in out, out)
 
 
 def main():
@@ -244,6 +324,8 @@ def main():
     check("the task runs every minute", 1 <= len(mine) <= (time.time() - began) // 60 + 1 and all(j["state"] == "done" for j in mine[1:]), mine)
     check("commands leave no container behind", not must("docker", "ps", "-aq", "--filter", "label=vessel.task", "--filter", "status=exited"))
     cli("remove", "box", "--yes", "--delete-data")
+
+    compose_and_registry()
 
     must(EXE, "access", "remove", "bob")
     out = cli("ps", want=2, who="bob")

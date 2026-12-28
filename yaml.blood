@@ -1,0 +1,378 @@
+// vessel.yaml - reads the part of YAML that Compose files are written in. Anything else is refused, never guessed.
+namespace vessel.yaml;
+
+pub const MAX_BYTES: u64 = 262_144u64
+/// Counts what aliases repeat as well, so a small file cannot become a huge one.
+const MAX_NODES: u64 = 20_000u64
+const MAX_DEPTH: u64 = 40u64
+
+@derive(std.Eq, std.Show)
+pub enum Node {
+    Null,
+    /// The text as it is written, and whether it had quotes. `true` and `1.10` are text too.
+    Text(str, bool),
+    List(Vec<Node>),
+    Map(Vec<(str, Node)>),
+}
+
+struct Line { indent: u64, text: str, raw: str }
+
+struct Reader { lines: Vec<Line>, at: u64 = 0, anchors: Vec<(str, Node)> = [], nodes: u64 = 0 }
+
+priv fn wrong(at: u64, what: str) -> vessel.err.VError { vessel.err.VError.BadRequest { message: "line ${at + 1u64}: ${what}" } }
+
+priv fn cut(s: str, from: u64) -> str { if from >= s.len() { "" } else { vessel.settings.slice(s.clone(), from, s.len()) } }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn size(n: Node) -> u64 {
+    let total: u64 = 1u64
+    match n {
+        Node.List(v) => { for x in v { total += vessel.yaml.size(x.clone()) } }
+        Node.Map(v) => { for (_, x) in v { total += vessel.yaml.size(x.clone()) } }
+        _ => (),
+    }
+    total
+}
+
+priv fn count(mut r: Reader, n: u64) fails { vessel.err.VError } {
+    r.nodes += n
+    if r.nodes > MAX_NODES { fail vessel.yaml.wrong(r.at, "the file is too big") }
+}
+
+/// Goes to the next line with something on it. False at the end.
+priv fn more(mut r: Reader) -> bool {
+    while r.at < r.lines.len() {
+        let t: str = r.lines[r.at].text.clone()
+        if t.len() > 0u64 && !t.starts_with("#") { return true }
+        r.at += 1u64
+    }
+    false
+}
+
+/// Without a comment, which needs a space in front of it.
+priv fn bare(s: str) -> str {
+    for i in 0..s.len() { if s.byte(i) == '#' && (i == 0u64 || vessel.yaml.is_space(s.byte(i - 1u64))) { return vessel.settings.slice(s.clone(), 0u64, i).trim().clone() } }
+    s.trim().clone()
+}
+
+priv fn is_item(s: str) -> bool { s == "-" || s.starts_with("- ") }
+
+/// A quoted text that begins at `i`; moves `i` behind it.
+priv fn quoted(at: u64, s: str, mut i: u64) -> str fails { vessel.err.VError } {
+    let q: u8 = s.byte(i)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    i += 1u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == q {
+            if q == '\'' && i + 1u64 < s.len() && s.byte(i + 1u64) == q { out.push_byte(q); i += 2u64; continue }
+            i += 1u64
+            return out.to_str() ?? ""
+        }
+        if q == '"' && c == '\\' && i + 1u64 < s.len() {
+            let e: u8 = s.byte(i + 1u64)
+            if e == 'n' { out.push_byte('\n') }
+            else if e == 't' { out.push_byte('\t') }
+            else if e == 'r' { out.push_byte('\r') }
+            else if e == '"' || e == '\\' || e == '/' || e == ' ' { out.push_byte(e) }
+            else { fail vessel.yaml.wrong(at, "this escape in a quoted text is not supported") }
+            i += 2u64
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    fail vessel.yaml.wrong(at, "a quote is not closed on its line")
+}
+
+/// `key: rest`, if the line is one.
+priv fn key_of(at: u64, s: str) -> Option<(str, str)> fails { vessel.err.VError } {
+    if s.len() == 0u64 { return Option.None }
+    let c: u8 = s.byte(0u64)
+    if c == '[' || c == '{' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' { return Option.None }
+    if c == '"' || c == '\'' {
+        let i: u64 = 0u64
+        let key: str = vessel.yaml.quoted(at, s.clone(), mut i)?
+        while i < s.len() && vessel.yaml.is_space(s.byte(i)) { i += 1u64 }
+        if i < s.len() && s.byte(i) == ':' && (i + 1u64 == s.len() || vessel.yaml.is_space(s.byte(i + 1u64))) { return Option.Some((key, vessel.yaml.cut(s, i + 1u64).trim().clone())) }
+        return Option.None
+    }
+    for i in 0..s.len() {
+        let d: u8 = s.byte(i)
+        if d == '#' && i > 0u64 && vessel.yaml.is_space(s.byte(i - 1u64)) { return Option.None }
+        if d == ':' && (i + 1u64 == s.len() || vessel.yaml.is_space(s.byte(i + 1u64))) { return Option.Some((vessel.settings.slice(s.clone(), 0u64, i).trim().clone(), vessel.yaml.cut(s.clone(), i + 1u64).trim().clone())) }
+    }
+    Option.None
+}
+
+priv fn plain(at: u64, s: str) -> Node fails { vessel.err.VError } {
+    if s == "" || s == "~" || s == "null" || s == "Null" || s == "NULL" { return Node.Null }
+    let c: u8 = s.byte(0u64)
+    if c == '!' || c == '%' || c == '@' || c == '`' || c == '?' && (s.len() == 1u64 || s.byte(1u64) == ' ') { fail vessel.yaml.wrong(at, "'${vessel.settings.slice(s.clone(), 0u64, 1u64)}' at the start of a value is not supported") }
+    Node.Text(s.clone(), false)
+}
+
+/// `[…]` or `{…}` that begins at `i`; moves `i` behind it. The text is complete.
+priv fn flow(mut r: Reader, s: str, mut i: u64, depth: u64) -> Node fails { vessel.err.VError } {
+    if depth > MAX_DEPTH { fail vessel.yaml.wrong(r.at, "this is nested too deeply") }
+    vessel.yaml.count(mut r, 1u64)?
+    if i >= s.len() { fail vessel.yaml.wrong(r.at, "a value is missing") }
+    let c: u8 = s.byte(i)
+    if c == '"' || c == '\'' { return Node.Text(vessel.yaml.quoted(r.at, s.clone(), mut i)?, true) }
+    if c != '[' && c != '{' {
+        let from: u64 = i
+        while i < s.len() {
+            let d: u8 = s.byte(i)
+            if d == ',' || d == ']' || d == '}' || d == '[' || d == '{' { break }
+            if d == ':' && (i + 1u64 >= s.len() || vessel.yaml.is_space(s.byte(i + 1u64)) || s.byte(i + 1u64) == ',' || s.byte(i + 1u64) == '}') { break }
+            i += 1u64
+        }
+        let word: str = vessel.settings.slice(s.clone(), from, i).trim().clone()
+        if word.starts_with("*") { return vessel.yaml.alias(mut r, word)? }
+        if word.starts_with("&") { fail vessel.yaml.wrong(r.at, "an anchor inside brackets is not supported") }
+        return vessel.yaml.plain(r.at, word)?
+    }
+    let end: u8 = if c == '[' { ']' } else { '}' }
+    let items: Vec<Node> = []
+    let pairs: Vec<(str, Node)> = []
+    i = vessel.yaml.skip(s.clone(), i + 1u64)
+    while i < s.len() && s.byte(i) != end {
+        let one: Node = vessel.yaml.flow(mut r, s.clone(), mut i, depth + 1u64)?
+        i = vessel.yaml.skip(s.clone(), i)
+        if end == '}' {
+            let key: str = match one { Node.Text(k, _) => k, _ => fail vessel.yaml.wrong(r.at, "a name is expected between { and }") }
+            let v: Node = Node.Null
+            if i < s.len() && s.byte(i) == ':' {
+                i = vessel.yaml.skip(s.clone(), i + 1u64)
+                if i < s.len() && s.byte(i) != ',' && s.byte(i) != '}' { v = vessel.yaml.flow(mut r, s.clone(), mut i, depth + 1u64)? }
+                i = vessel.yaml.skip(s.clone(), i)
+            }
+            vessel.yaml.put(r.at, mut pairs, key, v)?
+        } else {
+            items.push(one)
+        }
+        if i < s.len() && s.byte(i) == ',' { i = vessel.yaml.skip(s.clone(), i + 1u64); continue }
+        if i < s.len() && s.byte(i) != end { fail vessel.yaml.wrong(r.at, "',' or the closing bracket is expected") }
+    }
+    if i >= s.len() { fail vessel.yaml.wrong(r.at, "a bracket is never closed") }
+    i += 1u64
+    if end == ']' { Node.List(items) } else { Node.Map(pairs) }
+}
+
+priv fn skip(s: str, from: u64) -> u64 {
+    let j: u64 = from
+    while j < s.len() && vessel.yaml.is_space(s.byte(j)) { j += 1u64 }
+    j
+}
+
+priv fn put(at: u64, mut pairs: Vec<(str, Node)>, key: str, v: Node) fails { vessel.err.VError } {
+    for (k, _) in pairs { if k == key { fail vessel.yaml.wrong(at, "'${key}' is there twice") } }
+    pairs.push((key.clone(), v.clone()))
+}
+
+priv fn alias(mut r: Reader, word: str) -> Node fails { vessel.err.VError } {
+    let name: str = vessel.yaml.cut(word.clone(), 1u64)
+    for (n, v) in r.anchors.clone() { if n == name { vessel.yaml.count(mut r, vessel.yaml.size(v.clone()))?; return v.clone() } }
+    fail vessel.yaml.wrong(r.at, "'${word}' is not defined above")
+}
+
+/// Whether every bracket outside of quotes is closed.
+priv fn closed(s: str) -> bool {
+    let open: i64 = 0i64
+    let q: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if q != 0u8 { if c == '\\' && q == '"' { i += 1u64 } else if c == q { q = 0u8 } }
+        else if (c == '"' || c == '\'') && (i == 0u64 || vessel.yaml.is_space(s.byte(i - 1u64)) || s.byte(i - 1u64) == '[' || s.byte(i - 1u64) == '{' || s.byte(i - 1u64) == ',' || s.byte(i - 1u64) == ':') { q = c }
+        else if c == '[' || c == '{' { open += 1i64 }
+        else if c == ']' || c == '}' { open -= 1i64 }
+        i += 1u64
+    }
+    open <= 0i64
+}
+
+/// `|` and `>`: the lines below that are indented by at least `min`.
+priv fn block_text(mut r: Reader, head: str, min: u64) -> Node fails { vessel.err.VError } {
+    let mark: str = vessel.yaml.bare(vessel.yaml.cut(head.clone(), 1u64))
+    if mark != "" && mark != "-" && mark != "+" { fail vessel.yaml.wrong(r.at, "'${head}' is not supported") }
+    let folded: bool = head.starts_with(">")
+    let indent: u64 = 0u64
+    let out: str = ""
+    let empty: u64 = 0u64
+    let begun: bool = false
+    let deeper: bool = false
+    while r.at < r.lines.len() {
+        let l: Line = r.lines[r.at].clone()
+        if l.text.len() == 0u64 { empty += 1u64; r.at += 1u64; continue }
+        if !begun { if l.indent < min { break }; indent = l.indent } else if l.indent < indent { break }
+        let text: str = vessel.yaml.cut(l.raw.clone(), indent)
+        let own: bool = vessel.yaml.is_space(text.byte(0u64))
+        let gap: str = if !begun { std.text.repeat("\n", empty) }
+            else if !folded || own || deeper { std.text.repeat("\n", empty + 1u64) }
+            else if empty == 0u64 { " " }
+            else { std.text.repeat("\n", empty) }
+        out = "${out}${gap}${text}"
+        begun = true
+        deeper = own
+        empty = 0u64
+        r.at += 1u64
+    }
+    if mark == "+" { out = "${out}${std.text.repeat("\n", if begun { empty + 1u64 } else { empty })}" }
+    else if mark == "" && begun { out = "${out}\n" }
+    Node.Text(out, true)
+}
+
+/// What stands behind `key:` or `-`. The reader is on the next line already. What belongs to the value is
+/// indented by at least `min`; a list below a key may begin at `list_at`.
+priv fn value(mut r: Reader, text: str, min: u64, list_at: u64, depth: u64) -> Node fails { vessel.err.VError } {
+    if text.len() == 0u64 || text.starts_with("#") {
+        if !vessel.yaml.more(mut r) { return Node.Null }
+        let l: Line = r.lines[r.at].clone()
+        if l.indent >= min || (l.indent == list_at && vessel.yaml.is_item(l.text.clone())) { return vessel.yaml.block(mut r, l.indent, depth + 1u64)? }
+        return Node.Null
+    }
+    let c: u8 = text.byte(0u64)
+    if c == '&' {
+        let name: str = (text.split(" ").get_cloned(0u64) ?? "").clone()
+        let rest: str = vessel.yaml.cut(text.clone(), name.len()).trim().clone()
+        let v: Node = vessel.yaml.value(mut r, rest, min, list_at, depth + 1u64)?
+        r.anchors.push((vessel.yaml.cut(name, 1u64), v.clone()))
+        return v
+    }
+    if c == '*' { return vessel.yaml.alias(mut r, vessel.yaml.bare(text))? }
+    if c == '|' || c == '>' { return vessel.yaml.block_text(mut r, text, min)? }
+    if c == '"' || c == '\'' {
+        let i: u64 = 0u64
+        let here: u64 = r.at - 1u64
+        let s: str = vessel.yaml.quoted(here, text.clone(), mut i)?
+        if vessel.yaml.bare(vessel.yaml.cut(text, i)).len() > 0u64 { fail vessel.yaml.wrong(here, "there is text after the closing quote") }
+        return Node.Text(s, true)
+    }
+    if c == '[' || c == '{' {
+        let all: str = vessel.yaml.bare(text)
+        while !vessel.yaml.closed(all.clone()) && vessel.yaml.more(mut r) {
+            if r.lines[r.at].indent < min && !r.lines[r.at].text.starts_with("]") && !r.lines[r.at].text.starts_with("}") { break }
+            all = "${all} ${vessel.yaml.bare(r.lines[r.at].text.clone())}"
+            r.at += 1u64
+        }
+        let i: u64 = 0u64
+        let v: Node = vessel.yaml.flow(mut r, all.clone(), mut i, depth)?
+        if vessel.yaml.cut(all, i).trim().len() > 0u64 { fail vessel.yaml.wrong(r.at, "there is text after the closing bracket") }
+        return v
+    }
+    // Plain text goes on over deeper lines.
+    let all: str = vessel.yaml.bare(text.clone())
+    let first: u64 = r.at - 1u64
+    if vessel.yaml.key_of(first, text)? is Option.Some(_) { fail vessel.yaml.wrong(first, "': ' inside of a value needs quotes around the value") }
+    while vessel.yaml.more(mut r) && r.lines[r.at].indent >= min {
+        let next: str = r.lines[r.at].text.clone()
+        if vessel.yaml.key_of(r.at, next.clone())? is Option.Some(_) { fail vessel.yaml.wrong(r.at, "this line is indented too far") }
+        all = "${all} ${vessel.yaml.bare(next)}"
+        r.at += 1u64
+    }
+    vessel.yaml.plain(first, all)?
+}
+
+priv fn merge(at: u64, mut into: Vec<(str, Node)>, from: Node) fails { vessel.err.VError } {
+    match from {
+        Node.Map(pairs) => {
+            for (k, v) in pairs {
+                let have: bool = false
+                for (o, _) in into { if o == k { have = true } }
+                if !have { into.push((k.clone(), v.clone())) }
+            }
+        }
+        Node.List(all) => { for one in all { match one { Node.Map(_) => vessel.yaml.merge(at, mut into, one.clone())?, _ => fail vessel.yaml.wrong(at, "'<<' needs a mapping") } } }
+        _ => fail vessel.yaml.wrong(at, "'<<' needs a mapping"),
+    }
+}
+
+/// Everything at `indent` from the current line on.
+priv fn block(mut r: Reader, indent: u64, depth: u64) -> Node fails { vessel.err.VError } {
+    if depth > MAX_DEPTH { fail vessel.yaml.wrong(r.at, "this is nested too deeply") }
+    let start: str = r.lines[r.at].text.clone()
+    if vessel.yaml.is_item(start.clone()) {
+        let out: Vec<Node> = []
+        while vessel.yaml.more(mut r) && r.lines[r.at].indent == indent && vessel.yaml.is_item(r.lines[r.at].text.clone()) {
+            vessel.yaml.count(mut r, 1u64)?
+            let l: Line = r.lines[r.at].clone()
+            let after: str = vessel.yaml.cut(l.text.clone(), 1u64)
+            let rest: str = after.trim().clone()
+            let own: u64 = indent + 1u64
+            for i in 0..after.len() { if vessel.yaml.is_space(after.byte(i)) { own += 1u64 } else { break } }
+            let nested: bool = vessel.yaml.is_item(rest.clone()) || vessel.yaml.key_of(r.at, rest.clone())? is Option.Some(_)
+            if nested && rest.len() > 0u64 {
+                // `- name: x` begins a mapping where `name` stands.
+                r.lines[r.at] = Line { indent: own, text: rest, raw: l.raw.clone() }
+                out.push(vessel.yaml.block(mut r, own, depth + 1u64)?)
+            } else {
+                r.at += 1u64
+                out.push(vessel.yaml.value(mut r, rest, indent + 1u64, indent + 1u64, depth)?)
+            }
+        }
+        if vessel.yaml.more(mut r) && r.lines[r.at].indent > indent { fail vessel.yaml.wrong(r.at, "this line is indented too far") }
+        return Node.List(out)
+    }
+    if vessel.yaml.key_of(r.at, start.clone())? is Option.None {
+        r.at += 1u64
+        return vessel.yaml.value(mut r, start, indent, indent, depth)?
+    }
+    let out: Vec<(str, Node)> = []
+    let merged: Vec<Node> = []
+    while vessel.yaml.more(mut r) && r.lines[r.at].indent == indent {
+        vessel.yaml.count(mut r, 1u64)?
+        let here: u64 = r.at
+        let (key, rest) = match vessel.yaml.key_of(r.at, r.lines[r.at].text.clone())? { Option.Some(p) => p, Option.None => fail vessel.yaml.wrong(here, "'name: value' is expected") }
+        r.at += 1u64
+        let v: Node = vessel.yaml.value(mut r, rest, indent + 1u64, indent, depth)?
+        if key == "<<" { merged.push(v) } else { vessel.yaml.put(here, mut out, key, v)? }
+    }
+    if vessel.yaml.more(mut r) && r.lines[r.at].indent > indent { fail vessel.yaml.wrong(r.at, "this line is indented too far") }
+    for m in merged { vessel.yaml.merge(r.at, mut out, m.clone())? }
+    Node.Map(out)
+}
+
+/// Reads one document.
+pub fn parse(text: str) -> Node fails { vessel.err.VError } {
+    if text.len() > MAX_BYTES { fail vessel.err.VError.BadRequest { message: "the file is too big" } }
+    let r = Reader { lines: [] }
+    let all: Vec<str> = (if text.starts_with("\u{feff}") { vessel.yaml.cut(text.clone(), 3u64) } else { text.clone() }).split("\n")
+    let begun: bool = false
+    for line in all {
+        let raw: str = if line.ends_with("\r") { vessel.settings.slice(line.clone(), 0u64, line.len() - 1u64) } else { line.clone() }
+        let indent: u64 = 0u64
+        while indent < raw.len() && raw.byte(indent) == ' ' { indent += 1u64 }
+        let t: str = vessel.yaml.cut(raw.clone(), indent).trim().clone()
+        r.at = r.lines.len()
+        if indent < raw.len() && raw.byte(indent) == '\t' && t.len() > 0u64 { fail vessel.yaml.wrong(r.at, "indent with spaces, not with a tab") }
+        if indent == 0u64 && (t == "---" || t == "..." || t.starts_with("--- ") || t.starts_with("%")) {
+            if t != "---" || begun { fail vessel.yaml.wrong(r.at, "only one document is supported") }
+            t = ""
+        }
+        if t.len() > 0u64 && !t.starts_with("#") { begun = true }
+        r.lines.push(Line { indent, text: t, raw })
+    }
+    r.at = 0u64
+    if !vessel.yaml.more(mut r) { return Node.Null }
+    let at: u64 = r.lines[r.at].indent
+    let out: Node = vessel.yaml.block(mut r, at, 0u64)?
+    if vessel.yaml.more(mut r) { fail vessel.yaml.wrong(r.at, "this line does not fit the lines above") }
+    out
+}
+
+pub fn get(n: Node, key: str) -> Node {
+    match n { Node.Map(pairs) => { for (k, v) in pairs { if k == key { return v.clone() } } }, _ => () }
+    Node.Null
+}
+
+/// For tests: as JSON, with every scalar as text.
+pub fn show(n: Node) -> str {
+    match n {
+        Node.Null => "null",
+        Node.Text(s, _) => std.json.encode(s),
+        Node.List(v) => { let out: Vec<str> = []; for x in v { out.push(vessel.yaml.show(x.clone())) }; "[${std.text.join(out, ",")}]" }
+        Node.Map(v) => { let out: Vec<str> = []; for (k, x) in v { out.push("${std.json.encode(k.clone())}:${vessel.yaml.show(x.clone())}") }; "{${std.text.join(out, ",")}}" }
+    }
+}

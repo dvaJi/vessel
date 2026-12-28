@@ -1,0 +1,63 @@
+namespace vessel.registry_tests;
+
+/// Docker and age, as far as a login needs them. Accepts only the password "good".
+priv fn fake(spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
+    let line: str = std.text.join(spec.argv.clone(), " ")
+    // A secret in an argument could be read by every process.
+    if line.contains("good") || line.contains("bad") { return vessel.exec.RunResult { stderr: "secret in argv" } }
+    let ok = vessel.exec.RunResult { ok: true, exit_code: 0i64 }
+    if line.starts_with("age-keygen -y") { ok.stdout = "age1abc\n"; return ok }
+    if line.starts_with("age-keygen") { return ok }
+    if line.starts_with("age -r") { ok.stdout = "-----BEGIN AGE ENCRYPTED FILE-----\nsealed\n"; return ok }
+    if line.starts_with("age ") { ok.stdout = "good"; return ok }
+    if line.contains(" login ") { return if spec.stdin == "good" { ok } else { vessel.exec.RunResult { exit_code: 1i64, stderr: "denied: ${spec.stdin}" } } }
+    if line.contains("imagetools") {
+        if line.contains("private.example.com") && !line.contains("--config /s/keys/registry/") { return vessel.exec.RunResult { exit_code: 1i64, stderr: "unauthorized" } }
+        ok.stdout = "Name:      x:1\nMediaType: application/x\nDigest:    sha256:${std.text.repeat("a", 64u64)}\n"
+        return ok
+    }
+    ok
+}
+
+test "the registry of an image is found as Docker finds it" {
+    for (image, want) in [("nginx", "docker.io"), ("acme/web:1", "docker.io"), ("docker.io/library/nginx", "docker.io"), ("index.docker.io/a/b", "docker.io"), ("ghcr.io/a/b@sha256:1", "ghcr.io"), ("localhost/a", "localhost"), ("box:5000/a", "box:5000"), ("Registry.Example.com/a", "registry.example.com")] {
+        assert vessel.registry.host_of(image.clone()) == want
+    }
+}
+
+test "a login is tried, kept encrypted and used for its registry only" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        std.sys.Fs.make_dir_all("/s/keys")?
+        std.sys.write_text("/s/keys/age.key", "key")?
+        let bad: str = try { let _ = vessel.registry.set(vessel.registry.SetRequest { host: "private.example.com", username: "ann", password: "bad" }, "ann", "administrator", "/s", { s => vessel.registry_tests.fake(s) })?; "" } catch { e => vessel.err.detail(e.clone()).message.clone() }
+        assert bad.contains("does not accept") && bad.contains("denied: ***")
+        let before: str = try { vessel.registry.resolve("private.example.com/web:1", "administrator", { s => vessel.registry_tests.fake(s) })?.image.clone() } catch { e => vessel.err.detail(e.clone()).message.clone() }
+        assert before.contains("unauthorized")
+        let l = vessel.registry.set(vessel.registry.SetRequest { host: "https://private.example.com/", username: "ann", password: "good\n" }, "ann", "administrator", "/s", { s => vessel.registry_tests.fake(s) })?
+        assert l.registries.len() == 1u64
+        assert l.registries[0].host == "private.example.com"
+        assert !vessel.store.get_meta("registries")?.contains("good")
+        assert vessel.registry.has_login("private.example.com/web")?
+        assert !vessel.registry.has_login("ghcr.io/web")?
+        assert vessel.registry.resolve("private.example.com/web:1", "administrator", { s => vessel.registry_tests.fake(s) })?.image == "private.example.com/web:1@sha256:${std.text.repeat("a", 64u64)}"
+        assert vessel.registry.resolve("x@sha256:1", "administrator", { _ => vessel.exec.RunResult {} })?.image == "x@sha256:1"
+        assert vessel.registry.remove("private.example.com", "ann", "administrator")?.registries.len() == 0u64
+    }
+}
+
+test "only administrators, and nothing that is not a registry" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        for role in ["observer", "deployment_agent", "production_ci", "edge_operator"] {
+            let got: str = try { let _ = vessel.registry.list(role.clone())?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+            assert got == "forbidden"
+        }
+        for (host, user) in [("--config=x", "a"), ("ghcr.io/acme", "a"), ("a b", "a"), ("", "a"), ("ghcr.io", "-x"), ("ghcr.io", "")] {
+            let got: str = try { let _ = vessel.registry.set(vessel.registry.SetRequest { host: host.clone(), username: user.clone(), password: "good" }, "ann", "administrator", "/s", { s => vessel.registry_tests.fake(s) })?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+            assert got == "bad_request"
+        }
+        let odd: str = try { let _ = vessel.registry.resolve("-v", "administrator", { s => vessel.registry_tests.fake(s) })?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+        assert odd == "bad_request"
+    }
+}

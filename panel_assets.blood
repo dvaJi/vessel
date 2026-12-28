@@ -457,8 +457,8 @@ const pages = {
     if (!me.servers.length) return [top('New app'), noServers()];
     const { apps } = await api('apps');
     const box = el('div');
-    const pick = el('select', null, el('option', { value: '' }, 'Any image from a registry'), el('option', { value: '@github' }, 'A GitHub repository'), apps.map((a) => el('option', { value: a.name }, a.title + ': ' + a.about)));
-    const draw = () => box.replaceChildren(newApp(apps.find((a) => a.name === pick.value), pick.value === '@github'));
+    const pick = el('select', null, el('option', { value: '' }, 'Any image from a registry'), el('option', { value: '@github' }, 'A GitHub repository'), el('option', { value: '@compose' }, 'A Compose file'), apps.map((a) => el('option', { value: a.name }, a.title + ': ' + a.about)));
+    const draw = () => box.replaceChildren(pick.value === '@compose' ? fromCompose() : newApp(apps.find((a) => a.name === pick.value), pick.value === '@github'));
     pick.onchange = draw;
     draw();
     return [top('New app', 'Nothing runs before you have seen the plan.'), el('form', { className: 'wide', onsubmit: (e) => e.preventDefault() }, el('label', null, 'What to run', pick)), box];
@@ -493,6 +493,7 @@ const pages = {
       section('Use in the last day'), d.servers.map((s) => load(s.name)),
       section('Alerts'), p('muted', 'A message when an app is down, a deploy, build or backup fails, the disk or memory is full, or Docker or cloudflared stops, and another when it is over.'), d.servers.map((s) => alerts(s.name)),
       section('Cloudflare'), p('muted', 'With a connection, an address works as soon as you type it: Vessel makes its tunnel rule and DNS record, Cloudflare its certificate. No port has to be open.'), d.servers.map((s) => cloudflare(s.name, d.zones, again)),
+      section('Private registries'), p('muted', 'Logins for images that not everybody may download.'), d.servers.map((s) => registries(s.name)),
       section('GitHub'), p('muted', 'Lets a server build apps from repositories. Each server has a connection of its own.'), d.servers.map((s) => github(s.name))];
   },
 
@@ -970,6 +971,34 @@ function terminal(a) {
 
 // ---- new app: manifest -> plan -> apply -> secrets -> deploy
 
+// The exact image that a tag means now.
+async function exact(server, w) { if (w.image && !w.image.includes('@sha256:')) w.image = (await call(server, 'image.resolve', { image: w.image })).image; }
+
+function fromCompose() {
+  const zones = me.zones;
+  const f = form([
+    el('div', { className: 'pair' },
+      field('server', 'Server', { tag: 'select', options: me.servers.map((s) => [s.name, s.name]) }),
+      field('environment', 'Environment', { value: PROD, className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }),
+      field('project', 'Project', { className: 'code', pattern: '[a-z0-9_][a-z0-9_\\-]*' }, 'Empty takes the name in the file.')),
+    field('text', 'Compose file', { tag: 'textarea', className: 'code', rows: 14, required: true, spellcheck: false, placeholder: 'services:\n  web:\n    image: …' }, 'The images have to be in a registry. What Vessel cannot do like Compose is named before anything happens.'),
+    field('dotenv', '.env file', { tag: 'textarea', className: 'code', rows: 4, spellcheck: false, placeholder: 'NAME=value' }, 'For the variables that the file uses. Passwords and keys become secrets. Optional.'),
+    el('div', { className: 'pair' },
+      field('exposure', 'Who may open it', { tag: 'select', value: 'public', options: [['public', 'everyone'], ['access', 'only people that Cloudflare Access lets in'], ['internal', 'nobody from outside']] }),
+      field('host', 'Address', { className: 'code', required: true, placeholder: 'app.' + (zones[0] || 'example.com') }, zones.length ? 'Under ' + zones.join(' or ') + '.' : 'Add a domain on the Servers page first.'),
+      field('service', 'Service with this address', { className: 'code' }, 'Only needed when several publish a port.')),
+  ], 'Show the plan', async (v) => {
+    const destination = await aliasOf(v.server), inside = v.exposure === 'internal';
+    const made = await api('compose.read', { text: v.text, dotenv: v.dotenv, destination, project: v.project, environment: v.environment, host: inside ? '' : v.host.trim(), exposure: inside ? '' : v.exposure, service: inside ? '' : v.service.trim() });
+    for (const w of made.manifest.workloads) await exact(v.server, w);
+    review(v.server, made.manifest, await api('plan', { server: v.server, manifest: made.manifest }), [], made.notes, [], null, made.secrets);
+  });
+  f.className = 'wide';
+  const exposure = f.elements.exposure;
+  exposure.onchange = () => { const off = exposure.value === 'internal'; for (const n of ['host', 'service']) { f.elements[n].disabled = off; f.elements[n].closest('label').hidden = off; } };
+  return f;
+}
+
 function newApp(t, git) {
   const zones = me.zones;
   const servers = me.servers.map((s) => [s.name, s.name]);
@@ -980,7 +1009,7 @@ function newApp(t, git) {
       field('environment', 'Environment', { value: PROD, className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }),
       field('project', 'Project', { value: t ? t.name : '', className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' }, 'Apps of one project can reach each other by name.'),
       t ? null : field('name', 'Name of the app', { className: 'code', required: true, pattern: '[a-z0-9_][a-z0-9_\\-]*' })),
-    git ? source.box : t ? null : field('image', 'Image', { className: 'code', required: true, placeholder: 'ghcr.io/you/app@sha256:…' }, 'Production needs an exact image with @sha256.'),
+    git ? source.box : t ? null : field('image', 'Image', { className: 'code', required: true, placeholder: 'ghcr.io/you/app:1.0' }, 'A tag becomes the exact image that it means now. For a private registry, add its login on the Servers page.'),
     el('div', { className: 'pair' },
       field('exposure', 'Who may open it', { tag: 'select', value: t ? t.suggested_exposure : 'public', options: [['public', 'everyone'], ['access', 'only people that Cloudflare Access lets in'], ...(t ? [] : [['internal', 'only other apps of the project']])] }),
       field('host', 'Address', { className: 'code', required: true, placeholder: (t ? t.name : 'app') + '.' + (zones[0] || 'example.com') }, zones.length ? 'Under ' + zones.join(' or ') + '.' : 'Add a domain on the Servers page first.'),
@@ -994,9 +1023,7 @@ function newApp(t, git) {
       field('sqlite', 'SQLite file in the volume', { className: 'code', placeholder: 'app.db' }, 'So that Vessel can back it up. Optional.')),
   ];
   const f = form(kids, 'Show the plan', async (v) => {
-    const known = (await call(v.server, 'servers.list')).servers;
-    const own = known.find((s) => s.alias === v.server) || known[0];
-    const destination = own ? own.alias : v.server;
+    const destination = await aliasOf(v.server);
     let manifest, notes = [], secrets = [], after = [];
     if (t) {
       const made = await api('app.new', { app: t.name, server: destination, host: v.host.trim(), exposure: v.exposure, project: v.project, environment: v.environment, host_port: Number(v.host_port), file: '' });
@@ -1008,7 +1035,7 @@ function newApp(t, git) {
         exposure: inside ? 'internal' : '', routes: inside ? [] : [{ host: v.host.trim(), path: '/', exposure: v.exposure }],
       }] };
     }
-    if (v.environment === PROD && !git && manifest.workloads.some((w) => !w.image.includes('@sha256:'))) throw new Error('Production needs an exact image: name@sha256:…');
+    if (!git) for (const w of manifest.workloads) await exact(v.server, w);
     const plan = await api('plan', { server: v.server, manifest });
     review(v.server, manifest, plan, secrets, notes, after, git);
   });
@@ -1019,7 +1046,8 @@ function newApp(t, git) {
   return f;
 }
 
-function review(server, manifest, plan, secrets, notes, after, git) {
+// `given` are secrets with a value; `secrets` are the names of those to make up.
+function review(server, manifest, plan, secrets, notes, after, git, given = []) {
   const { project, environment, destination } = manifest;
   const last = manifest.workloads[manifest.workloads.length - 1].name;
   const step = p('muted');
@@ -1032,7 +1060,8 @@ function review(server, manifest, plan, secrets, notes, after, git) {
   const keys = manifest.workloads.map(newKey);
   ask('Plan for ' + project, [
     el('ul', null, plan.actions.map((x) => el('li', null, el('strong', null, x.target), ': ' + x.detail)), manifest.workloads.map((w) => el('li', null, ...(git ? ['build ', code(w.git.repo + '@' + w.git.branch), ' on ' + server + ' and start it'] : ['start ', code(image(w.image))]))),
-      secrets.length ? el('li', null, 'make random secrets: ' + secrets.join(', ')) : null),
+      secrets.length ? el('li', null, 'make random secrets: ' + secrets.join(', ')) : null,
+      given.length ? el('li', null, 'keep as secrets: ' + given.map((s) => s.workload + ' ' + s.name).join(', ')) : null),
     notes.length ? el('div', { className: 'note' }, notes.map((n) => p('', n))) : null,
     git ? field('later', 'Do not build yet', { type: 'checkbox' }, 'To add variables and secrets first.') : null,
     confirmField(environment, last), step,
@@ -1050,6 +1079,15 @@ function review(server, manifest, plan, secrets, notes, after, git) {
       const values = secrets.filter((n) => !have.includes(n)).map((name) => ({ name, value: fresh[name] }));
       values.forEach((x) => sent.add(x.name));
       if (values.length) made = await call(server, 'settings.set', { ...where, secret: true, values });
+    }
+    if (given.length) {
+      step.textContent = 'Keeping secrets…';
+      // What exists stays: a database may have been set up with it.
+      const have = (await call(server, 'settings.list', where)).settings.filter((s) => s.secret).map((s) => s.workload + ' ' + s.name);
+      for (const w of manifest.workloads) {
+        const values = given.filter((s) => s.workload === w.name && !have.includes(w.name + ' ' + s.name)).map(({ name, value }) => ({ name, value }));
+        if (values.length) { const r = await call(server, 'settings.set', { ...where, workload: w.name, secret: true, values }); if (r.new_key) made = r; }
+      }
     }
     if (v.later) { close(); location.hash = path('app', server, destination, project, environment, last); return; }
     let job;
@@ -1393,6 +1431,22 @@ function addChannel(server, draw) {
     close(); draw(l);
     if (l.new_key) told('Back up this file', keyNote(l.new_key));
   });
+}
+
+// ---- registries
+
+function registries(server) {
+  const box = el('div', { className: 'note' }, p('', el('strong', null, server), ' …'));
+  const draw = (l) => box.replaceChildren(p('', el('strong', null, server), ' ', l.registries.length ? '' : state('no logins', 'muted')),
+    ...l.registries.map((r) => el('div', { className: 'row' }, el('span', { className: 'name' }, r.host), el('span', { className: 'muted' }, r.username + ', by ' + who(r.by) + ', ', when(r.at)),
+      button('Remove', () => ask('Remove the login for ' + r.host + '?', p('', 'Apps keep running. New releases of private images fail until there is a login again.'), 'Remove', async () => { const x = await call(server, 'registry.remove', { host: r.host }); close(); draw(x); }), 'quiet'))),
+    el('div', { className: 'row' }, button('Add a login', () => ask('Login for a private registry on ' + server, [
+      field('host', 'Registry', { className: 'code', required: true, placeholder: 'ghcr.io' }, 'docker.io for the Docker Hub.'),
+      field('username', 'User name', { className: 'code', required: true, autocomplete: 'off' }),
+      field('password', 'Password or token', { type: 'password', autocomplete: 'new-password', required: true }, 'Best a token that may only read. It is tried now and stored encrypted on ' + server + '.'),
+    ], 'Add', async (v) => { const x = await call(server, 'registry.set', v); close(); draw(x); if (x.new_key) told('Back up this file', keyNote(x.new_key)); }), l.registries.length ? '' : 'main')));
+  call(server, 'registry.list').then(draw).catch((e) => { if (e.code === 'signed_out') lost(e); else box.replaceChildren(p('', el('strong', null, server)), p('bad', e.message)); });
+  return box;
 }
 
 // ---- Cloudflare

@@ -1,0 +1,200 @@
+// vessel.registry - logins for private registries: kept encrypted, used for one registry at a time, never left on disk.
+namespace vessel.registry;
+
+const LOGINS: str = "registries"
+const MAX: u64 = 20u64
+const LOGIN_NS: u64 = 30_000_000_000u64
+const PULL_NS: u64 = 600_000_000_000u64
+const HUB: str = "docker.io"
+
+@derive(std.Json, std.Eq)
+struct Login { host: str, username: str, sealed: str, at: i64, by: str }
+
+@derive(std.Json, std.Eq)
+pub struct SetRequest { pub host: str, pub username: str, pub password: str }
+
+@derive(std.Json, std.Eq)
+pub struct HostRequest { pub host: str }
+
+@derive(std.Json, std.Eq)
+pub struct ImageRequest { pub image: str }
+
+@derive(std.Json, std.Eq)
+pub struct Image { pub image: str }
+
+@derive(std.Json, std.Eq)
+pub struct LoginInfo { pub host: str, pub username: str, pub at: i64, pub by: str }
+
+@derive(std.Json, std.Eq)
+pub struct LoginList {
+    pub registries: Vec<LoginInfo> = [],
+    /// Set by the first secret of a server, which creates its key.
+    pub new_key: str = "",
+}
+
+/// The registry of an image, as Docker reads it.
+pub fn host_of(image: str) -> str {
+    let parts: Vec<str> = image.split("/")
+    let first: str = parts.get_cloned(0u64) ?? ""
+    if parts.len() < 2u64 || !(first.contains(".") || first.contains(":") || first == "localhost") { return HUB.clone() }
+    vessel.registry.named(first)
+}
+
+/// The Docker Hub has several names.
+priv fn named(host: str) -> str {
+    let h: str = vessel.model.ascii_lower(host)
+    if h == "index.docker.io" || h == "registry-1.docker.io" || h == "hub.docker.com" || h == "www.docker.com" { HUB.clone() } else { h }
+}
+
+priv fn logins() -> Vec<Login> needs { sql.Db } fails { vessel.err.VError } {
+    let text: str = vessel.store.get_meta(LOGINS.clone())?
+    if text.len() == 0u64 { return [] }
+    match vessel.model.decode_json<Vec<Login>>(text) { Result.Ok(v) => v, Result.Err(e) => fail e }
+}
+
+priv fn require(role: str, op: str) fails { vessel.err.VError } {
+    if !vessel.policy.allowed(role.clone(), op.clone()) { fail vessel.err.VError.Forbidden { message: "role '${role}' cannot use '${op}'" } }
+}
+
+/// Docker's own words, shortened.
+priv fn reason(r: vessel.exec.RunResult) -> str {
+    if r.timed_out { return "it did not answer in time" }
+    let text: str = r.stderr.trim().clone()
+    if text.len() == 0u64 { "docker failed" } else { vessel.deploy.clip(text.replace("\n", " "), 300u64) }
+}
+
+/// Where Docker may write a login down for as long as one command needs it: beside the key, which is in the
+/// same way for Vessel only.
+priv fn room() -> str needs { sql.Db } fails { vessel.err.VError } {
+    let key: str = vessel.store.get_meta(vessel.settings.KEY_PATH.clone())?
+    let parts: Vec<str> = key.split("/")
+    if parts.len() < 3u64 { fail vessel.err.VError.Conflict { message: "the key of this server is not known" } }
+    "${vessel.settings.slice(key.clone(), 0u64, key.len() - parts[parts.len() - 1u64].len())}registry"
+}
+
+priv fn drop(dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) {
+    let _ = run(vessel.exec.RunSpec { argv: ["rm", "-rf", "--", dir.clone()], timeout_ns: LOGIN_NS })
+}
+
+/// Removes what a daemon that was killed may have left.
+pub fn sweep(run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { sql.Db } fails { vessel.err.VError } {
+    if vessel.registry.logins()?.len() > 0u64 { vessel.registry.drop(vessel.registry.room()?, run) }
+}
+
+/// Lets Docker log in with its own directory `dir`. "" when it worked.
+priv fn log_in(dir: str, host: str, username: str, password: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str {
+    let r = run(vessel.exec.RunSpec { argv: ["docker", "--config", dir.clone(), "login", "--username", username.clone(), "--password-stdin", host.clone()], stdin: password.clone(), timeout_ns: LOGIN_NS })
+    if r.ok { "" } else { vessel.registry.reason(r).replace(password, "***") }
+}
+
+/// Runs `docker WORDS…` with the login for `image`, if there is one.
+priv fn docker(image: str, words: Vec<str>, timeout_ns: u64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    let argv: Vec<str> = ["docker"]
+    let host: str = vessel.registry.host_of(image)
+    for l in vessel.registry.logins()? {
+        if l.host != host { continue }
+        let dir: str = "${vessel.registry.room()?}/${vessel.store.now_ns()}"
+        let password: str = vessel.registry.unseal(l.clone(), run)?
+        let why: str = vessel.registry.log_in(dir.clone(), host.clone(), l.username.clone(), password, run)
+        if why.len() > 0u64 {
+            vessel.registry.drop(dir, run)
+            return vessel.exec.RunResult { exit_code: 1i64, stderr: "the login for ${host} does not work: ${why}" }
+        }
+        argv.push("--config")
+        argv.push(dir.clone())
+        for w in words { argv.push(w.clone()) }
+        let r = run(vessel.exec.RunSpec { argv, timeout_ns })
+        vessel.registry.drop(dir, run)
+        return r
+    }
+    for w in words { argv.push(w.clone()) }
+    run(vessel.exec.RunSpec { argv, timeout_ns })
+}
+
+priv fn unseal(l: Login, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db } fails { vessel.err.VError } {
+    vessel.settings.unlock([vessel.settings.NamedValue { name: "login", value: l.sealed.clone() }], run)?[0].value.clone()
+}
+
+pub fn has_login(image: str) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    let host: str = vessel.registry.host_of(image)
+    for l in vessel.registry.logins()? { if l.host == host { return true } }
+    false
+}
+
+/// Downloads an image with the login for its registry.
+pub fn pull(image: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.exec.RunResult needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.registry.docker(image.clone(), ["pull", "--quiet", image.clone()], PULL_NS, run)?
+}
+
+/// Whether text can be an image. It becomes an argument of docker.
+priv fn is_image(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 500u64 || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/' || c == ':' || c == '@') { return false }
+    }
+    true
+}
+
+/// The exact image that a tag means right now, as NAME:TAG@sha256:….
+pub fn resolve(image: str, role: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.registry.Image needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.registry.require(role, "image.resolve")?
+    if !vessel.registry.is_image(image.clone()) { fail vessel.err.VError.BadRequest { message: "'${vessel.deploy.clip(image.clone(), 100u64)}' is not an image" } }
+    if image.contains("@sha256:") || vessel.build.is_local(image.clone()) { return Image { image: image.clone() } }
+    let r = vessel.registry.docker(image.clone(), ["buildx", "imagetools", "inspect", image.clone()], LOGIN_NS, run)?
+    if !r.ok {
+        if r.stderr.contains("unknown command") || r.stderr.contains("is not a docker command") { fail vessel.err.VError.Execution { message: "Docker's buildx plugin is not installed on the server, so give the exact image: ${image}@sha256:…" } }
+        fail vessel.err.VError.Execution { message: "cannot find '${image}': ${vessel.registry.reason(r)}" }
+    }
+    // Not with --format, which buildx leaves out of account for an image with one platform.
+    let digest: str = ""
+    for line in r.stdout.split("\n") { if digest.len() == 0u64 && line.starts_with("Digest:") { digest = line.replace("Digest:", "").trim().clone() } }
+    if digest.len() != 71u64 || !digest.starts_with("sha256:") || !vessel.model.only(digest.clone(), ":") { fail vessel.err.VError.Execution { message: "the registry sent no digest for '${image}'" } }
+    Image { image: "${image}@${digest}" }
+}
+
+pub fn list(role: str) -> vessel.registry.LoginList needs { sql.Db } fails { vessel.err.VError } {
+    vessel.registry.require(role, "registry.list")?
+    let out = LoginList {}
+    for l in vessel.registry.logins()? { out.registries.push(LoginInfo { host: l.host.clone(), username: l.username.clone(), at: l.at, by: l.by.clone() }) }
+    out
+}
+
+/// Tries a login and keeps it. It replaces the one for the same registry.
+pub fn set(req: vessel.registry.SetRequest, principal: str, role: str, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.registry.LoginList needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    vessel.registry.require(role.clone(), "registry.set")?
+    let host: str = vessel.registry.named(req.host.trim().replace("https://", "").trim().clone())
+    if host.ends_with("/") { host = vessel.settings.slice(host.clone(), 0u64, host.len() - 1u64) }
+    if host.contains("/") || !vessel.registry.is_image(host.clone()) || !vessel.model.only(host.clone(), ".:-") { fail vessel.err.VError.BadRequest { message: "give only the name of the registry, such as ghcr.io or registry.example.com:5000" } }
+    let username: str = req.username.trim().clone()
+    if !vessel.github.plain_token(username.clone()) || username.len() > 256u64 || username.starts_with("-") { fail vessel.err.VError.BadRequest { message: "the user name is empty or has characters that do not belong there" } }
+    let password: str = req.password.trim().clone()
+    if password.len() == 0u64 || password.len() > 16384u64 || password.contains("\n") { fail vessel.err.VError.BadRequest { message: "the password or token is empty or has several lines" } }
+    let next: Vec<Login> = []
+    for l in vessel.registry.logins()? { if l.host != host { next.push(l.clone()) } }
+    if next.len() >= MAX { fail vessel.err.VError.BadRequest { message: "${MAX} registries are the most" } }
+    let (public, new_key) = vessel.settings.recipient(state_dir, run)?
+    let at: i64 = vessel.store.now_ns()
+    let dir: str = "${vessel.registry.room()?}/${at}"
+    let why: str = vessel.registry.log_in(dir.clone(), host.clone(), username.clone(), password.clone(), run)
+    vessel.registry.drop(dir, run)
+    if why.len() > 0u64 { fail vessel.err.VError.BadRequest { message: "${host} does not accept this login: ${why}" } }
+    next.push(Login { host: host.clone(), username: username.clone(), sealed: vessel.settings.encrypt(public, password, run)?, at, by: principal.clone() })
+    vessel.store.set_meta(LOGINS.clone(), std.json.encode(next))?
+    vessel.store.insert_event(at, principal, role.clone(), "registry.set", host, "ok", username)?
+    let out = vessel.registry.list(role)?
+    out.new_key = new_key
+    out
+}
+
+pub fn remove(host: str, principal: str, role: str) -> vessel.registry.LoginList needs { sql.Db, std.sys.Clock } fails { vessel.err.VError } {
+    vessel.registry.require(role.clone(), "registry.remove")?
+    let gone: str = vessel.registry.named(host.trim().clone())
+    let next: Vec<Login> = []
+    let all: Vec<Login> = vessel.registry.logins()?
+    for l in all { if l.host != gone { next.push(l.clone()) } }
+    if next.len() == all.len() { fail vessel.err.VError.NotFound { what: "login for '${vessel.deploy.clip(gone, 100u64)}'" } }
+    vessel.store.set_meta(LOGINS.clone(), std.json.encode(next))?
+    vessel.store.insert_event(vessel.store.now_ns(), principal, role.clone(), "registry.remove", gone, "ok", "")?
+    vessel.registry.list(role)?
+}
