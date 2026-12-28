@@ -46,7 +46,7 @@ Background: [Vessel-Architecture.md](Vessel-Architecture.md) (design brief) · [
 - **Builds from GitHub:** `vessel build` builds a commit on the server with its Dockerfile or Railpack, within a memory limit, and deploys it; new commits can be built by themselves. See [Builds](docs/builds.md).
 - **Previews of pull requests:** each open pull request gets an address of its own, without anything of production, and disappears with it; forks wait for approval. See [Previews](docs/previews.md).
 - **Agent identity & roles:** RPC principals resolved from Unix peer uid in the `principals` table; roles `observer`, `deployment_agent`, `production_ci`, `edge_operator`, `administrator` with environment and digest restrictions. RPC authorization is checked before payload parsing; audit events export via `vessel audit list` / RPC `audit.list` (administrator only).
-- **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 6`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
+- **Durable operations:** control DB uses `PRAGMA synchronous = FULL` and versioned schema (`meta.schema_version = 7`; newer DB schemas are refused); daemon connection reads time out after 10 s; `vessel secrets sync` decrypts unique manifest secrets through fixed-argv `sops --decrypt --output`; Restic backup/restore runbook is verified (`docs/deployment.md`).
 - **Background jobs:** the daemon answers a deploy at once with a job ID and keeps answering while it runs; jobs cut off by a crash end as `failed` at the next start.
 - **Panel:** `vessel panel run` serves a page where people sign in, deploy, roll back, set variables and secrets, and start new apps on one or more servers. Each server's daemon applies their role; see [Panel](docs/panel.md).
 - **MCP server for assistants:** `vessel mcp` gives Claude Code and others tools to look, plan, deploy and roll back, with the role of the OS user who runs it. It never shows or takes secret values.
@@ -91,7 +91,7 @@ Then turn a server into a running Vessel, with a panel to sign in to:
 sudo vessel setup --install      # installs Docker if needed, starts the services, prints a link
 ```
 
-See [Set up a server](docs/deployment.md#set-up-a-server), and [Domains](docs/domains.md) to give apps an address with one token from Cloudflare. Or take the binary from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
+See [Set up a server](docs/deployment.md#set-up-a-server), and [Domains](docs/domains.md) to give apps an address with one token from Cloudflare. [Alerts](docs/monitoring.md) tell you when an app is down. Or take the binary from the [release page](https://github.com/dvaJi/vessel/releases/latest). To deploy you also need Docker with the Compose plugin, and `curl`.
 
 ```sh
 sudo vessel update --restart      # install the newest release and restart the services
@@ -166,8 +166,9 @@ The workflows have now run on GitHub Actions for `master` and `v0.0.1`: CI passe
 | `deploy.blood`, `plan.blood`, `edge.blood`, `compose.blood`, `exec.blood`, `settings.blood`, `secrets.blood` | Plan/apply, deploy/rollback, edge providers (memory + Cloudflare curl), Compose renderer, process runner, variables and secrets, SOPS sync hook |
 | `build*.blood`, `github.blood` | builds from GitHub |
 | `store.blood`, `model.blood`, `policy.blood`, `errors.blood`, `fleet.blood` | SQLite store (schema versioning, durable pragma), schemas/validation, role matrix, errors, inventory/fleet |
+| `monitor.blood` | What the server and its apps use, and alerts |
 | `tunnel.blood` | `vessel cloudflare`: the connection, its tunnel and the tunnel's rules |
-| `*_tests.blood` | 199 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
+| `*_tests.blood` | 206 tests (`blood test`); includes `daemon_tests.blood`, `edge_tests.blood`, `secrets_tests.blood` |
 | `docs/` | Documentation set starting at [docs/index.md](docs/index.md) |
 | `.github/workflows/`, `Dockerfile`, `.dockerignore`, `Makefile`, `scripts/` | CI/release, container image, local tasks, Linux/sshd e2e scripts |
 | `Vessel-Architecture.md`, `Vessel-Design-Review.md` | Background design brief and technical evaluation |

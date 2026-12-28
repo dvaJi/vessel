@@ -207,6 +207,16 @@ priv fn databases(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: 
 }
 
 /// Builds and the connection to GitHub. Each function checks the role itself.
+priv fn monitoring(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if req.op == "usage" { return std.json.encode(vessel.monitor.usage(who.role.clone())?) }
+    if req.op == "usage.history" { return std.json.encode(vessel.monitor.history(vessel.rpc.payload<vessel.monitor.HistoryRequest>(req)?, who.role.clone())?) }
+    if req.op == "alerts.list" { return std.json.encode(vessel.monitor.list(who.role.clone())?) }
+    if req.op == "alerts.set" { return std.json.encode(vessel.monitor.set(vessel.rpc.payload<vessel.monitor.SetRequest>(req)?, who.name.clone(), who.role.clone(), state_dir, run)?) }
+    if req.op == "alerts.remove" { return std.json.encode(vessel.monitor.remove(vessel.rpc.payload<vessel.monitor.NameRequest>(req)?.name.clone(), who.name.clone(), who.role.clone())?) }
+    if req.op == "alerts.test" { return std.json.encode(vessel.monitor.check(vessel.rpc.payload<vessel.monitor.NameRequest>(req)?.name.clone(), who.role.clone(), run)?) }
+    fail vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }
+}
+
 priv fn builds(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     if req.op == "build" {
         let prepared = vessel.build.prepare(vessel.rpc.payload<vessel.build.BuildRequest>(req)?, who.name.clone(), who.role.clone(), state_dir)?
@@ -476,6 +486,11 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
 
     if req.op == "build" || req.op.starts_with("build.") || req.op.starts_with("builder.") || req.op.starts_with("preview.") || req.op.starts_with("github.") {
         let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.builds(identity, req, state_dir, submit, run)?) } catch { e => Result.Err(e) }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op == "usage" || req.op == "usage.history" || req.op.starts_with("alerts.") {
+        let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.monitoring(identity, req, state_dir, run)?) } catch { e => Result.Err(e) }
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 

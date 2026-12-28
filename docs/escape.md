@@ -1,6 +1,6 @@
 # Manual escape path
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is removable. Everything it applies is ordinary files and Docker resources you can inspect and operate without the binary. This is the runbook for an operator when the CLI, daemon or laptop is unavailable. For interpreting errors first, see [Troubleshooting](troubleshooting.md); for command details see [CLI reference](cli.md).
 
@@ -117,8 +117,8 @@ The dump is `./restored/work/dump`. Load it with the database's own tool: `pg_re
 ## Control database backup and restore
 
 - Preferred: stop the daemon (or ensure no writes), then copy `vessel.db` (and any `-wal`/`-shm` files) to encrypted off-host storage with Restic. A consistent hot-copy alternative is `sqlite3 /var/lib/vessel/vessel.db ".backup '/var/backups/vessel.db.snapshot'"` or `VACUUM INTO`. A consistent copy requires no active writer unless you use those SQLite backup methods.
-- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 6`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
-- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 6`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
+- Restore: stop the daemon, put `vessel.db` back, start the daemon. Release Compose files under `<state-dir>/releases/` are needed for rollback; include them and `/etc/vessel/secrets` references in the backup set. Verify with `PRAGMA integrity_check` and `vessel status` (`schema_version: 7`); see the drilled Restic recipe in [Deployment and releases](deployment.md#secrets-backups-and-restore).
+- The SQLite schema uses `PRAGMA journal_mode = WAL`; `vessel.store.init_schema` sets `PRAGMA synchronous = FULL` and records `meta.schema_version = 7`. If the process is killed, committed WAL is replayed on reopen. A binary that finds a newer `schema_version` refuses to start (`unsupported`) — restore a matching backup or use the matching binary instead of downgrading.
 
 ## Removing Vessel while keeping workloads running
 

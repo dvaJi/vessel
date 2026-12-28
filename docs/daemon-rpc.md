@@ -1,6 +1,6 @@
 # Daemon and RPC
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 The daemon owns the per-host control database and executes deployments. Agents and CI reach it through `vessel rpc`, a DB-free stdio bridge that forwards one request line over a Unix-domain socket. Identity comes from the socket peer's **uid**, never from the request payload.
 
@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 - `vessel rpc` needs only stdio, `std.sys.Unix` and `std.sys.Net`; it opens **no database** (so it works as an unprivileged SSH forced command).
-- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 6`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
+- `vessel daemon` requires Linux or macOS (`std.sys.Unix` is `ENOSYS` on Windows → `unsupported`); it opens the DB from `--db` (default `.vessel/vessel.db`) and initializes the schema (including `PRAGMA synchronous = FULL` and `meta.schema_version = 7`). `--provider memory|cloudflare` and `--cloudflare-config PATH` choose the edge provider used by `apply` (default `memory`). It removes an existing socket path if present before listening (backlog 16), then accepts connections sequentially, handling one request/response per connection and closing it.
 - Local CLI mode is separate: it runs in-process against the local DB as principal `operator`/`administrator`. See [CLI reference](cli.md).
 
 ## Principals and identity
@@ -40,11 +40,11 @@ Keep `uid` values **unique** per principal (the lookup expects one row per uid).
 
 | Role | Ops allowed (RPC) | Environment restriction |
 |---|---|---|
-| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets`, `build.list`, `builder.get`, `github.status`, `cloudflare.status` | — |
+| `observer` | `status`, `servers.list`, `routes.list`, `placements.list`, `jobs.list`, `job.get`, `logs`, `history`, `settings.list`, `app.get`, `db.list`, `backup.list`, `backup.targets`, `build.list`, `builder.get`, `github.status`, `cloudflare.status`, `usage`, `usage.history`, `alerts.list` | — |
 | `deployment_agent` | those reads + `plan.create`, `deploy`, `rollback`, `settings.set`, `settings.unset`, `app.logs`, `app.restart`, `app.stop`, `app.start`, `db.connect`, `backup.run`, `backup.plan`, `build`, `build.log`, `build.auto` | none of these in `production` |
 | `production_ci` | those reads + `deploy`, `rollback`, `build` | no plan/apply; placements must already exist; production requires an image digest, or a build made on this server |
 | `edge_operator` | those reads + `plan.create`, `apply` | — |
-| `administrator` | everything; only this role may use `app.remove`, `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*` and `cloudflare.*` ops | — |
+| `administrator` | everything; only this role may use `app.remove`, `db.create`, `backup.target.set`, `backup.target.remove`, `restore`, `builder.set`, `audit.list` and the other `github.*`, `cloudflare.*` and `alerts.*` ops | — |
 | `panel` | nothing of its own except `whoami`; acts for a person with the role in `actor_role` | that role's |
 
 Denied calls return `{"ok":false,...,"error_code":"forbidden","error_message":"role '<role>' cannot ..."}`. Ops that mutate policy/state check the matrix inside the operation as well (`plan.create`, `apply`, `deploy`, `rollback`), so a direct RPC call cannot bypass role checks. RPC dispatch checks the role **before** decoding payloads for those ops, so an unauthorized caller always receives `forbidden` rather than a payload validation error.
@@ -102,6 +102,12 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `preview.approve` | the same and `{pr, commit}` | same as `preview.list` | administrator; `commit` in full, and the newest one |
 | `preview.remove` | the same and `{pr}` | same as `preview.list` | deployment_agent, also for an app in production, administrator |
 | `builder.get`, `builder.set` | `{memory="2g", cpus=0, minutes=45, cache="10g"}` | the same | read: observer+; change: administrator |
+| `usage` | ignored | `{host, apps: [{server, project, environment, workload, at, cpu, memory, max_memory}...], problems: [{key, title, since}...]}` | observer+ |
+| `usage.history` | `{server, project, environment="production", workload}`, or `{}` for the server itself | `{points: [{at, cpu, memory}...]}` | observer+; the last day, the highest of every five minutes |
+| `alerts.list` | ignored | `{channels: [{name, kind, chat, at, by, waiting, error}...], new_key}` | observer+; never the address |
+| `alerts.set` | `{name, kind, address, chat=""}` | same as `alerts.list` | administrator |
+| `alerts.test` | `{name}` | `{name, delivered, error}` | administrator |
+| `alerts.remove` | `{name}` | same as `alerts.list` | administrator |
 | `cloudflare.status` | `{check=false}` | `{connected, account, tunnel_id, tunnel_name, domains, at, by, error, new_key}` | observer+; only `check` looks at the running `cloudflared` |
 | `cloudflare.connect` | `{token="", account="", tunnel="", server=""}` | same as `cloudflare.status` | administrator; without `token` the stored one. The first time takes as long as the download of `cloudflared` |
 | `cloudflare.disconnect` | ignored | same as `cloudflare.status` | administrator |
@@ -135,7 +141,7 @@ Request/response examples:
 
 ```sh
 printf '{"v":1,"id":"r1","op":"status"}\n' | vessel rpc --socket /run/vessel/daemon.sock
-# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":6,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
+# {"v":1,"id":"r1","ok":true,"result":"{\"schema_version\":7,\"servers\":1,\"placements\":1,\"releases\":0,\"routes\":1,\"jobs\":0,\"plans\":1}","error_code":"","error_message":""}
 
 printf '{"v":1,"id":"r2","op":"routes.list","payload":"{\\"server\\":\\"hel-1\\"}"}\n' | vessel rpc --socket /run/vessel/daemon.sock
 

@@ -41,6 +41,8 @@ pub struct Args {
     pub tunnel: str = "",
     pub provider: str = "",
     pub cloudflare_config: str = "",
+    pub kind: str = "",
+    pub chat: str = "",
     pub source: str = "",
     pub base: str = "",
     pub port: str = "",
@@ -134,6 +136,9 @@ Commands:
   builds limits [--memory 2g] [--cpus N] [--minutes 45] [--cache 10g]
   cloudflare connect [--server NAME] [--account ID] [--tunnel ID]   (standard input: a token; empty: the stored one)
   cloudflare status | cloudflare disconnect
+  usage
+  alerts list | alerts test NAME | alerts remove NAME
+  alerts set NAME --kind discord|slack|telegram|ntfy|webhook [--chat ID]   (standard input: the address, for telegram the token of the bot)
   github connect [--app-id ID] [--api URL]   (standard input: a token, or the private key of the App)
   github status | github disconnect | github repos | github branches OWNER/NAME
   rollback WORKLOAD --server ALIAS --to RELEASE_ID [--env ENV] [--project NAME]
@@ -232,7 +237,7 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
     let i: u64 = 0u64
     while i < argv.len() {
         let t: str = argv.get_cloned(i) ?? ""
-        if t == "--db" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--tunnel" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
+        if t == "--db" || t == "--kind" || t == "--chat" || t == "--state-dir" || t == "--inventory" || t == "--server" || t == "--project" || t == "--env" || t == "--image" || t == "--ssh" || t == "--arch" || t == "--file" || t == "--plan" || t == "--to" || t == "--idempotency-key" || t == "--request-id" || t == "--role" || t == "--uid" || t == "--socket" || t == "--labels" || t == "--account" || t == "--tunnel" || t == "--provider" || t == "--cloudflare-config" || t == "--source" || t == "--base" || t == "--port" || t == "--workload" || t == "--host" || t == "--exposure" || t == "--dir" || t == "--email" || t == "--public-url" || t == "--access-team" || t == "--access-aud" || t == "--as" || t == "--memory" || t == "--target" || t == "--endpoint" || t == "--region" || t == "--bucket" || t == "--path" || t == "--access-key" || t == "--every" || t == "--at" || t == "--weekday" || t == "--keep" || t == "--into" || t == "--commit" || t == "--app-id" || t == "--api" || t == "--cpus" || t == "--minutes" || t == "--cache" {
             let value: Result<str, vessel.err.VError> = vessel.cli.take_value(argv.clone(), i, t.clone())
             let v = match value {
                 Result.Ok(v) => v,
@@ -286,6 +291,8 @@ pub fn parse_args(argv: Vec<str>) -> Result<vessel.cli.Args, vessel.err.VError> 
             else if t == "--into" { args.into = v }
             else if t == "--commit" { args.commit = v }
             else if t == "--app-id" { args.app_id = v }
+            else if t == "--kind" { args.kind = v }
+            else if t == "--chat" { args.chat = v }
             else if t == "--api" { args.api = v }
             else if t == "--cpus" { args.cpus = v }
             else if t == "--minutes" { args.minutes = v }
@@ -949,6 +956,32 @@ priv fn handle_github(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock
     0u8
 }
 
+priv fn handle_usage() -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { vessel.err.VError } {
+    let _ = vessel.cli.output(vessel.monitor.usage("administrator")?)
+    0u8
+}
+
+priv fn handle_alerts(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
+    let sub: str = args.words.get_cloned(1u64) ?? ""
+    let name: str = args.words.get_cloned(2u64) ?? ""
+    let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
+    if sub == "list" && name.len() == 0u64 {
+        let _ = vessel.cli.output(vessel.monitor.list("administrator")?)
+    } else if sub == "set" && name.len() > 0u64 {
+        let req = vessel.monitor.SetRequest { name, kind: args.kind.clone(), address: vessel.cli.read_stdin()?, chat: args.chat.clone() }
+        let _ = vessel.cli.output(vessel.monitor.set(req, who, "administrator", vessel.cli.state_dir_of(args.clone()), { spec => vessel.exec.live_run(spec) })?)
+    } else if sub == "remove" && name.len() > 0u64 {
+        let _ = vessel.cli.output(vessel.monitor.remove(name, who, "administrator")?)
+    } else if sub == "test" && name.len() > 0u64 {
+        let r = vessel.monitor.check(name, "administrator", { spec => vessel.exec.live_run(spec) })?
+        let _ = vessel.cli.output(r.clone())
+        return if r.delivered { 0u8 } else { 1u8 }
+    } else {
+        fail vessel.err.VError.BadRequest { message: "usage: vessel alerts list | set NAME --kind KIND [--chat ID] | test NAME | remove NAME" }
+    }
+    0u8
+}
+
 priv fn handle_cloudflare(args: vessel.cli.Args) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { vessel.err.VError } {
     let sub: str = args.words.get_cloned(1u64) ?? ""
     let who: str = vessel.deploy.LOCAL_PRINCIPAL.clone()
@@ -1009,6 +1042,10 @@ pub fn dispatch(argv: Vec<str>) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Fs,
         return vessel.cli.handle_builds(args)?
     } else if cmd == "previews" {
         return vessel.cli.handle_previews(args)?
+    } else if cmd == "usage" {
+        return vessel.cli.handle_usage()?
+    } else if cmd == "alerts" {
+        return vessel.cli.handle_alerts(args)?
     } else if cmd == "cloudflare" {
         return vessel.cli.handle_cloudflare(args)?
     } else if cmd == "github" {

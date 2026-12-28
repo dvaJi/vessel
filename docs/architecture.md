@@ -1,6 +1,6 @@
 # Architecture
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 Vessel is a lightweight, agent-native deployment platform written in Blood. One native binary provides a local CLI, a bridge mode (`vessel rpc`) and a per-host daemon mode (`vessel daemon`); each daemon owns its local state in SQLite and executes deployments with fixed-argv Docker Compose calls. The proposal background is [Vessel-Architecture.md](../Vessel-Architecture.md); the evidence and trade-offs behind these choices are in [Vessel-Design-Review.md](../Vessel-Design-Review.md).
 
@@ -17,6 +17,7 @@ Vessel is a lightweight, agent-native deployment platform written in Blood. One 
 | `vessel.proxy` (`proxy.blood`) | Which release each stable port leads to: private ports, `routes.json` rendered from the active releases, and the lease that keeps CLI and daemon from changing it at once. | `enable`, `disable`, `status`, `load`, `render_routes`, `pick_port` |
 | `vessel.relay` (`relay.blood`) | The proxy process, `vessel proxy run`: one thread and one poller, no database. Copies bytes unchanged and parses HTTP only to find where a request ends. | `serve`, `follow`, `read_request`, `read_response` |
 | `vessel.exec` (`exec.blood`) | Process execution abstraction (`RunSpec` / `RunResult`), live runner over `std.sys.Process`, fixed-argv builders. | `live_run`, `compose_pull`, `compose_up`, `probe`, `ssh_status` |
+| `vessel.monitor` (`monitor.blood`) | [Use and alerts](monitoring.md): measures once a minute, compares, and delivers messages from a table, so none is lost. | `tick`, `usage`, `history`, `set`, `check` |
 | `vessel.tunnel` (`tunnel.blood`) | The [connection to Cloudflare](domains.md): makes and runs the tunnel of this machine and changes its rules. Chooses the provider for each edge step. | `connect`, `status`, `disconnect`, `known`, `op`, `changed` |
 | `vessel.edge` (`edge.blood`) | Edge provider op/outcome types, the deterministic memory provider, and the Cloudflare fixed-argv `curl` provider (Access apps/policies, proxied DNS records). | `EdgeOp`, `EdgeOutcome`, `memory_provider`, `cloudflare_op`, `cf_curl_spec`, `failure` |
 | `vessel.plan` (`plan.blood`) | Plan creation (validation → hash → expiry → stored payload) and apply (ordered route provisioning with compensation). | `CreatePlanRequest`, `CreatePlanResult`, `ApplyRequest`, `ApplyResult` |
@@ -106,7 +107,7 @@ Rules enforced by the code today:
 
 ## Control-plane data model
 
-The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 6`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
+The SQLite schema is created idempotently by `vessel.store.init_schema()`, which also executes `PRAGMA synchronous = FULL` and records `meta.schema_version = 7`; opening a database whose recorded version is newer than the binary supports fails with `unsupported` (future migrations key off this version):
 
 | Table | Key fields | Notes |
 |---|---|---|
@@ -125,7 +126,8 @@ The SQLite schema is created idempotently by `vessel.store.init_schema()`, which
 | `backup_plans` | placement PK, `target`, `every`, `hour`, `weekday`, `keep_*`, `next_run` | Schedules, in UTC |
 | `backups` | `server`, `target`, `snapshot`, placement columns, `engine`, `db`, `kind`, `at`, `size` | Copy of the bucket's list; the bucket is the truth |
 | `events` | `id` PK, `at`, `principal`, `role`, `action`, `target`, `outcome`, `detail` | Audit trail for plan.create, apply, deploy, rollback, settings.set, settings.unset (names, never values); exported via `vessel audit list` / RPC `audit.list` (administrator only) |
-| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `6`; also the path and public half of the key for secrets |
+| `usage`, `problems`, `messages` | `name`+`at`; `key`; `id` | A day of measurements, what is wrong right now, and alerts that are not delivered yet |
+| `meta` | `key` PK, `value` | Control metadata; `schema_version` = `7`; also the path and public half of the key for secrets |
 | `principals` | `name` PK, `role`, `uid` | Daemon identity map (uid → principal + role) |
 
 `jobs.idempotency_key` is nullable with a UNIQUE index; empty keys are stored as SQL `NULL`, so non-idempotent jobs do not collide.
@@ -207,7 +209,7 @@ flowchart TD
 | Decision | Choice in this MVP | Rationale (details in [Design Review](../Vessel-Design-Review.md)) |
 |---|---|---|
 | Multi-server model | Independent per-host daemons; no always-on central controller | Servers keep serving accepted jobs when the laptop/CI/other servers are offline; bounded blast radius |
-| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 6`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
+| Persistence | `sql` + `sql.sqlite` over pure-Blood `bsqlite` (WAL, `synchronous=FULL`, `meta.schema_version = 7`) behind the `sql.Db` interface | No FFI capability needed; real SQLite format; durable replies; version gate allows future migrations; layer can be swapped to upstream SQLite through the same interface |
 | Edge provider | Deterministic `memory_provider` default plus a fixed-argv `curl` Cloudflare provider (Access apps/policies + proxied DNS CNAMEs) | Blood TLS/crypto is unaudited so API calls go through external `curl`; keeps token out of argv; fake-runner tests cover request logic; live Cloudflare flow still to be exercised |
 | Traffic ingress | Route records model exposure (`internal`/`access`/`public`); Compose publishes loopback-only ports for routed workloads; an optional proxy, a separate `vessel` process, takes over the same port | Direct cloudflared→loopback is the smallest design and stays the default. With the proxy an update is one atomic reload, tunnel and DNS never change, and apps stay reachable while the daemon restarts |
 | Transport | Fixed-argv `std.sys.Process` + `curl` + `ssh`; `vessel rpc` over Unix socket; no Docker socket in apps | Keeps privileged operations in a narrow executor; no shell interpolation |

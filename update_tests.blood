@@ -9,7 +9,7 @@ struct Box {
     newest: str = "v9.0.0",
     sum: str = SUM,
     says: str = "9.0.0",
-    schema: i64 = 6i64,
+    schema: i64 = vessel.store.SCHEMA_VERSION,
     /// A command that has this in it fails.
     broken: str = "",
     /// The new daemon ends at once. The one from before does not.
@@ -130,7 +130,7 @@ test "update: puts the old binary back when the daemon does not stay up" {
     assert said.contains("is back and runs")
     assert b.restored
     // An upgraded database would not open with the old one.
-    let newer = Box { crashes: true, schema: 7i64 }
+    let newer = Box { crashes: true, schema: vessel.store.SCHEMA_VERSION + 1i64 }
     assert why(ask(mut newer, "", false, true)).contains("was not put back")
     assert !newer.restored
 }
