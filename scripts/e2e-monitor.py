@@ -6,7 +6,7 @@
 Needs Docker with Compose, curl and age. The daemon looks once a minute and once when it starts, so this
 restarts it instead of waiting.
 """
-import atexit, http.server, json, os, shutil, subprocess, sys, tempfile, threading, time
+import atexit, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 BIN = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else "dist/vessel")
 TMP = tempfile.mkdtemp(prefix="vessel-mon.")
@@ -118,6 +118,9 @@ def main():
     h, a = u["host"], u["apps"][0]
     check("the server is measured", h["cores"] == os.cpu_count() and h["memory_total"] > h["memory"] > 2**20 and h["disk_total"] > h["disk"] > 0 and 0 <= h["cpu"] <= h["cores"] * 1000, h)
     check("the app is measured, with its limit", a["workload"] == "web" and 2**18 < a["memory"] < 2**26 and a["max_memory"] == 2**26, a)
+    # Its own memory, without the program's code. Every thread that keeps some of its own shows up here.
+    own = int(re.search(r"RssAnon:\s+(\d+)", open(f"/proc/{daemon.pid}/status").read())[1]) / 1024
+    check(f"the daemon stays small ({own:.1f} MB of its own)", own < 15, own)
     check("nothing is wrong", not u["problems"] and not got, (u["problems"], got))
 
     box = run("docker", "ps", "-q", "--filter", f"label=vessel.project={PROJECT}").stdout.strip()

@@ -1,0 +1,17 @@
+// vessel.heap - one memory pool for all threads of a service.
+namespace vessel.heap;
+
+pub extern service Glibc {
+    fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+}
+
+/// `M_ARENA_MAX` in glibc's malloc.h.
+const ARENA_MAX: i32 = -8i32
+
+/// Without this glibc gives every thread a pool of its own and keeps in each what that thread needed once.
+/// Vessel's threads mostly sleep, so they can share one. Call it before the first thread starts.
+pub fn share() needs { Glibc } {
+    if std.os.target() is .Linux {
+        let _ = Glibc.mallopt(ARENA_MAX, 1i32)
+    }
+}

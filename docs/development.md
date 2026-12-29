@@ -18,6 +18,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `main.blood` | Process entry; opens the DB for non-`rpc` commands and dispatches `vessel.cli` |
 | `cli.blood` | Argument parser, JSON envelopes, one handler per command, `dispatch`/`run`/`run_rpc` |
 | `daemon.blood` | Unix-socket daemon loop, timeout-bounded frame reads, peer-uid identity, provider selection, `vessel rpc` stdio bridge |
+| `heap.blood` | one memory pool for all threads of a service (glibc's `mallopt`, the only C function that Vessel calls) |
 | `rpc.blood` | Request/response envelope, role-checked (before payload decode) op dispatch |
 | `panel.blood`, `panel_auth.blood`, `panel_store.blood`, `panel_ssh.blood`, `panel_assets.blood` | `vessel panel`: requests, sign-in, its database, servers over SSH, and the page as raw strings |
 | `lifecycle.blood` | stop, start and remove an app or database |
@@ -54,7 +55,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
 | `scripts/e2e-settings.sh` | Variables and secrets with real containers and the real `age` (needs Docker and `age`) |
-| `scripts/e2e-monitor.py` | [Use and alerts](monitoring.md) with real Docker and a stand-in for the chat service (needs `age` and `curl`; about 100 seconds) |
+| `scripts/e2e-monitor.py` | [Use and alerts](monitoring.md) with real Docker and a stand-in for the chat service, and the daemon's own memory (needs `age` and `curl`; about 100 seconds) |
 | `scripts/e2e-cloudflare.py` | The [connection to Cloudflare](domains.md) against a stand-in for its API, with the real `cloudflared` (needs Docker, `age` and `curl`) |
 | `scripts/e2e-builds.py app\|dockerfile\|interrupted\|railpack\|preview` | `app`: a GitHub App against a stand-in (needs `age` and `openssl`). The others build `scripts/fixtures/build` from GitHub (also need Docker with Buildx, and `REPO`, `BRANCH`, `COMMIT`, `GITHUB_TOKEN`) |
 | `scripts/e2e-databases.py KIND [restores\|crashes]` | One kind of database (`sqlite`, `postgres`, `mysql`, `mongodb`, `valkey`) with real containers, Restic and an S3 server (needs Docker and `age`). Without a part it runs both |
