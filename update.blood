@@ -5,7 +5,7 @@
 namespace vessel.update;
 
 /// The release workflow refuses a tag that differs from it. package.blood has the same number.
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 pub const RELEASES_URL: str = "https://github.com/dvaJi/vessel/releases"
 pub const UNIT_DIR: str = "/etc/systemd/system"
 const SHORT_NS: u64 = 60_000_000_000u64
