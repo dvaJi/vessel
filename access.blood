@@ -48,6 +48,36 @@ priv fn principals(db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult)
     match vessel.model.decode_json<Vec<vessel.store.PrincipalRow>>(vessel.setup.own("vessel", ["--db", db.clone(), "principal", "list"], "cannot read the roles", run)?) { Result.Ok(v) => v, Result.Err(e) => fail e }
 }
 
+/// Makes a user that a key can be bound to, or checks the one that is there.
+priv fn ready_user(user: str, about: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) fails { vessel.err.VError } {
+    if !vessel.access.there(user.clone(), run) {
+        // sshd starts the bound command through the shell, so there has to be one.
+        let _ = vessel.update.must(["useradd", "--system", "--user-group", "--create-home", "--home-dir", "/var/lib/${user}", "--shell", "/bin/sh", "--comment", about.clone(), user.clone()], SHORT_NS, "cannot make the user '${user}'", run)?
+        // `*` is no password, but unlike `!` it does not lock the user out of sshd.
+        let _ = vessel.update.must(["usermod", "-p", "*", user.clone()], SHORT_NS, "cannot prepare the user '${user}'", run)?
+    }
+    let home: str = (vessel.update.must(["getent", "passwd", user.clone()], SHORT_NS, "cannot find '${user}'", run)?.trim().split(":")).get_cloned(5u64) ?? ""
+    if home != "/var/lib/${user}" { fail vessel.err.VError.Conflict { message: "the user '${user}' was not made by Vessel" } }
+}
+
+/// The user of panels on other machines. The panel of this one has another.
+const REMOTE_PANEL: str = "vessel-remote"
+
+/// Lets a panel on another machine in, beside those that are. Returns its user.
+pub fn let_panel_in(key: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str fails { vessel.err.VError } {
+    let user: str = REMOTE_PANEL.clone()
+    vessel.access.ready_user(user.clone(), "Vessel panel on another machine", run)?
+    let uid: str = vessel.update.must(["id", "-u", user.clone()], SHORT_NS, "cannot find '${user}'", run)?.trim()
+    let _ = vessel.setup.own("vessel", ["--db", vessel.setup.DB.clone(), "principal", "add", "remote-panel", "--role", vessel.policy.ROLE_PANEL.clone(), "--uid", uid], "cannot register the panel", run)?
+    let r = run(vessel.exec.RunSpec {
+        argv: ["sh", "-c", r#"set -e; h="/var/lib/$1"; d="$h/.ssh"; f="$d/authorized_keys"; chown root:root "$h"; chmod 755 "$h"; install -d -m 755 -o root -g root "$d"; line="$(cat)"; touch "$f"; chmod 644 "$f"; grep -qxF -e "$line" "$f" || printf '%s\n' "$line" >> "$f""#, "sh", user.clone()],
+        stdin: "${vessel.panel.ssh.authorized_line(vessel.access.plain_key(key)?)}\n", timeout_ns: SHORT_NS,
+    })
+    if !r.ok { fail vessel.err.VError.Execution { message: "cannot write the key of the panel: ${r.stderr.trim()}" } }
+    let _ = vessel.update.must(["usermod", "-aG", "vessel", user.clone()], SHORT_NS, "cannot let the panel reach the daemon", run)?
+    user
+}
+
 /// Lets somebody in, or changes their key and role.
 pub fn add(name: str, role: str, key: str, db: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.access.Granted fails { vessel.err.VError } {
     let user: str = vessel.access.user_of(name.clone())?
@@ -59,14 +89,7 @@ pub fn add(name: str, role: str, key: str, db: str, run: (vessel.exec.RunSpec) -
     // The panel, a CI user and so on have a name there too, which must stay theirs.
     let now: str = run(vessel.exec.RunSpec { argv: ["id", "-u", user.clone()], timeout_ns: SHORT_NS }).stdout.trim()
     for p in vessel.access.principals(db.clone(), run)? { if p.name == name && "${p.uid}" != now { fail vessel.err.VError.Conflict { message: "the name '${name}' is taken by something else on this server; choose another" } } }
-    if !vessel.access.there(user.clone(), run) {
-        // sshd starts the bound command through the shell, so there has to be one.
-        let _ = vessel.update.must(["useradd", "--system", "--user-group", "--create-home", "--home-dir", "/var/lib/${user}", "--shell", "/bin/sh", "--comment", "Vessel access of ${name}", user.clone()], SHORT_NS, "cannot make the user '${user}'", run)?
-        // `*` is no password, but unlike `!` it does not lock the user out of sshd.
-        let _ = vessel.update.must(["usermod", "-p", "*", user.clone()], SHORT_NS, "cannot prepare the user '${user}'", run)?
-    }
-    let home: str = (vessel.update.must(["getent", "passwd", user.clone()], SHORT_NS, "cannot find '${user}'", run)?.trim().split(":")).get_cloned(5u64) ?? ""
-    if home != "/var/lib/${user}" { fail vessel.err.VError.Conflict { message: "the user '${user}' was not made by Vessel" } }
+    vessel.access.ready_user(user.clone(), "Vessel access of ${name}", run)?
     // The role first: a key without one could not do anything yet.
     let uid: str = vessel.update.must(["id", "-u", user.clone()], SHORT_NS, "cannot find '${user}'", run)?.trim()
     let _ = vessel.setup.own("vessel", ["--db", db.clone(), "principal", "add", name.clone(), "--role", role.clone(), "--uid", uid], "cannot register '${name}'", run)?

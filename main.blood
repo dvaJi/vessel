@@ -4,6 +4,9 @@ namespace vessel
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv: Vec<str> = std.os.args()
+        // Started by ssh, with its question as the only word. See vessel.panel.setup.
+        let asked: str = std.sys.Env.var_non_empty(vessel.panel.setup.ASKPASS.clone()) ?? ""
+        if asked.len() > 0u64 && argv.len() == 1u64 { return if vessel.cli.emit(asked) { 0u8 } else { 1u8 } }
         let sub_name: str = ""
         let cmd_name: str = match vessel.cli.parse_args(argv.clone()) {
             Result.Ok(a) => { sub_name = a.words.get_cloned(1u64) ?? ""; a.words.get_cloned(0u64) ?? "" }

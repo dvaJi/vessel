@@ -24,6 +24,7 @@ priv fn host(mut b: Box, spec: vessel.exec.RunSpec) -> vessel.exec.RunResult {
         if !found { return no }
     }
     if line.starts_with("id -u vessel") && !b.calls.contains("made") { out = "998\n" }
+    if line == "getent passwd vessel-remote" { out = "vessel-remote:x:997:997::/var/lib/vessel-remote:/bin/sh\n" }
     if line == "id -u" { out = "${b.uid}\n" }
     if line.starts_with("stat ") { out = "0\n" }
     if line == "uname -m" { out = "x86_64\n" }
@@ -138,4 +139,19 @@ test "a service that was set up in another way is refused" {
     // More options are fine.
     let more: str = vessel.setup.daemon_unit().replace("--state-dir /var/lib/vessel/state", "--state-dir /var/lib/vessel/state --provider cloudflare")
     assert vessel.setup.fits(more, "vessel", ["--db /var/lib/vessel/vessel.db", "daemon"])
+}
+
+test "with the key of another panel there is no panel here, and the key is bound" {
+    let key: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJrM0Vw6lHq0m3Yq0y3nX4m0mJ8bq7a0f8e5d2c1b0aZ"
+    let b = Box { gone: ["getent"] }
+    assert why(go(mut b, vessel.setup.Request { exe: vessel.setup.EXE, panel_key: "x; reboot" })).contains("not a public key")
+    assert untouched(b.clone())
+    b = Box {}
+    match go(mut b, vessel.setup.Request { exe: vessel.setup.EXE, panel_key: "${key} vessel-panel" }) {
+        Result.Ok(x) => { assert x.ready && x.user == "vessel-remote" && x.link == "" && x.created == ["vessel-proxy", "vessel"] }
+        Result.Err(e) => { assert e == "" }
+    }
+    assert did(b.clone(), "principal add remote-panel --role panel")
+    assert did(b.clone(), "usermod -aG vessel vessel-remote")
+    assert !did(b.clone(), "vessel-panel")
 }

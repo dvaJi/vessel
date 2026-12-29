@@ -162,6 +162,9 @@ jobs:
       - name: "Integration test: vessel setup (real systemd and Docker, a deploy from the panel)"
         run: sudo timeout 300 python3 scripts/e2e-setup.py dist/vessel
 
+      - name: "Integration test: adding a server with its password (sshd, sudo, systemd)"
+        run: sudo timeout 300 python3 scripts/e2e-remote.py dist/vessel
+
   apps:
     name: Deploy the ready-made apps
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}

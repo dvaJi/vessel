@@ -25,6 +25,10 @@ pub struct Config {
     /// `https://panel.example.com`, or "" when the panel is only reached as 127.0.0.1.
     pub public_url: str = "",
     pub access: vessel.panel.auth.Access = vessel.panel.auth.Access {},
+    /// The panel's own environment, for commands that get something added to it.
+    pub env: Vec<str> = [],
+    /// Path of this binary, which ssh runs to get a password.
+    pub exe: str = "/usr/local/bin/vessel",
 }
 
 @derive(std.Eq)
@@ -74,7 +78,9 @@ struct PlanRequest { server: str = "", manifest: vessel.model.Manifest }
 @derive(std.Json)
 struct NewServer { name: str = "", host: str = "", port: i64 = 22i64, user: str = "", host_key: str = "", cloudflared: bool = false, arch: str = "amd64", tunnel_id: str = "" }
 @derive(std.Json)
-struct ServersPage { servers: Vec<vessel.panel.store.ServerRow>, zones: Vec<vessel.panel.store.ZoneRow>, authorized_line: str }
+struct ServersPage { servers: Vec<vessel.panel.store.ServerRow>, zones: Vec<vessel.panel.store.ZoneRow>, authorized_line: str, setup_command: str }
+@derive(std.Json)
+struct SetupServer { name: str = "", server: NewServer = NewServer {}, password: str = "", look: bool = false }
 @derive(std.Json)
 struct Named { name: str = "" }
 @derive(std.Json)
@@ -304,12 +310,23 @@ priv fn act(cfg: vessel.panel.Config, me: vessel.panel.store.PersonRow, action: 
         let line: str = if have {
             vessel.panel.ssh.authorized_line(try { std.sys.Fs.read_text(key.clone())? } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${key}'" } })
         } else { "" }
-        return std.json.encode(ServersPage { servers: vessel.panel.store.servers()?, zones: vessel.panel.store.zones()?, authorized_line: line })
+        let by_hand: str = if have { vessel.panel.setup.by_hand(vessel.access.plain_key(try { std.sys.Fs.read_text(key.clone())? } catch { _ => fail vessel.err.VError.Storage { message: "cannot read '${key}'" } })?) } else { "" }
+        return std.json.encode(ServersPage { servers: vessel.panel.store.servers()?, zones: vessel.panel.store.zones()?, authorized_line: line, setup_command: by_hand })
     }
     if action == "server.scan" {
         let s = vessel.panel.row_of(vessel.panel.decoded<NewServer>(body)?)?
         if s.host.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "a host is required" } }
         return std.json.encode(vessel.panel.ssh.scan(cfg.dir.clone(), s, run)?)
+    }
+    if action == "server.setup" {
+        let q = vessel.panel.decoded<SetupServer>(body)?
+        let s = vessel.panel.row_of(q.server.clone())?
+        if s.host.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "a host is required" } }
+        if !vessel.panel.ssh.valid_host_key(s.host_key.clone()) { fail vessel.err.VError.BadRequest { message: "the host key has to be confirmed first" } }
+        if vessel.panel.store.server(s.name.clone())?.is_some() { fail vessel.err.VError.Conflict { message: "there is a server '${s.name}' already" } }
+        let r: Result<vessel.panel.setup.Progress, vessel.err.VError> = try { Result.Ok(vessel.panel.setup.run(cfg.dir.clone(), s.clone(), cfg.exe.clone(), q.password.clone(), q.look, run)?) } catch { e => Result.Err(e) }
+        if !q.look { vessel.panel.store.note(now, me.name.clone(), "server.setup", "${s.name}: ${s.user}@${s.host}", if r is Result.Ok(_) { "ok" } else { "failed" })? }
+        match r { Result.Ok(p) => { return std.json.encode(p) }, Result.Err(e) => fail e }
     }
     if action == "server.add" {
         let s = vessel.panel.row_of(vessel.panel.decoded<NewServer>(body)?)?
@@ -386,7 +403,7 @@ struct Target { server: str = "", name: str = "" }
 pub fn waits_for(action: str, body: str) -> str {
     let t: Target = match vessel.model.decode_json<Target>(body) { Result.Ok(t) => t, Result.Err(_) => return "" }
     if action == "call" || action == "plan" { return t.server.clone() }
-    if action == "server.scan" || action == "server.add" || action == "server.check" { return t.name.clone() }
+    if action == "server.scan" || action == "server.setup" || action == "server.add" || action == "server.check" { return t.name.clone() }
     ""
 }
 
@@ -432,7 +449,7 @@ pub layer Desk(cfg: vessel.panel.Config, waiting: std.sync.Shared<std.sync.Mutex
         let answer: vessel.panel.Answer = try {
             // `Unix` cannot be shared between threads, so every request takes its own.
             provide { sql.sqlite.Open("${cfg.dir}/panel.db", .{}), std.sys.Unix.Live } {
-                vessel.panel.respond(cfg, q, { spec => vessel.exec.live_run(spec) })
+                vessel.panel.respond(cfg, q, { spec => vessel.exec.live_run_in(cfg.env, spec) })
             }
         } catch { _ => vessel.panel.refused(500u16, "storage", "the panel cannot open its database") }
         if server.len() > 0u64 { std.sync.Shared.with_mutex(waiting, { mut w => vessel.panel.leave(mut w, server) }) }

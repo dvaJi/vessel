@@ -1,0 +1,134 @@
+// vessel.panel.setup - sets up Vessel on another machine with a user and password, which are used and not kept.
+//
+// The work runs on that machine by itself and writes a log there, so it goes on when a connection breaks. The
+// page asks how far it is, each time with the password that only the page remembers. Afterwards the panel's own
+// key opens the daemon there and nothing else.
+namespace vessel.panel.setup;
+
+/// ssh asks a program for the password; this variable makes `vessel` that program. See vessel.main.
+pub const ASKPASS: str = "VESSEL_ASKPASS"
+const TIMEOUT_NS: u64 = 25_000_000_000u64
+const MARK: str = "vessel-setup "
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Progress {
+    /// none, running, done or failed.
+    pub state: str,
+    pub arch: str = "amd64",
+    pub log: str = "",
+}
+
+/// Prints how far it is, and tidies up once it worked. `$d` belongs to root alone.
+const LOOK: str = r#"d=/var/lib/vessel-setup
+s=none
+# First whether it runs: it writes `done` before it ends.
+if [ -e "$d/pid" ]; then if kill -0 "$(cat "$d/pid")" 2>/dev/null; then s=running; else s=failed; fi; fi
+if [ -e "$d/done" ]; then if [ "$(cat "$d/done")" = 0 ]; then s=done; else s=failed; fi; fi
+echo "vessel-setup $s $(uname -m)"
+[ ! -e "$d/log" ] || tail -c 6000 "$d/log"
+[ "$s" != done ] || rm -rf "$d""#
+
+/// What runs there by itself. `$1` is the panel's public key.
+const WORK: str = r#"(
+set -e
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root DEBIAN_FRONTEND=noninteractive
+if ! command -v curl >/dev/null; then
+  echo "Installing curl"
+  if command -v apt-get >/dev/null; then apt-get update -qq; apt-get install -y -qq curl ca-certificates; else dnf install -y -q curl; fi
+fi
+if [ ! -x /usr/local/bin/vessel ]; then
+  echo "Downloading Vessel"
+  curl -fsSL --proto =https --retry 2 -o /var/lib/vessel-setup/install.sh https://vesselops.dev/install.sh
+  # Its hint about the next step is not for here; errors are on the other stream.
+  INSTALL_DIR=/usr/local/bin sh /var/lib/vessel-setup/install.sh >/dev/null
+fi
+if ! /usr/local/bin/vessel help | grep -q -e --panel-key; then
+  echo "The Vessel on this server is too old for this. Run there: sudo vessel update"
+  exit 1
+fi
+echo "Setting up Docker and Vessel. This can take a few minutes."
+/usr/local/bin/vessel setup --install --panel-key "$1"
+)
+echo $? > /var/lib/vessel-setup/done"#
+
+/// Starts the work unless it runs. A directory of an earlier try goes.
+priv fn start_script(key: str) -> str {
+    let work: str = vessel.apps.sh_quote(WORK.clone())
+    let quoted: str = vessel.apps.sh_quote(key)
+    let begin: str = r#"d=/var/lib/vessel-setup
+umask 077
+if [ -e "$d/done" ] || ! kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null; then
+  rm -rf "$d"
+  mkdir "$d" || exit 1
+"#
+    let end: str = r#" >"$d/log" 2>&1 </dev/null &
+  echo $! > "$d/pid"
+fi
+"#
+    "${begin}  setsid sh -c ${work} vessel-setup ${quoted}${end}${LOOK}"
+}
+
+/// The one line that does the same for somebody who is on that machine already.
+pub fn by_hand(public_key: str) -> str {
+    "curl -fsSL https://vesselops.dev/install.sh | sudo sh && sudo vessel setup --install --panel-key ${vessel.apps.sh_quote(public_key.trim().clone())}"
+}
+
+/// `script` as root on `s`. The password goes to ssh through the environment of that one process, and to sudo
+/// on standard input: in no argument, no file and no script.
+pub fn command(dir: str, s: vessel.panel.store.ServerRow, known: str, askpass: str, password: str, script: str) -> vessel.exec.RunSpec {
+    // The first value of an option counts, so these stand before the usual ones.
+    let argv: Vec<str> = ["ssh", "-o", "BatchMode=no", "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1"]
+    let usual: Vec<str> = vessel.panel.ssh.base(dir, s.clone(), known, s.name.clone(), "yes")
+    for i in 1u64..usual.len() { argv.push(usual[i].clone()) }
+    let run: str = "sh -c ${vessel.apps.sh_quote(script)}"
+    let root: bool = s.user == "root"
+    if root { argv.push("-n") }
+    for w in ["--", s.host.clone(), if root { run } else { "sudo -S -p '' ${run}" }] { argv.push(w.clone()) }
+    vessel.exec.RunSpec {
+        argv, stdin: if root { "" } else { "${password}\n" }, timeout_ns: TIMEOUT_NS,
+        env: ["SSH_ASKPASS=${askpass}", "SSH_ASKPASS_REQUIRE=force", "DISPLAY=:0", "${ASKPASS}=${password}"],
+    }
+}
+
+priv fn parsed(text: str) -> Option<vessel.panel.setup.Progress> {
+    // A login script may print something first.
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        if !lines[i].starts_with(MARK) { continue }
+        let words: Vec<str> = lines[i].trim().split(" ")
+        let log: Vec<str> = []
+        for j in (i + 1u64)..lines.len() { log.push(lines[j].clone()) }
+        let machine: str = words.get_cloned(2u64) ?? ""
+        return Option.Some(Progress { state: words.get_cloned(1u64) ?? "", arch: if machine == "aarch64" || machine == "arm64" { "arm64" } else { "amd64" }, log: std.text.join(log, "\n").trim().clone() })
+    }
+    Option.None
+}
+
+/// What went wrong, for a person.
+priv fn reason(s: vessel.panel.store.ServerRow, r: vessel.exec.RunResult, password: str) -> str {
+    if r.timed_out { return "it did not answer in time" }
+    if r.stderr.contains("Permission denied") { return "it does not accept this user and password. Many servers take only keys; then choose the way with a command" }
+    if r.stderr.contains("Host key verification failed") || r.stderr.contains("IDENTIFICATION HAS CHANGED") { return "it has another host key than the one you confirmed" }
+    if r.stderr.contains("not in the sudoers") || r.stderr.contains("not allowed to") || r.stderr.contains("incorrect password") { return "'${s.user}' may not use sudo there with this password; use root or another user" }
+    if r.stderr.contains("sudo: not found") || r.stderr.contains("sudo: command not found") { return "there is no sudo there, so sign in as root" }
+    let last: str = ""
+    for line in r.stderr.split("\n") { if line.trim().len() > 0u64 { last = line.trim().clone() } }
+    // Only a word this long can be recognized; a short one could be part of anything.
+    if password.len() > 3u64 { last = last.replace(password, "***") }
+    if last.len() > 0u64 { vessel.deploy.clip(last, 300u64) } else { "ssh ended with ${r.exit_code}" }
+}
+
+/// Starts the setup on `s`, or with `look` only asks how far it is. `s.host_key` was confirmed by a person.
+pub fn run(dir: str, s: vessel.panel.store.ServerRow, askpass: str, password: str, look: bool, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.panel.setup.Progress needs { std.sys.Fs, std.sys.Random } fails { vessel.err.VError } {
+    if password.len() == 0u64 || password.len() > 1024u64 || password.contains("\n") || password.contains("\u{0}") { fail vessel.err.VError.BadRequest { message: "the password is empty or has characters that do not belong there" } }
+    let key: str = try { std.sys.Fs.read_text("${vessel.panel.ssh.key_path(dir.clone())}.pub")? } catch { _ => fail vessel.err.VError.Conflict { message: "the panel has no SSH key: ssh-keygen is missing on its machine" } }
+    let script: str = if look { LOOK.clone() } else { vessel.panel.setup.start_script(vessel.access.plain_key(key)?) }
+    let known: str = "${dir}/setup-${vessel.panel.auth.token()?}"
+    vessel.panel.ssh.put_file(known.clone(), "${s.name} ${s.host_key}\n")?
+    let r: vessel.exec.RunResult = run(vessel.panel.setup.command(dir, s.clone(), known.clone(), askpass, password.clone(), script))
+    let _ = try { std.sys.Fs.remove(known)?; true } catch { _ => false }
+    match vessel.panel.setup.parsed(r.stdout.clone()) {
+        Option.Some(p) => p,
+        Option.None => fail vessel.err.VError.Execution { message: "cannot set up '${s.host}': ${vessel.panel.setup.reason(s, r, password)}" },
+    }
+}

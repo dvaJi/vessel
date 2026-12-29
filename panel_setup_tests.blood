@@ -1,0 +1,52 @@
+namespace vessel.panel.setup_tests;
+
+priv const KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJrM0Vw6lHq0m3Yq0y3nX4m0mJ8bq7a0f8e5d2c1b0aZ"
+
+priv fn server(user: str) -> vessel.panel.store.ServerRow {
+    vessel.panel.store.ServerRow { name: "hel-1", host: "203.0.113.7", port: 22i64, user: user.clone(), host_key: KEY.clone(), cloudflared: 0i64, arch: "amd64", tunnel_id: "" }
+}
+
+/// Answers like a server that prints `stdout` and `stderr`, or says what was wrong with the call.
+priv fn tried(user: str, password: str, stdout: str, stderr: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let p = vessel.panel.setup.run("/p", vessel.panel.setup_tests.server(user), "/usr/local/bin/vessel", password.clone(), false, { s =>
+            // Arguments are visible to every process.
+            if std.text.join(s.argv.clone(), " ").contains(password.clone()) { return vessel.exec.RunResult { stderr: "the password is an argument" } }
+            vessel.exec.RunResult { ok: stdout.len() > 0u64, exit_code: if stdout.len() > 0u64 { 0i64 } else { 255i64 }, stdout: stdout.clone(), stderr: stderr.clone() }
+        })?
+        "${p.state} ${p.arch} ${p.log}"
+    } catch { e => vessel.err.detail(e.clone()).message.clone() }
+}
+
+test "a password goes to ssh and sudo, and nowhere else" {
+    let root = vessel.panel.setup.command("/p", vessel.panel.setup_tests.server("root"), "/p/k", "/bin/vessel", "pa ss'w", "echo 'x'")
+    assert root.stdin == ""
+    assert root.env.contains("VESSEL_ASKPASS=pa ss'w")
+    assert root.env.contains("SSH_ASKPASS_REQUIRE=force")
+    let line: str = std.text.join(root.argv.clone(), " ")
+    assert !line.contains("pa ss")
+    // The first value of an option is the one that ssh takes.
+    assert line.starts_with("ssh -o BatchMode=no -o PubkeyAuthentication=no")
+    assert line.contains("StrictHostKeyChecking=yes")
+    assert !line.contains("sudo")
+    let other = vessel.panel.setup.command("/p", vessel.panel.setup_tests.server("ann"), "/p/k", "/bin/vessel", "pa ss'w", "echo 'x'")
+    assert other.stdin == "pa ss'w\n"
+    assert other.argv[other.argv.len() - 1u64].starts_with("sudo -S -p '' sh -c ")
+    assert !std.text.join(other.argv.clone(), " ").contains("pa ss")
+}
+
+test "what a server says becomes a state or a reason" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/id_ed25519.pub", "${KEY} vessel-panel\n")?
+        assert vessel.panel.setup_tests.tried("root", "hunter22", "Welcome!\nvessel-setup running aarch64\nInstalling curl\n", "") == "running arm64 Installing curl"
+        assert vessel.panel.setup_tests.tried("root", "hunter22", "vessel-setup done x86_64\n", "") == "done amd64 "
+        assert vessel.panel.setup_tests.tried("root", "hunter22", "", "root@h: Permission denied (publickey).").contains("take only keys")
+        assert vessel.panel.setup_tests.tried("ann", "hunter22", "", "ann is not in the sudoers file.").contains("may not use sudo")
+        assert vessel.panel.setup_tests.tried("ann", "hunter22", "", "sh: hunter22: odd") == "cannot set up '203.0.113.7': sh: ***: odd"
+        assert vessel.panel.setup_tests.tried("ann", "", "x", "").contains("password is empty")
+        assert vessel.panel.setup_tests.tried("ann", "a\nb", "x", "").contains("do not belong")
+        // Nothing of it stays.
+        assert std.sys.Fs.list("/p")?.len() == 1u64
+    }
+}

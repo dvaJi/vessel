@@ -426,6 +426,8 @@ Serves the Unix-socket RPC endpoint (Linux/macOS only; Windows fails with `unsup
 
 ### `vessel setup [NAME] [--install] [--server ALIAS]`
 
+With `--panel-key KEY` the machine gets no panel of its own, and the panel on [another machine](panel.md#more-servers) that has this key may use it. The answer then has `user` and no `link`.
+
 Sets this machine up as a server: the daemon, the [proxy](deployment.md#updates-without-a-gap) and the [panel](panel.md) as systemd services, and this machine in the panel. Linux, as root. [Set up a server](deployment.md#set-up-a-server) says what it does. `NAME` is the first administrator of the panel (default `admin`), `--server` what the panel calls this machine (default its host name).
 
 - `--install` also installs what is missing: Docker with [Docker's own script](https://docs.docker.com/engine/install/ubuntu/#install-using-the-convenience-script), and `curl`, `age`, `openssl` and `ssh` with apt or dnf.

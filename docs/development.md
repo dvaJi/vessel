@@ -49,6 +49,7 @@ This guide is for changing the Vessel MVP: toolchain setup, commands, the cross-
 | `scripts/e2e-linux.sh`, `scripts/e2e-sshd.sh` | Linux integration checks: daemon socket/RPC/audit/secrets sync; sshd forced-command identity path (run as root) |
 | `scripts/e2e-apps.sh` | Deploys the [ready-made apps](apps.md) with real Docker and checks each one (run as root; name apps to run only those) |
 | `scripts/e2e-setup.py` | `vessel setup` with real systemd and Docker, then a deploy from the panel; as root, on a machine without Vessel |
+| `scripts/e2e-remote.py` | adding a server with its password: a panel, a real sshd, sudo, systemd and Docker; as root, on a machine without Vessel |
 | `scripts/e2e-update.sh` | `vessel update` with real systemd services; as root, on a machine without Vessel |
 | `scripts/e2e-relay.py`, `scripts/e2e-gapless.sh` | The proxy with unusual clients and apps (needs only python3); deploys without a gap under constant traffic (needs Docker) |
 | `scripts/e2e-panel.py` | The panel with two servers, one of them behind a real sshd (needs Docker, `age`, `curl` and OpenSSH; no root) |
@@ -219,7 +220,7 @@ The Cloudflare adapter is implemented in `edge.blood` (`cloudflare_op`, `cf_curl
 - [ ] Daemon/edge/secrets changes: run `scripts/e2e-linux.sh dist/vessel` (and `sudo scripts/e2e-sshd.sh dist/vessel` when touching identity/sshd paths)
 - [ ] Proxy or deploy changes: run `python3 scripts/e2e-relay.py dist/vessel` and `scripts/e2e-gapless.sh dist/vessel`
 - [ ] Changes to the panel, the role `panel` or `app.*`: run `python3 scripts/e2e-panel.py dist/vessel`
-- [ ] Changes to `setup` or `update`: run `scripts/e2e-setup.py` and `scripts/e2e-update.sh` as root, on a machine without Vessel
+- [ ] Changes to `setup` or `update`: run `scripts/e2e-setup.py`, `scripts/e2e-remote.py` and `scripts/e2e-update.sh` as root, on a machine without Vessel
 - [ ] Changes to variables, secrets or the Compose file: run `scripts/e2e-settings.sh dist/vessel`
 - [ ] Build succeeds (`blood build vessel.main -o dist/vessel`)
 - [ ] Docs updated and linked from [docs/index.md](index.md) (and this page's relevant section)
