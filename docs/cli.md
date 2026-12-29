@@ -441,7 +441,7 @@ You can run it again. Services that are there are listed in `kept` and their fil
 
 ### `vessel version` / `--version`
 
-`{"version":"0.3.0","schema_version":7}`. `schema_version` is that of the control database.
+`{"version":"0.4.0","schema_version":7}`. `schema_version` is that of the control database.
 
 ### `vessel update [--check] [--to v0.2.0] [--restart]`
 
