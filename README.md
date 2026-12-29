@@ -64,17 +64,17 @@ Vessel is a pre-alpha MVP for agents, CI and small teams. The others are finishe
 | Web page | panel, optional | full panel | full panel | full panel |
 | Builds from Git | yes, GitHub only | yes | yes | yes |
 | Preview for pull requests | yes, GitHub only | yes | yes | yes |
-| Domains and certificates | Cloudflare Access and DNS | built in | Traefik | Traefik or Caddy |
+| Domains and certificates | through a Cloudflare tunnel, automatic | built in | Traefik | Traefik or Caddy |
 | Ready-made apps | 6 templates | yes | yes | yes |
 | Managed databases | 4 kinds, encrypted backups to S3 or R2 | yes | yes | yes |
 | Update without a gap | yes, without volumes (optional proxy) | yes, without volumes | with a Swarm health check | rolling, not for Compose |
 | Rollback | yes | yes | yes | yes |
 | Several servers | one panel, a daemon per host | one panel | one panel | one panel |
 | For assistants | MCP, JSON CLI and RPC | MCP, CLI, API | MCP, CLI, API | MCP, CLI, API |
-| Idle memory (PSS) | 7.5 MB | 45 MB | 354 MB | 649 MB |
+| Idle memory (PSS) | 32 MB | 45 MB | 354 MB | 649 MB |
 | Licence | MIT | Apache-2.0 | Apache-2.0, except `/proprietary` | Apache-2.0 |
 
-Memory: Vessel's daemon alone, measured by us on a laptop; the proxy and the panel that `vessel setup` also starts add about 16 MB, and `cloudflared` is not counted; the others are from [Gocker's benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md), which counts their built-in web servers and databases too. Full table with sources: [docs/comparison.md](docs/comparison.md).
+Memory: Vessel's daemon alone, measured by us on a laptop; the proxy and the panel that `vessel setup` also starts add about 13 MB, and `cloudflared` is not counted; the others are from [Gocker's benchmark](https://github.com/boracomet/gocker/blob/main/docs/BENCHMARK.md), which counts their built-in web servers and databases too. Full table with sources: [docs/comparison.md](docs/comparison.md).
 
 ## Install
 

@@ -258,6 +258,8 @@ canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%
 .rail code { color: #e6e6e6; }
 .invariants { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px var(--gap); margin-top: 28px; }
 .invariants strong { display: block; color: var(--paper); font-weight: 400; }
+.features { margin-top: 0; }
+.features code { color: #e6e6e6; }
 
 /* ── footprint: a server's memory as a tank ────────────────────────────── */
 

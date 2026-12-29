@@ -172,6 +172,30 @@ rollback --to 1: release 1 recreated, HTTP 200 on 127.0.0.1:18080`;
 </section>`;
 }
 
+/** What a person can do with it, each with its guide. */
+function features(): string {
+  const items: Array<[string, string, string]> = [
+    ["domains", "Domains", "Connect Cloudflare once with a token. After that an address is a name you type; Vessel makes the tunnel and the DNS records."],
+    ["builds", "Builds from GitHub", "Build each commit on your server, from a Dockerfile or without one. Pull requests can get an address of their own."],
+    ["compose", "Compose files", "Paste one, or run <code>vessel up compose.yaml</code>. Passwords in it become encrypted secrets. Private registries work too."],
+    ["databases", "Databases and backups", "PostgreSQL, MySQL, MongoDB and Valkey, with encrypted backups to S3 or R2 and a restore button."],
+    ["tasks", "Tasks, logs and terminals", "Run a command on a schedule or before each deploy, follow a log, or open a terminal in a running app."],
+    ["monitoring", "Alerts and resource use", "A message in Discord, Slack, Telegram or ntfy when an app is down or a disk is full, and another when it is over."],
+    ["remote", "From your computer", "<code>vessel login</code> once, then <code>up</code>, <code>ps</code>, <code>logs</code> and <code>rollback</code> over your own SSH key."],
+    ["panel", "Panel for several servers", "People sign in with a role. Add another server with its password, or with one command to paste there."],
+  ];
+  return `<section class="band" id="features">
+  <div class="rail-copy">
+    <h2>What you can run with it</h2>
+    <p>For people in the panel, and for agents on the command line.</p>
+    <a class="rail-link" href="/docs/">All guides ${ARROW_SVG}</a>
+  </div>
+  <div class="stage">
+    <ul class="invariants features">${items.map(([id, title, text]) => `<li><strong><a href="/docs/${id}.html">${title}</a></strong> ${text}</li>`).join("")}</ul>
+  </div>
+</section>`;
+}
+
 function trustBoundary(): string {
   return `<section class="band" id="trust">
   <div class="rail-copy">
@@ -198,7 +222,7 @@ function trustBoundary(): string {
       </li>
       <li>
         <div class="rail-tag">Actuator</div>
-        <div class="rail-body"><h3>vessel daemon on your host</h3><p>Fixed-argv Docker Compose, curl probes, and Cloudflare API calls. SQLite with WAL, <code>synchronous=FULL</code>, and schema version 3.</p></div>
+        <div class="rail-body"><h3>vessel daemon on your host</h3><p>Fixed-argv Docker Compose, curl probes, and Cloudflare API calls. SQLite with WAL, <code>synchronous=FULL</code>.</p></div>
       </li>
     </ol>
     <ul class="invariants">
@@ -221,7 +245,7 @@ function footprint(): string {
   return `<section class="band" id="footprint">
   <div class="rail-copy">
     <h2>Your server is for your apps</h2>
-    <p>The Vessel daemon rests at ${tools[0].mb} MB. The <a href="/docs/panel.html">panel</a> is optional. There is no database server and no container of its own to keep running.</p>
+    <p>The Vessel daemon rests at ${tools[0].mb} MB. The <a href="/docs/panel.html">panel</a> is optional. There is no database server to keep running, and no container except <code>cloudflared</code> if you connect Cloudflare.</p>
     <a class="rail-link" href="/docs/comparison.html">Full comparison ${ARROW_SVG}</a>
   </div>
   <div class="stage">
@@ -230,9 +254,9 @@ function footprint(): string {
     <div class="tanks" data-exhibit="tanks" role="group" aria-label="Idle memory of four tools, drawn to scale"><canvas aria-hidden="true"></canvas>${tanks}</div>
     <p class="tanks-note">Not measured on the same machine: Vessel on our laptop, the others from <a href="/docs/comparison.html#idle-memory">Gocker's benchmark</a>. The others do more, such as serving your apps' traffic. Vessel leaves that to <code>cloudflared</code>, which is not counted here. Nor is the operating system.</p>
     <dl class="facts">
-      <div><dt>the whole program on disk, Linux x86-64</dt><dd>5.9 MB</dd></div>
-      <div><dt>to download, compressed</dt><dd>3.0 MB</dd></div>
-      <div><dt>containers for itself</dt><dd>0</dd></div>
+      <div><dt>the whole program on disk, Linux x86-64</dt><dd>10.8 MB</dd></div>
+      <div><dt>to download, compressed</dt><dd>5.0 MB</dd></div>
+      <div><dt>containers for itself, without Cloudflare</dt><dd>0</dd></div>
       <div><dt>database servers. State is kept in SQLite</dt><dd>0</dd></div>
     </dl>
   </div>
@@ -279,7 +303,7 @@ function proof(): string {
         <thead><tr><th scope="col">Check</th><th scope="col">Where</th><th scope="col">Result</th></tr></thead>
         <tbody>
           <tr><th scope="row">Tests, v0.0.1</th><td>Windows x64, Linux x64, Linux arm64</td><td>${stamp("45/45")} and 0 lint findings</td></tr>
-          <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Linux x64, Linux arm64</td><td>${stamp("193/193")} with background jobs, the panel, the proxy, secrets, databases, backups, builds and previews</td></tr>
+          <tr><th scope="row">Tests, ${RELEASE_TAG}</th><td>Linux x64, Linux arm64</td><td>${stamp("232/232")} with background jobs, the panel, the proxy, secrets, databases, backups, builds, previews, tasks, alerts and Compose files</td></tr>
           <tr><th scope="row">CI end to end</th><td>GitHub Actions, Ubuntu 24.04</td><td>${stamp("pass")} daemon socket, RPC, audit, secrets sync, sshd forced command, Docker build</td></tr>
           <tr><th scope="row">Release</th><td>GitHub and GHCR</td><td>${stamp("shipped")} x86-64 and ARM64 binaries, multi-arch image</td></tr>
           <tr><th scope="row">Real host, v0.0.1</th><td>Hetzner cpx12, Ubuntu 24.04</td><td>${stamp("pass")} systemd daemon, nginx deploy, release 2, rollback</td></tr>
@@ -295,6 +319,7 @@ function proof(): string {
         <li>The <a href="/docs/panel.html">panel</a> has not been tried with a real Cloudflare Access account. CI tests every change, against real Docker except for the <a href="/docs/mcp.html">MCP server</a>; they have not run on a server for a longer time yet.</li>
         <li>Updates without a gap need the optional <a href="/docs/deployment.html#updates-without-a-gap">proxy</a> and an app without a volume.</li>
         <li>The daemon answers one connection at a time and runs one deploy at a time.</li>
+        <li>Connecting a <a href="/docs/domains.html">domain</a> with one token has not been tried with a real Cloudflare account. CI uses the real <code>cloudflared</code> and a stand-in for Cloudflare's API.</li>
         <li>macOS is untested. Windows runs the local CLI only.</li>
       </ul>
     </div>
@@ -348,6 +373,7 @@ export function renderHome(): string {
 ${hero()}
 <div class="shell">
 ${deploy()}
+${features()}
 ${footprint()}
 ${speed()}
 ${howItMoves()}

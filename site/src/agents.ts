@@ -109,12 +109,16 @@ To set up a whole server, install with \`sudo sh\` and run \`sudo vessel setup -
 
 Ask the human before running installers or changing a host if your harness requires it.
 
+### From another computer
+
+After a person let your key in with \`vessel access add\`, run \`vessel login USER@HOST\` once. Then \`vessel up FILE [--dry-run]\` plans, applies and deploys only what changed, also from a \`compose.yaml\`. \`vessel ps\`, \`logs\`, \`history\`, \`rollback\`, \`env\` and \`usage\` act on that server; add \`--json\` for JSON. Details: ${SITE_URL}/docs/remote.md.
+
 ## Safe operating flow
 
-1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 6\`.
-2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. For the Cloudflare provider, the inventory JSON also carries \`zones[].zone_id\` and \`servers[].tunnel_id\`.
+1. Confirm context: \`vessel --db /var/lib/vessel/vessel.db status\` or RPC \`status\`. Version and schema should be \`schema_version: 7\`.
+2. Inventory: \`vessel server list\`, \`vessel zone add NAME --account ID\`. Without a Cloudflare connection of the server, \`--provider cloudflare\` also needs \`zones[].zone_id\` and \`servers[].tunnel_id\` in the inventory JSON.
 3. Plan: \`vessel plan --file vessel.json [--server ALIAS]\`. Fix every issue returned as \`bad_request\` before continuing. Never edit the stored plan payload. For n8n, Uptime Kuma, Umami, Grafana, Vaultwarden or Forgejo, \`vessel app new NAME --server ALIAS --host HOSTNAME --exposure public|access\` writes the manifest and prints the steps.
-4. Apply: \`vessel apply --plan ID [--provider memory|cloudflare] [--cloudflare-config PATH]\`. Default provider is \`memory\`; \`cloudflare\` uses fixed-argv curl and a 0600 config file. Check returned routes and states. A hostname that the app has and the manifest no longer names is taken away with its DNS record. The plan lists it as \`unroute\`; ask a person before you apply that.
+4. Apply: \`vessel apply --plan ID\`. On a server connected with \`vessel cloudflare connect\` (a person gives the token) this makes the DNS records and the rules of its tunnel. Without a connection the provider is \`memory\`, which changes nothing outside, or \`--provider cloudflare --cloudflare-config PATH\` with a 0600 config file and a tunnel set up by hand. Check returned routes and states. A hostname that the app has and the manifest no longer names is taken away with its DNS record. The plan lists it as \`unroute\`; ask a person before you apply that.
 5. Deploy: \`vessel deploy WORKLOAD --server ALIAS --image IMAGE [--env ENV]\`. Production requires an immutable \`@sha256:\` digest. A workload with \`git\` in its manifest has no image: use \`vessel build WORKLOAD --server ALIAS\` instead. Use idempotency keys for retries.
 6. Verify: \`vessel job get ID\`, \`vessel history WORKLOAD --server ALIAS\`, \`vessel routes list\`, \`vessel logs WORKLOAD --server ALIAS\`. Audit via RPC \`audit.list\` or local \`vessel audit list\` (administrator only).
 7. Roll back: \`vessel rollback WORKLOAD --server ALIAS --to RELEASE_ID [--dry-run]\`.
@@ -132,22 +136,22 @@ Request line (one per connection, maximum 64 KiB):
 Payloads are JSON-encoded strings. Response:
 
 \`\`\`json
-{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":6,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
+{"v":1,"id":"req-1","ok":true,"result":"{\\"schema_version\\":7,\\"servers\\":1,\\"placements\\":0,\\"releases\\":0,\\"routes\\":0,\\"jobs\\":0,\\"plans\\":0}","error_code":"","error_message":""}
 \`\`\`
 
-Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`db.list\`, \`db.create\`, \`db.connect\`, \`backup.list\`, \`backup.targets\`, \`backup.target.set\`, \`backup.target.remove\`, \`backup.plan\`, \`backup.run\`, \`restore\`, \`build\`, \`build.list\`, \`build.log\`, \`build.auto\`, \`preview.list\`, \`preview.approve\`, \`preview.remove\`, \`app.stop\`, \`app.start\`, \`app.remove\`, \`builder.get\`, \`builder.set\`, \`github.status\`, \`github.app\`, \`github.token\`, \`github.disconnect\`, \`github.repos\`, \`github.branches\`, \`audit.list\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
+Ops: \`status\`, \`servers.list\`, \`routes.list\`, \`job.get\`, \`logs\`, \`history\`, \`plan.create\`, \`apply\`, \`deploy\`, \`rollback\`, \`settings.list\`, \`settings.set\`, \`settings.unset\`, \`db.list\`, \`db.create\`, \`db.connect\`, \`backup.list\`, \`backup.targets\`, \`backup.target.set\`, \`backup.target.remove\`, \`backup.plan\`, \`backup.run\`, \`restore\`, \`build\`, \`build.list\`, \`build.log\`, \`build.auto\`, \`preview.list\`, \`preview.approve\`, \`preview.remove\`, \`app.stop\`, \`app.start\`, \`app.remove\`, \`builder.get\`, \`builder.set\`, \`github.status\`, \`github.app\`, \`github.token\`, \`github.disconnect\`, \`github.repos\`, \`github.branches\`, \`audit.list\`, \`alerts.list\`, \`alerts.remove\`, \`alerts.set\`, \`alerts.test\`, \`app.get\`, \`app.logs\`, \`app.restart\`, \`app.run\`, \`cloudflare.connect\`, \`cloudflare.disconnect\`, \`cloudflare.status\`, \`image.resolve\`, \`jobs.list\`, \`placements.list\`, \`registry.list\`, \`registry.remove\`, \`registry.set\`, \`usage\`, \`usage.history\`, \`whoami\`, plus \`fleet.status\` on CLI. Unknown ops return \`bad_request\`. Errors use codes \`bad_request\`, \`not_found\`, \`conflict\`, \`forbidden\`, \`storage\`, \`execution\`, \`unsupported\`.
 
-The \`db.*\`, \`backup.*\` and \`restore\` ops create databases and back them up. Also, \`build\` builds an app from its GitHub repository and ends with a line \`deploy: job N\` in its output; poll that job as well. The \`preview.*\` ops show the previews of an app's pull requests, allow one commit of a fork, or remove one; they name the app, not the preview. Also, \`app.stop\` and \`app.start\` stop and start an app or database, and \`app.remove\` removes it for good (administrators; its volume stays unless \`delete_data\` is true, so ask a person first). Also, the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
+The \`db.*\`, \`backup.*\` and \`restore\` ops create databases and back them up. Also, \`build\` builds an app from its GitHub repository and ends with a line \`deploy: job N\` in its output; poll that job as well. The \`preview.*\` ops show the previews of an app's pull requests, allow one commit of a fork, or remove one; they name the app, not the preview. Also, \`app.stop\` and \`app.start\` stop and start an app or database, and \`app.remove\` removes it for good (administrators; its volume stays unless \`delete_data\` is true, so ask a person first). Also, the \`settings.*\` ops set variables and secrets (\`secret: true\`). A secret can be replaced but never read back, and a change needs a deploy. Also, \`app.run\` runs a command or a task in a container of the app, and \`app.logs\` follows its log; what a command prints can hold data of the app. Also, \`deploy\` and \`rollback\` answer at once with a queued job. Poll \`job.get\` until its state is \`done\` or \`failed\`; do not treat the first reply as success.
 
 Roles and capabilities (checked before payload decode on mutating ops):
 
 | Role | Allowed ops | Environment rule |
 | --- | --- | --- |
-| observer | status, servers.list, routes.list, job.get, logs, history, settings.list, db.list, backup.list, backup.targets, build.list, preview.list, builder.get, github.status | none |
-| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset, app.stop, app.start, db.connect, backup.run, backup.plan, build, build.log, build.auto, preview.remove | not production, except preview.remove |
+| observer | whoami, status, servers.list, placements.list, routes.list, jobs.list, job.get, app.get, logs, history, usage, usage.history, alerts.list, settings.list, db.list, backup.list, backup.targets, build.list, preview.list, builder.get, github.status, cloudflare.status | none |
+| deployment_agent | reads + plan.create, deploy, rollback, settings.set, settings.unset, app.stop, app.start, app.restart, app.run, app.logs, db.connect, backup.run, backup.plan, build, build.log, build.auto, preview.remove | not production, except preview.remove |
 | production_ci | reads + deploy, rollback, build | production requires a digest or a build of this server; cannot plan/apply |
 | edge_operator | reads + plan.create, apply | none |
-| administrator | everything, including audit.list, db.create, backup.target.set, backup.target.remove, restore, builder.set and the other github.* ops | none |
+| administrator | everything, including audit.list, db.create, backup.target.set, backup.target.remove, restore, builder.set, cloudflare.connect, alerts.set, registry.*, image.resolve and the other github.* ops | none |
 | panel | only for the web panel: acts for the person it names, with that person's role | that role's |
 
 Identity comes from the Unix socket peer uid and the \`principals\` table. Payloads cannot choose a principal or role; only the web panel may name the person it asks for. A stalled connection is closed after a 10 second read deadline. Production images must contain \`@sha256:\`.
@@ -165,10 +169,10 @@ Identity comes from the Unix socket peer uid and the \`principals\` table. Paylo
 
 ## Boundaries you must state honestly
 
-- Cloudflare provider: Access apps/policies and proxied DNS records are implemented and fake-runner tested. Live DNS create, conflict refusal, compensation delete, tunnel delivery and HTTP 200 are verified on vesselops.dev. Access success has not been enabled on the test account (Zero Trust Free needs a billing method); its refusal path is verified. Tunnel ingress rules are pre-provisioned; Vessel does not rewrite tunnel configuration.
+- Cloudflare provider: Access apps/policies and proxied DNS records are implemented and fake-runner tested. Live DNS create, conflict refusal, compensation delete, tunnel delivery and HTTP 200 are verified on vesselops.dev. Access success has not been enabled on the test account (Zero Trust Free needs a billing method); its refusal path is verified. \`vessel cloudflare connect\`, which makes the tunnel and keeps its rules, is tested in CI against a stand-in for Cloudflare's API and not yet with a real account.
 - Platforms: Linux x86-64 verified in CI and on a live host; Linux arm64 verified in CI; Windows local CLI verified; macOS untested.
-- Daemon: reads are bounded but one connection is handled at a time. Long deploys block later connections.
-- No dashboard, no central controller, no TLS on the socket, no Docker socket in applications.
+- Daemon: reads are bounded but one connection is handled at a time. Deploys run in the background; \`apply\` holds up later connections.
+- The panel is optional. No central controller, no TLS on the socket, no Docker socket in applications.
 
 ## Endpoints
 
@@ -215,7 +219,7 @@ Hard rules:
   - Do not bypass stale/expired plan checks. On apply failure inspect routes (access_only, rolled_back) and compensate.
   - Ask a human before deleting data, rotating tokens, or changing host access.
 
-Honest boundaries: zero live Cloudflare Access success run (needs billing method); macOS untested; daemon serial connections; tunnel ingress is pre-provisioned.
+Honest boundaries: zero live Cloudflare Access success run (needs billing method); macOS untested; daemon serial connections; vessel cloudflare connect not yet tried with a real account.
 `;
 }
 
@@ -231,7 +235,7 @@ Vessel is one native binary that turns an agent's intent into a checked plan, an
 - Release ${RELEASE_TAG} (${RELEASE_URL}), container image \`${GHCR_IMAGE}:${RELEASE_TAG}\`
 - Written in Blood ${BLOOD_VERSION}, MIT license
 - Linux x86-64 and arm64 binaries, Windows local CLI, macOS untested
-- ${RELEASE_TAG}: 193 passing tests on Linux x64 and Linux arm64, and CI against real Docker; not yet tried on a live host
+- ${RELEASE_TAG}: 232 passing tests on Linux x64 and Linux arm64, and CI against real Docker; not yet tried on a live host
 - v0.0.1: 45 passing tests on Windows x64, Linux x64 and Linux arm64; live Hetzner host proof; Cloudflare DNS + tunnel verified on this domain
 
 ## Install
@@ -241,6 +245,10 @@ curl -fsSL ${SITE_URL}/install.sh | sh
 \`\`\`
 
 The installer fetches the latest Linux release, verifies SHA-256 against \`SHA256SUMS.txt\`, and installs the binary. On a new server, run it with \`sudo sh\` instead, then \`sudo vessel setup --install\`: it starts the daemon, the proxy and the panel, and prints a one-time sign-in link.
+
+## What it does
+
+Domains through one Cloudflare token, builds and previews from GitHub, Compose files, private registries, databases with encrypted backups, scheduled tasks, live logs, terminals, alerts, resource use, and a panel for several servers. The guides are listed below.
 
 ## Three moves
 
@@ -274,6 +282,14 @@ function docsLinks(): string {
     `- [Architecture](${SITE_URL}/docs/architecture.md)`,
     `- [CLI reference](${SITE_URL}/docs/cli.md)`,
     `- [Manifests and Compose](${SITE_URL}/docs/manifest.md)`,
+    `- [Domains with Cloudflare](${SITE_URL}/docs/domains.md)`,
+    `- [Databases and backups](${SITE_URL}/docs/databases.md)`,
+    `- [Builds from GitHub](${SITE_URL}/docs/builds.md)`,
+    `- [Compose files and private images](${SITE_URL}/docs/compose.md)`,
+    `- [Tasks, logs and terminals](${SITE_URL}/docs/tasks.md)`,
+    `- [Use and alerts](${SITE_URL}/docs/monitoring.md)`,
+    `- [From your computer](${SITE_URL}/docs/remote.md)`,
+    `- [Panel](${SITE_URL}/docs/panel.md)`,
     `- [Daemon and RPC](${SITE_URL}/docs/daemon-rpc.md)`,
     `- [MCP server](${SITE_URL}/docs/mcp.md)`,
     `- [Deployment and releases](${SITE_URL}/docs/deployment.md)`,
