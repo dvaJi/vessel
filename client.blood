@@ -56,7 +56,14 @@ pub struct Wish {
     /// Read from --file or --inventory, for `up`.
     pub manifest: str = "",
     pub inventory: str = "",
-    /// Standard input, for `env secret`.
+    /// `manifest` is a Compose file, and this the .env beside it.
+    pub is_compose: bool = false,
+    pub dotenv: str = "",
+    pub server: str = "",
+    pub host: str = "",
+    pub exposure: str = "",
+    pub service: str = "",
+    /// Standard input, for `env secret` and `registry add`.
     pub stdin: str = "",
 }
 
@@ -64,7 +71,7 @@ pub struct Wish {
 /// meaning with --db or --server, or without a login; `short` says that neither is so.
 pub fn takes(cmd: str, short: bool) -> bool {
     let own: Vec<str> = ["login", "logins", "logout", "use", "ps", "up", "env", "jobs", "whoami", "restart", "run", "tasks", "terminal"]
-    let shared: Vec<str> = ["deploy", "build", "rollback", "stop", "start", "remove", "logs", "history", "usage"]
+    let shared: Vec<str> = ["deploy", "build", "rollback", "stop", "start", "remove", "logs", "history", "usage", "registry"]
     own.contains(cmd.clone()) || (short && shared.contains(cmd.clone()))
 }
 
@@ -324,7 +331,7 @@ priv fn env(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>,
     }
     if w.json { say(std.json.encode(r)); return }
     say("changed: ${std.text.join(r.changed.clone(), ", ")}")
-    if r.new_key.len() > 0u64 { say("this was the first secret of the server. Copy ${r.new_key} from it to somewhere safe: without that file nobody can read the secrets of a backup") }
+    if r.new_key.len() > 0u64 { say(vessel.client.key_note(r.new_key.clone())) }
     for n in r.redeploy_needed { if n.workload == p.workload { say("the app gets it with the next deploy: vessel deploy ${p.project}/${p.workload}@${p.environment}") } }
 }
 
@@ -366,9 +373,71 @@ priv fn logs(p: vessel.client.Place, w: vessel.client.Wish, ask: (str) -> Result
     }
 }
 
+priv fn key_note(path: str) -> str { "this was the first secret of the server. Copy ${path} from it to somewhere safe: without that file nobody can read the secrets of a backup" }
+
+pub const REGISTRY_USAGE: str = "usage: vessel registry list | add HOST USERNAME (the password or token on standard input) | remove HOST"
+
+priv fn registry(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>, say: (str) -> ()) needs { std.sys.Clock } fails { vessel.err.VError } {
+    let sub: str = w.words.get_cloned(1u64) ?? ""
+    let host: str = w.words.get_cloned(2u64) ?? ""
+    let username: str = w.words.get_cloned(3u64) ?? ""
+    let list: vessel.registry.LoginList = if sub == "add" && username.len() > 0u64 {
+        vessel.client.call<vessel.registry.LoginList>("registry.set", std.json.encode(vessel.registry.SetRequest { host, username, password: w.stdin.clone() }), ask)?
+    } else if sub == "remove" && host.len() > 0u64 {
+        vessel.client.call<vessel.registry.LoginList>("registry.remove", std.json.encode(vessel.registry.HostRequest { host }), ask)?
+    } else if (sub == "list" || sub == "") && host.len() == 0u64 {
+        vessel.client.call<vessel.registry.LoginList>("registry.list", "", ask)?
+    } else { fail vessel.err.VError.BadRequest { message: REGISTRY_USAGE.clone() } }
+    if w.json { say(std.json.encode(list)); return }
+    let rows: Vec<Vec<str>> = [["REGISTRY", "USER", "BY", "WHEN"]]
+    for l in list.registries { rows.push([l.host.clone(), l.username.clone(), l.by.clone(), vessel.client.ago(l.at, vessel.store.now_ns())]) }
+    say(if rows.len() == 1u64 { "no logins for registries" } else { vessel.client.table(rows) })
+    if list.new_key.len() > 0u64 { say(vessel.client.key_note(list.new_key.clone())) }
+}
+
+/// What a Compose file says, with the exact images of right now.
+priv fn from_compose(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>, say: (str) -> ()) -> vessel.composefile.Import fails { vessel.err.VError } {
+    let destination: str = w.server.clone()
+    if destination.len() == 0u64 {
+        let names: Vec<str> = []
+        for s in vessel.client.call<vessel.rpc.ServersResult>("servers.list", "", ask)?.servers { names.push(s.alias.clone()) }
+        if names.len() != 1u64 { fail vessel.err.VError.BadRequest { message: "name the server that runs it with --server${if names.len() > 0u64 { " (${std.text.join(names, ", ")})" } else { "" }}" } }
+        destination = names[0].clone()
+    }
+    let made = vessel.composefile.read(vessel.composefile.Request {
+        text: w.manifest.clone(), dotenv: w.dotenv.clone(), destination, project: w.project.clone(), environment: if w.environment.len() > 0u64 { w.environment.clone() } else { "production" },
+        host: w.host.clone(), exposure: w.exposure.clone(), service: w.service.clone(),
+    })?
+    for i in 0..made.manifest.workloads.len() {
+        made.manifest.workloads[i].image = vessel.client.call<vessel.registry.Image>("image.resolve", std.json.encode(vessel.registry.ImageRequest { image: made.manifest.workloads[i].image.clone() }), ask)?.image.clone()
+    }
+    if !w.json { for n in made.notes { say("note: ${n}") } }
+    made
+}
+
+/// Sets the secrets that a Compose file came with. One that is there already stays: data may depend on it.
+priv fn keep_secrets(m: vessel.model.Manifest, secrets: Vec<vessel.composefile.Secret>, w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>, say: (str) -> ()) fails { vessel.err.VError } {
+    let there: Vec<vessel.settings.SettingView> = vessel.client.call<vessel.settings.ListResult>("settings.list", std.json.encode(vessel.settings.ListRequest { server: m.destination.clone(), project: m.project.clone(), environment: m.environment.clone() }), ask)?.settings.clone()
+    for x in m.workloads {
+        let values: Vec<vessel.settings.NamedValue> = []
+        for s in secrets {
+            if s.workload != x.name { continue }
+            let have: bool = false
+            for t in there { if t.workload == x.name && t.name == s.name && t.secret { have = true } }
+            if have { if !w.json { say("${x.name}: the secret ${s.name} stays as it was; change it with: vessel env secret ${x.name} ${s.name}") } } else { values.push(vessel.settings.NamedValue { name: s.name.clone(), value: s.value.clone() }) }
+        }
+        if values.len() == 0u64 { continue }
+        let made = vessel.client.call<vessel.settings.ChangeResult>("settings.set", std.json.encode(vessel.settings.SetRequest { server: m.destination.clone(), project: m.project.clone(), environment: m.environment.clone(), workload: x.name.clone(), secret: true, values: values.clone() }), ask)?
+        if !w.json { for v in values { say("${x.name}: the secret ${v.name} is set") }; if made.new_key.len() > 0u64 { say(vessel.client.key_note(made.new_key.clone())) } }
+    }
+}
+
 /// Plans, applies and deploys what a manifest says. An app that is like that already is left alone.
 priv fn up(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>, say: (str) -> ()) -> bool needs { std.sys.Clock } fails { vessel.err.VError } {
-    let m: vessel.model.Manifest = match vessel.model.decode_json<vessel.model.Manifest>(w.manifest.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
+    let made: vessel.composefile.Import = if w.is_compose { vessel.client.from_compose(w.clone(), ask, say)? } else {
+        vessel.composefile.Import { manifest: match vessel.model.decode_json<vessel.model.Manifest>(w.manifest.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e } }
+    }
+    let m: vessel.model.Manifest = made.manifest.clone()
     let inv: vessel.model.Inventory = if w.inventory.len() > 0u64 {
         match vessel.model.decode_json<vessel.model.Inventory>(w.inventory.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
     } else {
@@ -397,6 +466,7 @@ priv fn up(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>, 
     if w.dry_run { return true }
     let done = vessel.client.call<vessel.plan.ApplyResult>("apply", std.json.encode(vessel.plan.ApplyRequest { plan_id: plan.plan_id }), ask)?
     for l in done.left { if !w.json { say("still there: ${l}") } }
+    if made.secrets.len() > 0u64 { vessel.client.keep_secrets(m.clone(), made.secrets.clone(), w.clone(), ask, say)? }
     for x in m.workloads {
         let p = Place { server: m.destination.clone(), project: m.project.clone(), environment: m.environment.clone(), workload: x.name.clone() }
         if same.contains(x.name.clone()) { if !w.json { say("${x.name}: nothing to deploy") }; continue }
@@ -415,6 +485,7 @@ pub fn command(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VErro
         return true
     }
     if cmd == "ps" { vessel.client.ps(w, ask, say)?; return true }
+    if cmd == "registry" { vessel.client.registry(w, ask, say)?; return true }
     if cmd == "up" { return vessel.client.up(w, ask, say)? }
     if cmd == "env" { vessel.client.env(w, ask, say)?; return true }
     if cmd == "usage" {

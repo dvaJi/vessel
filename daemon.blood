@@ -356,6 +356,7 @@ pub fn serve(socket_path: str, db_path: str, state_dir: str, provider: str, clou
     let base: Vec<str> = vessel.exec.base_env()
     let _ = vessel.deploy.recover_interrupted({ spec => vessel.exec.live_run_in(base, spec) })?
     vessel.build.sweep(state_dir.clone(), { spec => vessel.exec.live_run_in(base, spec) })?
+    vessel.registry.sweep({ spec => vessel.exec.live_run_in(base, spec) })?
     let exists: bool = try {
         std.sys.Fs.exists(socket_path.clone())?
     } catch {

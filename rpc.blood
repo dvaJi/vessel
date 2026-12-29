@@ -217,6 +217,14 @@ priv fn monitoring(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir:
     fail vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }
 }
 
+priv fn registries(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
+    if req.op == "image.resolve" { return std.json.encode(vessel.registry.resolve(vessel.rpc.payload<vessel.registry.ImageRequest>(req)?.image.clone(), who.role.clone(), run)?) }
+    if req.op == "registry.list" { return std.json.encode(vessel.registry.list(who.role.clone())?) }
+    if req.op == "registry.set" { return std.json.encode(vessel.registry.set(vessel.rpc.payload<vessel.registry.SetRequest>(req)?, who.name.clone(), who.role.clone(), state_dir, run)?) }
+    if req.op == "registry.remove" { return std.json.encode(vessel.registry.remove(vessel.rpc.payload<vessel.registry.HostRequest>(req)?.host.clone(), who.name.clone(), who.role.clone())?) }
+    fail vessel.err.VError.BadRequest { message: "unknown op '${req.op}'" }
+}
+
 priv fn builds(who: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str, submit: (vessel.deploy.JobWork) -> (), run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { vessel.err.VError } {
     if req.op == "build" {
         let prepared = vessel.build.prepare(vessel.rpc.payload<vessel.build.BuildRequest>(req)?, who.name.clone(), who.role.clone(), state_dir)?
@@ -496,6 +504,11 @@ pub fn handle(peer: vessel.rpc.Identity, req: vessel.rpc.Request, state_dir: str
 
     if req.op == "usage" || req.op == "usage.history" || req.op.starts_with("alerts.") {
         let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.monitoring(identity, req, state_dir, run)?) } catch { e => Result.Err(e) }
+        return vessel.rpc.respond(req_id.clone(), outcome)
+    }
+
+    if req.op.starts_with("registry.") || req.op == "image.resolve" {
+        let outcome: Result<str, vessel.err.VError> = try { Result.Ok(vessel.rpc.registries(identity, req, state_dir, run)?) } catch { e => Result.Err(e) }
         return vessel.rpc.respond(req_id.clone(), outcome)
     }
 

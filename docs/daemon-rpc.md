@@ -1,6 +1,6 @@
 # Daemon and RPC
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Compose files](compose.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 The daemon owns the per-host control database and executes deployments. Agents and CI reach it through `vessel rpc`, a DB-free stdio bridge that forwards one request line over a Unix-domain socket. Identity comes from the socket peer's **uid**, never from the request payload.
 
@@ -109,6 +109,10 @@ On failure `ok` is `false`, `result` is `""`, and `error_code` / `error_message`
 | `alerts.test` | `{name}` | `{name, delivered, error}` | administrator |
 | `alerts.remove` | `{name}` | same as `alerts.list` | administrator |
 | `cloudflare.status` | `{check=false}` | `{connected, account, tunnel_id, tunnel_name, domains, at, by, error, new_key}` | observer+; only `check` looks at the running `cloudflared` |
+| `registry.list` | – | `{registries: [{host, username, at, by}]}` | administrator |
+| `registry.set` | `{host, username, password}` | same as `registry.list`, and `new_key` after the first secret | administrator. The login is [tried first](compose.md#private-registries) |
+| `registry.remove` | `{host}` | same as `registry.list` | administrator |
+| `image.resolve` | `{image}` | `{image}` as `NAME:TAG@sha256:…`, the one that the tag means now | administrator |
 | `cloudflare.connect` | `{token="", account="", tunnel="", server=""}` | same as `cloudflare.status` | administrator; without `token` the stored one. The first time takes as long as the download of `cloudflared` |
 | `cloudflare.disconnect` | ignored | same as `cloudflare.status` | administrator |
 | `github.status` | `{check=false}` | `{kind, name, install_url, accounts, at, by, error, new_key}` | observer+; `kind` is `app`, `token` or empty. Only `check` asks GitHub |

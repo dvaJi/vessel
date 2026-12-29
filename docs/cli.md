@@ -1,6 +1,6 @@
 # CLI reference
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Compose files](compose.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
 
 `vessel` is one native binary. This page documents the local CLI commands (`vessel <command>`). Remote agents use `vessel rpc` / `vessel daemon`; see [Daemon and RPC](daemon-rpc.md).
 
@@ -38,6 +38,7 @@
 | `usage` | What the server and its apps [use](monitoring.md), and what is wrong right now | yes | observer+ |
 | `alerts list` | [Channels](monitoring.md) that get a message about problems | yes | observer+ |
 | `alerts set`, `test`, `remove` | Change them, or send a message now | yes | administrator |
+| `registry add`, `list`, `remove` | [Logins for private registries](compose.md#private-registries); the password is standard input | yes | administrator |
 | `cloudflare connect`, `disconnect` | The server's [connection to Cloudflare](domains.md) | yes | administrator |
 | `cloudflare status` | Whether it is connected, and its domains | yes | observer+ |
 | `github connect`, `disconnect`, `repos`, `branches` | The server's connection to GitHub | yes | administrator |

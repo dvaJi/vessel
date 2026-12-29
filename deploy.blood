@@ -703,7 +703,7 @@ priv fn execute_deploy(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec) -
         why = vessel.build.problem_with(next.clone(), run)?
         log = "image: built on this server\n"
     } else {
-        let pull_res: vessel.exec.RunResult = run(vessel.exec.compose_pull(next.compose_path.clone()))
+        let pull_res: vessel.exec.RunResult = if vessel.registry.has_login(next.image.clone())? { vessel.registry.pull(next.image.clone(), run)? } else { run(vessel.exec.compose_pull(next.compose_path.clone())) }
         log = "pull: ${vessel.deploy.step_line(pull_res.clone())}\n"
         if !pull_res.ok { why = vessel.deploy.step_error(pull_res) }
     }
@@ -817,6 +817,11 @@ priv fn execute_rollback(work: vessel.deploy.JobWork, run: (vessel.exec.RunSpec)
     vessel.store.set_job_progress(work.job_id, "running", "compose-up", pending, "", vessel.store.now_ns())?
     // Before anything stops, because the running release would be gone by the time Docker says so.
     let why: str = vessel.build.problem_with(next.clone(), run)?
+    // Compose would download a missing image by itself, but without the login.
+    if vessel.registry.has_login(next.image.clone())? && !run(vessel.exec.RunSpec { argv: ["docker", "image", "inspect", "--format", "{{.Id}}", next.image.clone()], timeout_ns: 30_000_000_000u64 }).ok {
+        let got: vessel.exec.RunResult = vessel.registry.pull(next.image.clone(), run)?
+        if !got.ok { why = vessel.deploy.step_error(got) }
+    }
     let done: vessel.deploy.Rollout = if why.len() == 0u64 {
         vessel.deploy.roll_out(work.clone(), next, spec.clone(), "compose-up", "", run)?
     } else {

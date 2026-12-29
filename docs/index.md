@@ -14,6 +14,7 @@ This directory is the documentation set for the Vessel functional MVP. Every doc
 | [Use and alerts](monitoring.md) | Processor, memory and disk, and a message when something is wrong | want to know when an app is down |
 | [From your computer](remote.md) | Log in over SSH and use short commands | do not want to work on the server |
 | [Tasks, logs and terminals](tasks.md) | Commands on a schedule or before a deploy, live logs, a shell | need more than a running container |
+| [Compose files and private images](compose.md) | Start from a Compose file; logins for registries | have a Compose file or a private image |
 | [Previews of pull requests](previews.md) | An address for each pull request, their variables, forks, clean-up | want to try a change before you merge it |
 | [Daemon and RPC](daemon-rpc.md) | Daemon socket lifecycle, peer-uid identity, principals, role matrix, protocol envelope, every RPC op, `vessel rpc` bridge and host wiring | are integrating an agent/CI client or running the daemon |
 | [Panel](panel.md) | `vessel panel`: sign-in, roles, several servers, Cloudflare Access, what a stolen key means | want to manage apps in a browser |
@@ -43,4 +44,4 @@ The MVP implements the proposal in [Vessel-Architecture.md](../Vessel-Architectu
 - Every command path is verified by `blood test` (55 tests) and — where noted in [Development](development.md) — by Linux container checks, the `scripts/e2e-linux.sh` / `scripts/e2e-sshd.sh` integration scripts, live Docker checks and a Restic backup/restore drill. Cloudflare API behavior is covered by fake-runner tests only (no live API calls).
 - Links are relative; each document carries the navigation bar below so the set stays connected.
 
-> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)
+> **Vessel docs:** [Index](index.md) · [Architecture](architecture.md) · [CLI](cli.md) · [Manifests](manifest.md) · [Ready-made apps](apps.md) · [Databases](databases.md) · [Builds](builds.md) · [Previews](previews.md) · [Domains](domains.md) · [Alerts](monitoring.md) · [From your computer](remote.md) · [Tasks and logs](tasks.md) · [Compose files](compose.md) · [Daemon & RPC](daemon-rpc.md) · [Panel](panel.md) · [Deployment](deployment.md) · [Development](development.md) · [Troubleshooting](troubleshooting.md) · [Escape path](escape.md)

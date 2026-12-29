@@ -1,0 +1,120 @@
+namespace vessel.composefile_tests;
+
+priv const SHOP: str = r#"
+name: shop
+x-common: &common
+  restart: unless-stopped
+  logging: {driver: json-file}
+services:
+  web:
+    <<: *common
+    image: ghcr.io/acme/web:${TAG:-1.2}
+    command: sh -c "exec serve --name='a b'"
+    ports: ["80:3000", "9100:9100"]
+    environment:
+      DATABASE_URL: postgres://shop:${DB_PASSWORD}@db:5432/shop
+      MODE: ${MODE:-prod}
+      PRICE: 5$$
+      SESSION_SECRET: ${SESSION_SECRET:?needed}
+      EMPTY_TOKEN: ""
+    depends_on:
+      db: {condition: service_healthy}
+    volumes: [uploads:/app/uploads]
+    deploy: {resources: {limits: {memory: 512M}}}
+    init: true
+  db:
+    <<: *common
+    image: postgres:17.5-alpine
+    environment:
+      - POSTGRES_USER=shop
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck: {test: [CMD, pg_isready]}
+  admin:
+    image: adminer
+    profiles: [debug]
+volumes: {db: , uploads: {}}
+"#
+
+priv const ENV: str = "DB_PASSWORD=hunter2\nSESSION_SECRET=abc123\n"
+
+priv fn read(text: str, dotenv: str, host: str, service: str) -> vessel.composefile.Import fails { vessel.err.VError } {
+    vessel.composefile.read(vessel.composefile.Request { text: text.clone(), dotenv: dotenv.clone(), destination: "box", project: "p", host: host.clone(), exposure: "public", service: service.clone() })?
+}
+
+/// What is wrong with a service that has these lines.
+priv fn wrong(lines: str) -> str {
+    try { let _ = vessel.composefile_tests.read("services:\n  a:\n    image: x:1\n    ${lines}\n", "", "", "")?; "" } catch { e => vessel.err.detail(e.clone()).message.clone() }
+}
+
+test "a Compose file becomes a manifest, and its passwords do not" {
+    let r = vessel.composefile.read(vessel.composefile.Request { text: SHOP.clone(), dotenv: ENV.clone(), destination: "box", host: "shop.example.com", exposure: "public", service: "web" })?
+    let m = r.manifest.clone()
+    assert m.project == "shop"
+    assert m.workloads.len() == 2u64
+    let db = m.workloads[0].clone()
+    let web = m.workloads[1].clone()
+    assert db.name == "db"
+    assert db.database == "postgres"
+    assert db.secrets == ["POSTGRES_PASSWORD"]
+    assert db.env == [vessel.model.EnvVar { name: "POSTGRES_USER", value: "shop" }, vessel.model.EnvVar { name: "POSTGRES_PASSWORD_FILE", value: "/run/secrets/POSTGRES_PASSWORD" }]
+    assert web.image == "ghcr.io/acme/web:1.2"
+    assert web.command == ["sh", "-c", "exec serve --name='a b'"]
+    assert "${web.port} ${web.host_port} ${web.memory} ${web.volume} ${web.mount_path}" == "3000 3000 512m uploads /app/uploads"
+    assert web.env == [vessel.model.EnvVar { name: "MODE", value: "prod" }, vessel.model.EnvVar { name: "PRICE", value: "5$$" }, vessel.model.EnvVar { name: "EMPTY_TOKEN", value: "" }]
+    assert web.routes.len() == 1u64
+    let got: Vec<str> = []
+    for s in r.secrets { got.push("${s.workload} ${s.name}=${s.value}") }
+    assert std.text.join(got, "; ") == "db POSTGRES_PASSWORD=hunter2; web DATABASE_URL=postgres://shop:hunter2@db:5432/shop; web SESSION_SECRET=abc123"
+    let open: str = "${std.json.encode(m.clone())}${std.json.encode(r.notes.clone())}"
+    assert !open.contains("hunter2") && !open.contains("abc123")
+    assert std.text.join(r.notes, " ").contains("admin: left out")
+    let inv = vessel.model.Inventory { servers: [vessel.model.ServerSpec { alias: "box", ssh: "localhost" }], zones: [vessel.model.ZoneSpec { name: "example.com" }] }
+    assert vessel.model.validate_manifest(m, inv).len() == 0u64
+}
+
+test "what would run differently is refused by name" {
+    let cases: Vec<(str, str)> = [
+        ("privileged: true", "'privileged'"), ("network_mode: host", "'network_mode'"), ("cap_add: [NET_ADMIN]", "'cap_add'"), ("entrypoint: sh", "'entrypoint'"), ("user: root", "'user'"), ("extends: {file: /etc/x.yaml}", "'extends'"),
+        ("volumes: [/var/run/docker.sock:/var/run/docker.sock]", "the whole server"), ("volumes: [./conf:/etc/x]", "only volumes with a name"), ("volumes: ['/:/host']", "only volumes with a name"), ("volumes: [{type: bind, source: /etc, target: /x}]", "only volumes with a name"),
+        ("volumes: [a:/a, b:/b]", "several volumes"), ("env_file: /etc/shadow", "'/etc/shadow' is not here"), ("environment: [KEY]", "KEY has no value"), ("command: run $$NOPE", "NOPE has no value"), ("command: run --password $${API_TOKEN:-abc}", "a secret stands in here"),
+        ("ports: ['53:53/udp']", "only TCP"), ("ports: ['80-90:80-90']", "not a single port"), ("restart: 'no'", "'restart: no'"), ("new_thing: 1", "'new_thing'"),
+    ]
+    for (lines, want) in cases {
+        let got: str = vessel.composefile_tests.wrong(lines.clone())
+        if !got.contains(want) { assert "${lines}: ${got}" == want }
+    }
+    assert vessel.composefile_tests.wrong("privileged: false") == ""
+    let circle: str = try { let _ = vessel.composefile_tests.read("services:\n  a: {image: x, depends_on: [b]}\n  b: {image: x, depends_on: [a]}\n", "", "", "")?; "" } catch { e => vessel.err.detail(e.clone()).message.clone() }
+    assert circle.contains("circle")
+    let two: str = "services:\n  a: {image: x, ports: [81]}\n  b: {image: x, ports: [82]}\n"
+    let which: str = try { let _ = vessel.composefile_tests.read(two.clone(), "", "a.example.com", "")?; "" } catch { e => vessel.err.detail(e.clone()).message.clone() }
+    assert which.contains("say which one")
+    assert vessel.composefile_tests.read(two, "", "a.example.com", "b")?.manifest.workloads[1].host_port == 8082u64
+}
+
+test "variables are filled in as Compose does" {
+    let r = vessel.composefile_tests.read(r#"services: {a: {image: x, environment: {A: "${E-1}|${E:-2}|${N-3}|${N:-${V}}|${V:+4}|${E+5}|${E:+6}|$V|${W}"}}}"#, r#"E=
+V=v
+W=${V}w"#, "", "")?
+    assert r.manifest.workloads[0].env[0].value == "|2|3|v|4|5||v|vw"
+}
+
+test "the YAML of real files is read, and anything unclear is refused" {
+    let good: Vec<(str, str)> = [
+        ("a: &x {b: 1}\nc:\n  <<: *x\n  d: [1, 'x, y']\n", "{\"a\":{\"b\":\"1\"},\"c\":{\"d\":[\"1\",\"x, y\"],\"b\":\"1\"}}"),
+        ("a: >\n  one\n  two\n\n  three\nb: |-\n  # x\n   y\n", "{\"a\":\"one two\\nthree\\n\",\"b\":\"# x\\n y\"}"),
+        ("- a: 1\n  b:\n  - c\n- d # e\n-\n", "[{\"a\":\"1\",\"b\":[\"c\"]},\"d\",null]"),
+        ("a: x\n  y\nu: http://h:1/#z\n", "{\"a\":\"x y\",\"u\":\"http://h:1/#z\"}"),
+    ]
+    for (text, want) in good { assert vessel.yaml.show(vessel.yaml.parse(text.clone())?) == want }
+    for text in ["a: 1\na: 2\n", "a: b: c\n", "a: 1\n  b: 2\n", "a:\n\tb: 1\n", "a: *no\n", "a: [1\n", "a: 'x\n", "a: 1\n---\nb: 1\n", "a: !!str 1\n", "? a\n", "a:\n    b: 1\n  c: 2\n"] {
+        let refused: bool = try { let _ = vessel.yaml.parse(text.clone())?; false } catch { _ => true }
+        if !refused { assert text == "" }
+    }
+    let bomb: str = "a: &a [x, x, x, x, x, x, x, x, x]\n"
+    let last: str = "a"
+    for n in ["b", "c", "d", "e", "f", "g", "h", "i"] { bomb = "${bomb}${n}: &${n} [*${last}, *${last}, *${last}, *${last}, *${last}, *${last}, *${last}, *${last}, *${last}]\n"; last = n.clone() }
+    let got: str = try { let _ = vessel.yaml.parse(bomb)?; "" } catch { e => vessel.err.detail(e.clone()).message.clone() }
+    assert got.contains("too big")
+}

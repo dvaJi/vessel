@@ -133,6 +133,13 @@ def main():
     P = ["panel", "--dir", str(panel_dir), "--port", str(PORT), "--socket", str(here / "s")]
     start("panel", BIN, *P[:1], "run", *P[1:])
     wait_for("the panel", lambda: '"ok":true' in (TMP / "panel.log").read_text())
+    if shutil.which("node"):
+        # A name that is declared twice would leave the page empty, and nothing else here would notice.
+        js = urllib.request.urlopen(f"{URL}/panel.js", timeout=10).read()
+        (TMP / "panel.mjs").write_bytes(js)
+        r = subprocess.run(["node", "--check", TMP / "panel.mjs"], capture_output=True, text=True)
+        expect(r.returncode == 0, f"the script of the page: {r.stderr}")
+        ok("the script of the page is valid")
     expect((panel_dir.stat().st_mode & 0o777) == 0o700, "the panel's directory is private")
     expect(((panel_dir / "id_ed25519").stat().st_mode & 0o777) == 0o600, "the panel's key is private")
 

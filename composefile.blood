@@ -1,0 +1,396 @@
+// vessel.composefile - turns somebody's Compose file into a manifest. What Vessel would run differently is refused by name.
+namespace vessel.composefile;
+
+@derive(std.Json, std.Eq)
+pub struct Request {
+    pub text: str,
+    /// Text of the .env file beside it.
+    pub dotenv: str = "",
+    /// Alias of the server that runs it.
+    pub destination: str,
+    /// "" takes the name in the file.
+    pub project: str = "",
+    pub environment: str = "production",
+    /// Address for the service that people open; "" leaves everything inside.
+    pub host: str = "",
+    pub exposure: str = "",
+    /// Which service gets the address, when several publish a port.
+    pub service: str = "",
+}
+
+/// A value that does not belong into a manifest.
+@derive(std.Json, std.Eq)
+pub struct Secret { pub workload: str, pub name: str, pub value: str }
+
+@derive(std.Json, std.Eq)
+pub struct Import {
+    /// Workloads in the order in which they have to start.
+    pub manifest: vessel.model.Manifest,
+    pub secrets: Vec<Secret> = [],
+    /// What is different from Compose, for people.
+    pub notes: Vec<str> = [],
+}
+
+/// What is known while reading.
+struct Job { known: Vec<vessel.settings.NamedValue>, problems: Vec<str> = [], notes: Vec<str> = [] }
+
+/// Has no effect in Vessel, or Vessel does it itself.
+const QUIET: str = " image environment env_file command ports volumes mem_limit deploy depends_on container_name hostname labels logging stdin_open tty expose networks links restart healthcheck pull_policy profiles annotations attach "
+/// Makes a difference that is worth a note.
+const NOTED: str = " init ulimits shm_size stop_grace_period stop_signal platform read_only cap_drop security_opt mem_reservation memswap_limit cpus cpu_shares oom_score_adj "
+
+priv fn ascii_upper(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let c: u8 = s.byte(i); out.push_byte(if c >= 'a' && c <= 'z' { c - 32u8 } else { c }) }
+    out.to_str() ?? ""
+}
+
+/// Whether a variable looks like something that nobody should read in a manifest.
+pub fn is_secret(name: str, value: str) -> bool {
+    if value.len() == 0u64 { return false }
+    let n: str = vessel.composefile.ascii_upper(name)
+    if n.ends_with("_FILE") { return false }
+    for part in ["PASSWORD", "PASSWD", "SECRET", "TOKEN", "PRIVATE_KEY", "API_KEY", "APIKEY", "ACCESS_KEY", "CREDENTIAL"] { if n.contains(part.clone()) { return true } }
+    for end in ["_KEY", "_PASS", "_PWD", "_SALT", "_DSN"] { if n.ends_with(end.clone()) { return true } }
+    // An address with a password in it.
+    let parts: Vec<str> = value.split("://")
+    if parts.len() < 2u64 { return false }
+    let place: str = (parts[1].split("/").get_cloned(0u64) ?? "").clone()
+    place.contains("@") && (place.split("@").get_cloned(0u64) ?? "").contains(":")
+}
+
+priv fn known(j: Job, name: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    for v in j.known { if v.name == name { found = Option.Some(v.value.clone()) } }
+    found
+}
+
+/// Replaces `$NAME` and `${NAME…}` as Compose does. The second result says that a secret went into it.
+priv fn filled(mut j: Job, s: str, place: str, depth: u64) -> (str, bool) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let secret: bool = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c != '$' { out.push_byte(c); i += 1u64; continue }
+        if i + 1u64 < s.len() && s.byte(i + 1u64) == '$' { out.push_byte('$'); i += 2u64; continue }
+        let braces: bool = i + 1u64 < s.len() && s.byte(i + 1u64) == '{'
+        let from: u64 = if braces { i + 2u64 } else { i + 1u64 }
+        let to: u64 = from
+        while to < s.len() && ((s.byte(to) >= 'a' && s.byte(to) <= 'z') || (s.byte(to) >= 'A' && s.byte(to) <= 'Z') || s.byte(to) == '_' || (to > from && s.byte(to) >= '0' && s.byte(to) <= '9')) { to += 1u64 }
+        if to == from || depth > 8u64 { j.problems.push("${place}: a '$$' has to be written as '$$$$' when it is not a variable"); return ("", false) }
+        let name: str = vessel.settings.slice(s.clone(), from, to)
+        let have: Option<str> = vessel.composefile.known(j.clone(), name.clone())
+        let empty: bool = (have.clone() ?? "").len() == 0u64
+        i = to
+        if !braces {
+            match have { Option.Some(v) => { out.push_str(v); secret = secret || vessel.composefile.is_secret(name.clone(), v.clone()) }, Option.None => j.problems.push("${place}: ${name} has no value; put it into the .env text") }
+            continue
+        }
+        // The end of `${…}`, which may hold others.
+        let open: u64 = 1u64
+        let end: u64 = i
+        while end < s.len() { if s.byte(end) == '{' { open += 1u64 }; if s.byte(end) == '}' { open -= 1u64; if open == 0u64 { break } }; end += 1u64 }
+        if end >= s.len() { j.problems.push("${place}: a '{' is never closed"); return ("", false) }
+        let rest: str = vessel.settings.slice(s.clone(), i, end)
+        i = end + 1u64
+        let colon: bool = rest.starts_with(":")
+        let op: str = if colon { vessel.settings.slice(rest.clone(), 1u64, rest.len()) } else { rest.clone() }
+        let missing: bool = if colon { empty } else { have is Option.None }
+        let kind: u8 = if op.len() > 0u64 { op.byte(0u64) } else { 0u8 }
+        let word: str = if op.len() > 0u64 { vessel.settings.slice(op.clone(), 1u64, op.len()) } else { "" }
+        if kind != 0u8 && kind != '-' && kind != '?' && kind != '+' || colon && kind == 0u8 { j.problems.push("${place}: '$${${name}${rest}}' is not supported"); return ("", false) }
+        if kind == '+' {
+            if !missing { let (text, hidden) = vessel.composefile.filled(mut j, word, place.clone(), depth + 1u64); out.push_str(text); secret = secret || hidden }
+        } else if !missing {
+            let v: str = have ?? ""
+            out.push_str(v)
+            secret = secret || vessel.composefile.is_secret(name.clone(), v.clone())
+        } else if kind == '-' {
+            let (text, hidden) = vessel.composefile.filled(mut j, word, place.clone(), depth + 1u64)
+            out.push_str(text)
+            secret = secret || hidden || vessel.composefile.is_secret(name.clone(), text.clone())
+        } else {
+            j.problems.push("${place}: ${name} has no value; put it into the .env text")
+        }
+    }
+    (out.to_str() ?? "", secret)
+}
+
+/// A single text without secrets.
+priv fn text_of(mut j: Job, n: vessel.yaml.Node, place: str) -> str {
+    match n {
+        vessel.yaml.Node.Text(s, _) => {
+            let (text, secret) = vessel.composefile.filled(mut j, s, place.clone(), 0u64)
+            if secret { j.problems.push("${place}: a secret stands in here; give it to the service as a variable instead"); return "" }
+            text
+        }
+        vessel.yaml.Node.Null => "",
+        _ => { j.problems.push("${place}: a single value is expected"); "" }
+    }
+}
+
+priv fn items(mut j: Job, n: vessel.yaml.Node, place: str) -> Vec<vessel.yaml.Node> {
+    match n { vessel.yaml.Node.List(v) => v.clone(), vessel.yaml.Node.Null => [], _ => { j.problems.push("${place}: a list is expected"); [] } }
+}
+
+/// Words of a command as a shell would split them, which is also what Compose does.
+priv fn words(mut j: Job, s: str, place: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: std.bytes.Bytes = std.bytes.Bytes.new()
+    let begun: bool = false
+    let q: u8 = 0u8
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        i += 1u64
+        if q != 0u8 {
+            if c == q { q = 0u8 }
+            else if c == '\\' && q == '"' && i < s.len() && (s.byte(i) == '"' || s.byte(i) == '\\' || s.byte(i) == '$') { word.push_byte(s.byte(i)); i += 1u64 }
+            else { word.push_byte(c) }
+        } else if c == '"' || c == '\'' { q = c; begun = true }
+        else if c == '\\' && i < s.len() { word.push_byte(s.byte(i)); i += 1u64; begun = true }
+        else if c == ' ' || c == '\t' || c == '\n' || c == '\r' { if begun { out.push(word.to_str() ?? ""); word = std.bytes.Bytes.new(); begun = false } }
+        else { word.push_byte(c); begun = true }
+    }
+    if q != 0u8 { j.problems.push("${place}: a quote is not closed") }
+    if begun { out.push(word.to_str() ?? "") }
+    out
+}
+
+/// (port on the server, port in the container); (0, 0) when it is not one.
+priv fn port_of(mut j: Job, n: vessel.yaml.Node, place: str) -> (u64, u64) {
+    match n {
+        vessel.yaml.Node.Map(_) => {
+            let protocol: str = vessel.composefile.text_of(mut j, vessel.yaml.get(n.clone(), "protocol"), place.clone())
+            if protocol.len() > 0u64 && protocol != "tcp" { j.problems.push("${place}: only TCP ports are supported"); return (0u64, 0u64) }
+            let inner: u64 = vessel.composefile.number(vessel.composefile.text_of(mut j, vessel.yaml.get(n.clone(), "target"), place.clone()))
+            if inner == 0u64 { j.problems.push("${place}: a port without a valid 'target'"); return (0u64, 0u64) }
+            let outer: u64 = vessel.composefile.number(vessel.composefile.text_of(mut j, vessel.yaml.get(n.clone(), "published"), place))
+            (if outer == 0u64 { inner } else { outer }, inner)
+        }
+        _ => {
+            let all: str = vessel.composefile.text_of(mut j, n, place.clone())
+            if all.len() == 0u64 { return (0u64, 0u64) }
+            if all.ends_with("/udp") { j.problems.push("${place}: only TCP ports are supported, not ${all}"); return (0u64, 0u64) }
+            let parts: Vec<str> = all.replace("/tcp", "").split(":")
+            let inner: u64 = vessel.composefile.number(parts.get_cloned(parts.len() - 1u64) ?? "")
+            let outer: u64 = if parts.len() > 1u64 { vessel.composefile.number(parts[parts.len() - 2u64].clone()) } else { inner }
+            if inner == 0u64 || outer == 0u64 || parts.len() > 3u64 { j.problems.push("${place}: '${all}' is not a single port; ranges and IPv6 addresses are not supported"); return (0u64, 0u64) }
+            (outer, inner)
+        }
+    }
+}
+
+priv fn number(s: str) -> u64 { let n: i64 = try { std.num.parse_i64(s)? } catch { _ => 0i64 }; if n < 1i64 || n > 65535i64 { 0u64 } else { n.to_u64() } }
+
+/// Variables of a service in their order: name, value, and whether it is a secret.
+priv fn variables(mut j: Job, n: vessel.yaml.Node, place: str) -> Vec<(str, str, bool)> {
+    let raw: Vec<(str, Option<str>)> = []
+    match n {
+        vessel.yaml.Node.Null => (),
+        vessel.yaml.Node.Map(pairs) => {
+            for (k, v) in pairs {
+                match v {
+                    vessel.yaml.Node.Text(s, _) => raw.push((k.clone(), Option.Some(s.clone()))),
+                    vessel.yaml.Node.Null => raw.push((k.clone(), Option.None)),
+                    _ => j.problems.push("${place} ${k}: a single value is expected"),
+                }
+            }
+        }
+        vessel.yaml.Node.List(all) => {
+            for one in all {
+                match one {
+                    vessel.yaml.Node.Text(s, _) => {
+                        let name: str = (s.split("=").get_cloned(0u64) ?? "").clone()
+                        raw.push((name.clone(), if name.len() == s.len() { Option.None } else { Option.Some(vessel.settings.slice(s.clone(), name.len() + 1u64, s.len())) }))
+                    }
+                    _ => j.problems.push("${place}: NAME=value is expected"),
+                }
+            }
+        }
+        _ => j.problems.push("${place}: a list or a mapping is expected"),
+    }
+    let out: Vec<(str, str, bool)> = []
+    for (name, value) in raw {
+        match value {
+            Option.Some(s) => {
+                let (text, hidden) = vessel.composefile.filled(mut j, s.clone(), "${place} ${name}", 0u64)
+                out.push((name.clone(), text.clone(), text.len() > 0u64 && (hidden || vessel.composefile.is_secret(name.clone(), text.clone()))))
+            }
+            Option.None => match vessel.composefile.known(j.clone(), name.clone()) {
+                Option.Some(v) => out.push((name.clone(), v.clone(), vessel.composefile.is_secret(name.clone(), v.clone()))),
+                Option.None => j.problems.push("${place}: ${name} has no value; put it into the .env text"),
+            },
+        }
+    }
+    out
+}
+
+/// The kind of database that Vessel can back up, with the variable that holds its password.
+priv fn database_of(image: str) -> (str, Vec<str>) {
+    let name: str = vessel.db.repository(image)
+    if name == "postgres" || name == "pgvector/pgvector" { return ("postgres", ["POSTGRES_PASSWORD"]) }
+    if name == "mysql" { return ("mysql", ["MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD"]) }
+    if name == "mongo" { return ("mongodb", ["MONGO_INITDB_ROOT_PASSWORD"]) }
+    ("", [])
+}
+
+/// One service, without its address.
+priv fn service(mut j: Job, name: str, n: vessel.yaml.Node, top: vessel.yaml.Node, mut secrets: Vec<Secret>) -> vessel.model.WorkloadSpec {
+    let w = vessel.model.WorkloadSpec { name: name.clone() }
+    if !vessel.model.valid_name(name.clone()) { j.problems.push("service '${name}': a name may have small letters, digits, '-' and '_'") }
+    let pairs: Vec<(str, vessel.yaml.Node)> = match n.clone() { vessel.yaml.Node.Map(p) => p, _ => { j.problems.push("service '${name}' is empty"); [] } }
+    for (key, v) in pairs {
+        if key.starts_with("x-") || QUIET.contains(" ${key} ") { continue }
+        if NOTED.contains(" ${key} ") { j.notes.push("${name}: '${key}' is left out."); continue }
+        if key == "privileged" && v == vessel.yaml.Node.Text("false", false) { continue }
+        if key == "build" { if !(vessel.yaml.get(n.clone(), "image") is vessel.yaml.Node.Text(_, _)) { j.problems.push("${name}: 'build' is not supported here; publish an image, or add the app from its GitHub repository") } else { j.notes.push("${name}: 'build' is left out and the image is used.") }; continue }
+        j.problems.push("${name}: '${key}' is not supported")
+    }
+    w.image = vessel.composefile.text_of(mut j, vessel.yaml.get(n.clone(), "image"), "${name} image")
+    match vessel.yaml.get(n.clone(), "command") {
+        vessel.yaml.Node.List(all) => { for c in all { w.command.push(vessel.composefile.text_of(mut j, c.clone(), "${name} command")) } }
+        c => { let line: str = vessel.composefile.text_of(mut j, c, "${name} command"); w.command = vessel.composefile.words(mut j, line, "${name} command") }
+    }
+
+    // Variables: env_file first, since `environment` wins.
+    let vars: Vec<(str, str, bool)> = []
+    let files: Vec<vessel.yaml.Node> = match vessel.yaml.get(n.clone(), "env_file") { vessel.yaml.Node.List(v) => v.clone(), vessel.yaml.Node.Null => [], one => [one] }
+    for f in files {
+        let path: str = match f { vessel.yaml.Node.Map(_) => vessel.composefile.text_of(mut j, vessel.yaml.get(f.clone(), "path"), "${name} env_file"), _ => vessel.composefile.text_of(mut j, f.clone(), "${name} env_file") }
+        if path != ".env" && path != "./.env" { j.problems.push("${name}: the file '${path}' is not here; move its variables to 'environment' or .env"); continue }
+        for v in j.known.clone() { vars.push((v.name.clone(), v.value.clone(), vessel.composefile.is_secret(v.name.clone(), v.value.clone()))) }
+    }
+    for v in vessel.composefile.variables(mut j, vessel.yaml.get(n.clone(), "environment"), "${name} environment") { vars.push(v.clone()) }
+    let (kind, passwords) = vessel.composefile.database_of(w.image.clone())
+    let seen: Vec<str> = []
+    let last: Vec<(str, str, bool)> = []
+    // From the end, so that the last value of a name counts.
+    for back in 0..vars.len() {
+        let (key, value, hidden) = vars[vars.len() - 1u64 - back].clone()
+        if !seen.contains(key.clone()) { seen.push(key.clone()); last.push((key, value, hidden)) }
+    }
+    for back in 0..last.len() {
+        let (key, value, hidden) = last[last.len() - 1u64 - back].clone()
+        if !hidden { w.env.push(vessel.model.EnvVar { name: key.clone(), value: value.clone() }); continue }
+        secrets.push(Secret { workload: name.clone(), name: key.clone(), value: value.clone() })
+        // As Vessel's own databases have it, which is where backups look for the password.
+        if passwords.contains(key.clone()) { w.secrets.push(key.clone()); w.env.push(vessel.model.EnvVar { name: "${key}_FILE", value: "/run/secrets/${key}" }) }
+    }
+
+    let ports: Vec<(u64, u64)> = []
+    for x in vessel.composefile.items(mut j, vessel.yaml.get(n.clone(), "ports"), "${name} ports") { let (outer, inner) = vessel.composefile.port_of(mut j, x.clone(), "${name} ports"); if inner > 0u64 { ports.push((outer, inner)) } }
+    if ports.len() > 0u64 {
+        let (outer, inner) = ports[0]
+        w.port = inner
+        // Ports below 1024 belong to root.
+        w.host_port = if outer >= 1024u64 { outer } else if inner >= 1024u64 { inner } else { 8000u64 + inner }
+        if ports.len() > 1u64 { j.notes.push("${name}: only its first port, ${inner}, can get an address.") }
+    }
+
+    let kept: u64 = 0u64
+    for x in vessel.composefile.items(mut j, vessel.yaml.get(n.clone(), "volumes"), "${name} volumes") {
+        let source: str = ""
+        let target: str = ""
+        let mode: str = ""
+        let form: str = ""
+        match x {
+            vessel.yaml.Node.Map(_) => {
+                form = vessel.composefile.text_of(mut j, vessel.yaml.get(x.clone(), "type"), "${name} volumes")
+                source = vessel.composefile.text_of(mut j, vessel.yaml.get(x.clone(), "source"), "${name} volumes")
+                target = vessel.composefile.text_of(mut j, vessel.yaml.get(x.clone(), "target"), "${name} volumes")
+            }
+            _ => {
+                let parts: Vec<str> = vessel.composefile.text_of(mut j, x.clone(), "${name} volumes").split(":")
+                if parts.len() == 1u64 { target = parts[0].clone() } else { source = parts[0].clone(); target = parts[1].clone(); mode = parts.get_cloned(2u64) ?? "" }
+            }
+        }
+        if source == "/var/run/docker.sock" { j.problems.push("${name}: it asks for Docker itself, which would give it the whole server"); continue }
+        if (form.len() > 0u64 && form != "volume") || source.starts_with("/") || source.starts_with(".") || source.starts_with("~") { j.problems.push("${name}: '${if source.len() > 0u64 { source } else { form }}' is a path, and only volumes with a name are supported"); continue }
+        kept += 1u64
+        if kept > 1u64 { if kept == 2u64 { j.problems.push("${name}: it has several volumes; Vessel gives each app one") }; continue }
+        if source.len() == 0u64 { source = "${name}-data"; j.notes.push("${name}: ${target} gets a volume with the name ${source}, so that its data stays.") }
+        if mode.contains("ro") { j.notes.push("${name}: its volume can be written to; 'ro' is left out.") }
+        let about: vessel.yaml.Node = vessel.yaml.get(vessel.yaml.get(top.clone(), "volumes"), source.clone())
+        if !(vessel.yaml.get(about.clone(), "driver_opts") is vessel.yaml.Node.Null) { j.problems.push("volume '${source}': 'driver_opts' is not supported") }
+        w.volume = source
+        w.mount_path = target
+    }
+    if kept > 0u64 { j.notes.push("${name}: its volume starts empty. Data that you have elsewhere is not copied.") }
+
+    let deploy: vessel.yaml.Node = vessel.yaml.get(n.clone(), "deploy")
+    let limit: vessel.yaml.Node = vessel.yaml.get(vessel.yaml.get(vessel.yaml.get(deploy.clone(), "resources"), "limits"), "memory")
+    if limit is vessel.yaml.Node.Null { limit = vessel.yaml.get(n.clone(), "mem_limit") }
+    w.memory = vessel.model.ascii_lower(vessel.composefile.text_of(mut j, limit, "${name} memory"))
+    let copies: str = vessel.composefile.text_of(mut j, vessel.yaml.get(deploy, "replicas"), "${name} replicas")
+    if copies.len() > 0u64 { w.replicas = vessel.composefile.number(copies); if w.replicas == 0u64 { j.problems.push("${name}: 'replicas' has to be 1 or more") } }
+    let again: str = vessel.composefile.text_of(mut j, vessel.yaml.get(n.clone(), "restart"), "${name} restart")
+    if again == "no" || again == "false" { j.problems.push("${name}: 'restart: no' is for something that ends; Vessel keeps apps running. Use release_command or a task of another app for it") }
+
+    if kind.len() > 0u64 {
+        let with = w.clone()
+        with.database = kind.clone()
+        let why: Vec<str> = vessel.db.spec_issues(with.clone())
+        if why.len() == 0u64 { w.database = kind } else { j.notes.push("${name}: Vessel cannot back it up as a database, because it ${std.text.join(why, " and ")}.") }
+    }
+    w
+}
+
+priv fn needs_of(n: vessel.yaml.Node) -> Vec<str> {
+    let out: Vec<str> = []
+    match vessel.yaml.get(n, "depends_on") {
+        vessel.yaml.Node.List(v) => { for x in v { match x { vessel.yaml.Node.Text(s, _) => out.push(s.clone()), _ => () } } }
+        vessel.yaml.Node.Map(v) => { for (k, _) in v { out.push(k.clone()) } }
+        _ => (),
+    }
+    out
+}
+
+/// Reads a Compose file. Fails with everything that is wrong at once.
+pub fn read(req: vessel.composefile.Request) -> vessel.composefile.Import fails { vessel.err.VError } {
+    let top: vessel.yaml.Node = vessel.yaml.parse(req.text.clone())?
+    let j = Job { known: if req.dotenv.trim().len() > 0u64 { vessel.settings.parse_dotenv(req.dotenv.clone())? } else { [] } }
+    // A value of .env may use the ones above it.
+    let given = std.mem.take(mut j.known)
+    for v in given { let value: str = if v.value.contains("$${") { let (text, _) = vessel.composefile.filled(mut j, v.value.clone(), ".env ${v.name}", 0u64); text } else { v.value.clone() }; j.known.push(vessel.settings.NamedValue { name: v.name.clone(), value }) }
+    match top.clone() { vessel.yaml.Node.Map(pairs) => { for (k, _) in pairs { if k != "services" && k != "volumes" && k != "networks" && k != "name" && k != "version" && !k.starts_with("x-") { j.problems.push("'${k}' is not supported") } } }, _ => fail vessel.err.VError.BadRequest { message: "this is not a Compose file" } }
+    let project: str = if req.project.len() > 0u64 { req.project.clone() } else { vessel.composefile.text_of(mut j, vessel.yaml.get(top.clone(), "name"), "name") }
+    if project.len() == 0u64 { fail vessel.err.VError.BadRequest { message: "the file has no 'name', so name the project (--project)" } }
+    let services: Vec<(str, vessel.yaml.Node)> = match vessel.yaml.get(top.clone(), "services") { vessel.yaml.Node.Map(p) => p, _ => fail vessel.err.VError.BadRequest { message: "the file has no 'services'" } }
+    let left: Vec<(str, vessel.yaml.Node)> = []
+    for (name, n) in services {
+        if vessel.yaml.get(n.clone(), "profiles") is vessel.yaml.Node.Null { left.push((name.clone(), n.clone())) } else { j.notes.push("${name}: left out, as it only runs with a profile.") }
+    }
+    let out = Import { manifest: vessel.model.Manifest { project, environment: req.environment.clone(), destination: req.destination.clone() } }
+    let done: Vec<str> = []
+    while left.len() > 0u64 {
+        let later: Vec<(str, vessel.yaml.Node)> = []
+        for (name, n) in left {
+            let ready: bool = true
+            for d in vessel.composefile.needs_of(n.clone()) { for (o, _) in left { if o == d && !done.contains(d.clone()) { ready = false } } }
+            if !ready { later.push((name.clone(), n.clone())); continue }
+            done.push(name.clone())
+            out.manifest.workloads.push(vessel.composefile.service(mut j, name.clone(), n.clone(), top.clone(), mut out.secrets))
+        }
+        if later.len() == left.len() { fail vessel.err.VError.BadRequest { message: "'depends_on' goes in a circle" } }
+        left = later
+    }
+    let open: Vec<str> = []
+    for w in out.manifest.workloads { if w.port > 0u64 && w.database.len() == 0u64 { open.push(w.name.clone()) } }
+    let web: str = ""
+    if req.host.len() > 0u64 {
+        if req.exposure != vessel.model.EXPOSURE_PUBLIC && req.exposure != vessel.model.EXPOSURE_ACCESS { fail vessel.err.VError.BadRequest { message: "say who may open it: --exposure public or access" } }
+        if req.service.len() > 0u64 { web = req.service.clone(); if !open.contains(web.clone()) { j.problems.push("the service '${web}' publishes no port, so it cannot have an address") } }
+        else if open.len() == 1u64 { web = open[0].clone() }
+        else if open.len() == 0u64 { j.problems.push("no service publishes a port, so none can have the address") }
+        else { j.problems.push("several services publish a port (${std.text.join(open, ", ")}); say which one gets the address (--service)") }
+    }
+    for w in mut out.manifest.workloads {
+        if w.name == web { w.routes = [vessel.model.RouteSpec { host: req.host.clone(), exposure: req.exposure.clone() }]; j.notes.push("${web}: it counts as ready when its container stays up. Set a health check for more.") }
+        else { w.exposure = vessel.model.EXPOSURE_INTERNAL.clone(); if w.port > 0u64 { j.notes.push("${w.name}: only the other services reach it, at ${w.name}:${w.port}.") } }
+    }
+    if j.problems.len() > 0u64 { fail vessel.err.VError.BadRequest { message: std.text.join(j.problems, "; ") } }
+    out.notes = j.notes.clone()
+    out
+}
