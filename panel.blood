@@ -448,7 +448,7 @@ pub layer Desk(cfg: vessel.panel.Config, waiting: std.sync.Shared<std.sync.Mutex
         }
         let answer: vessel.panel.Answer = try {
             // `Unix` cannot be shared between threads, so every request takes its own.
-            provide { sql.sqlite.Open("${cfg.dir}/panel.db", .{}), std.sys.Unix.Live } {
+            provide { sql.sqlite.Open("${cfg.dir}/panel.db", trusted: true), std.sys.Unix.Live } {
                 vessel.panel.respond(cfg, q, { spec => vessel.exec.live_run_in(cfg.env, spec) })
             }
         } catch { _ => vessel.panel.refused(500u16, "storage", "the panel cannot open its database") }

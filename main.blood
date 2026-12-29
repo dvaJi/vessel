@@ -2,6 +2,7 @@
 namespace vessel
 
 pub fn main() -> u8 {
+    provide { vessel.heap.Glibc } { vessel.heap.share() }
     provide { std.sys.Host } {
         let argv: Vec<str> = std.os.args()
         // Started by ssh, with its question as the only word. See vessel.panel.setup.
