@@ -657,10 +657,26 @@ pub const STALE_NS: i64 = 1_800_000_000_000i64
 pub const STALE_BACKUP_NS: i64 = 25_200_000_000_000i64
 
 /// Kinds of the jobs that are queued or running for `target`.
+/// Whether a job with this content waits or runs.
+pub fn runs_now(payload_hash: str) -> bool needs { sql.Db } fails { vessel.err.VError } {
+    try { sql.scalar<i64>("SELECT COUNT(*) FROM jobs WHERE payload_hash = ? AND state IN ('queued', 'running')", [sql.text(payload_hash)])? > 0i64 } catch { e => fail vessel.store.storage_error(e) }
+}
+
+/// Forgets all but the newest jobs of `principal` with this content.
+pub fn keep_newest(payload_hash: str, principal: str, keep: i64) needs { sql.Db } fails { vessel.err.VError } {
+    try {
+        let rows = sql.query_as<IdRow>("SELECT id FROM jobs WHERE payload_hash = ? AND principal = ? ORDER BY id DESC LIMIT 1 OFFSET ?", [sql.text(payload_hash.clone()), sql.text(principal.clone()), sql.int(keep)])?
+        for r in rows { let _ = sql.exec("DELETE FROM jobs WHERE payload_hash = ? AND principal = ? AND id <= ? AND state NOT IN ('queued', 'running')", [sql.text(payload_hash.clone()), sql.text(principal.clone()), sql.int(r.id)])? }
+    } catch { e => fail vessel.store.storage_error(e) }
+}
+
+@derive(sql.Row)
+struct IdRow { id: i64 }
+
 pub fn open_jobs(target: str, now: i64) -> Vec<str> needs { sql.Db } fails { vessel.err.VError } {
     try {
         sql.query_as<KindRow>(
-            "SELECT kind FROM jobs WHERE target = ? AND state IN ('queued', 'running') AND updated_at > CASE WHEN state = 'queued' OR kind IN ('backup', 'restore', 'build') THEN ? ELSE ? END ORDER BY id",
+            "SELECT kind FROM jobs WHERE target = ? AND kind <> 'task' AND state IN ('queued', 'running') AND updated_at > CASE WHEN state = 'queued' OR kind IN ('backup', 'restore', 'build') THEN ? ELSE ? END ORDER BY id",
             [sql.text(target), sql.int(now - vessel.store.STALE_BACKUP_NS), sql.int(now - vessel.store.STALE_NS)],
         )?.map({ r => r.kind.clone() })
     } catch {

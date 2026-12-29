@@ -173,6 +173,7 @@ priv fn execute_remove(work: vessel.deploy.JobWork, mut log: str, run: (vessel.e
         let ended: vessel.exec.RunResult = vessel.lifecycle.stop_containers(work.clone(), run)
         if !ended.ok { fail vessel.err.VError.Execution { message: "it does not stop: ${vessel.deploy.step_line(ended)}" } }
     }
+    vessel.task.end_all(vessel.deploy.job_target(work.server.clone(), work.project.clone(), work.environment.clone(), work.workload.clone()), run)
     let res: vessel.exec.RunResult = vessel.preview.drop_containers(work.clone(), run)
     if !res.ok { fail vessel.err.VError.Execution { message: "cannot remove the containers: ${vessel.deploy.step_line(res)}" } }
     log = "${log}containers: removed\n"

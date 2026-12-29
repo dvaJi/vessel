@@ -1,0 +1,77 @@
+// Schedules, commands in containers of their own, and what a terminal hands over.
+namespace vessel.task_tests;
+
+/// 2026-01-01 00:00 UTC, a Thursday, in minutes.
+const NEW_YEAR: i64 = 29_453_760i64
+
+test "a schedule names the minutes that cron would" {
+    assert vessel.task.names("* * * * *", NEW_YEAR + 17i64)
+    assert vessel.task.names("0 3 * * *", NEW_YEAR + 180i64)
+    assert !vessel.task.names("0 3 * * *", NEW_YEAR + 181i64)
+    assert vessel.task.names("*/15 * * * *", NEW_YEAR + 45i64)
+    assert !vessel.task.names("*/15 * * * *", NEW_YEAR + 46i64)
+    assert vessel.task.names("5,10-12 0 * * *", NEW_YEAR + 11i64)
+    assert !vessel.task.names("5,10-12 0 * * *", NEW_YEAR + 9i64)
+    assert vessel.task.names("0 0 1 1 *", NEW_YEAR)
+    assert !vessel.task.names("0 0 1 1 *", NEW_YEAR + 1440i64)
+    // Thursday, and Sunday by both of its numbers.
+    assert vessel.task.names("0 0 * * 4", NEW_YEAR)
+    assert vessel.task.names("0 0 * * 0", NEW_YEAR + 3i64 * 1440i64)
+    assert vessel.task.names("0 0 * * 7", NEW_YEAR + 3i64 * 1440i64)
+    assert !vessel.task.names("0 0 * * 1-5", NEW_YEAR + 3i64 * 1440i64)
+    // With a day of the month and a weekday, one of them is enough.
+    assert vessel.task.names("0 0 13 * 4", NEW_YEAR)
+    assert vessel.task.names("0 0 2 * 4", NEW_YEAR + 1440i64)
+    assert !vessel.task.names("0 0 13 * 4", NEW_YEAR + 1440i64)
+    // The leap day of 2028: 789 days after the first of January 2026.
+    assert vessel.task.names("0 0 29 2 *", NEW_YEAR + 789i64 * 1440i64)
+}
+
+test "a wrong schedule is found out before it is applied" {
+    for good in ["* * * * *", "0 3 * * 1-5", "5/10 * * * *", "0 0 1,15 * *"] { assert vessel.task.valid_schedule(good) }
+    for bad in ["", "daily", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "*/0 * * * *", "5-1 * * * *", "a * * * *", "1,,2 * * * *", "-1 * * * *"] { assert !vessel.task.valid_schedule(bad) }
+    let w = vessel.model.WorkloadSpec { name: "web", tasks: [vessel.model.TaskSpec { name: "a", schedule: "0 3 * * *", command: ["x"] }, vessel.model.TaskSpec { name: "a", schedule: "no", command: [], timeout: 90_000u64 }] }
+    assert vessel.task.issues(w).len() == 4u64
+}
+
+test "the container of a command does not count as one of the app" {
+    let rel = vessel.store.ReleaseRow { id: 3i64, server: "box", project: "shop", environment: "staging", workload: "web", image: "x", config_hash: "", compose_path: "/r/3/compose.yaml", state: "active", created_at: 0i64, prev_release: 0i64, listen_port: 0i64, upstream_port: 0i64, host: "" }
+    let words: Vec<str> = vessel.task.run_spec(rel, 41i64, ["sh", "-c", "echo; id"], ["VESSEL_SECRET_T=hidden"], 60u64).argv.clone()
+    let line: str = std.text.join(words.clone(), " ")
+    assert line.contains("--name vessel-task-shop-staging-web-41")
+    assert line.contains("-l vessel.workload= ")
+    assert !line.contains("hidden")
+    assert words[words.len() - 1u64] == "echo; id"
+}
+
+test "following a log leaves out the line that is known" {
+    let text: str = "2026-01-02T03:04:05.1Z one\n2026-01-02T03:04:06.2Z two\n"
+    assert vessel.runtime.after(text, "2026-01-02T03:04:05.1Z") == "2026-01-02T03:04:06.2Z two\n"
+    assert vessel.runtime.after(text, "") == text
+    assert vessel.client.last_time(text) == "2026-01-02T03:04:06.2Z"
+    assert !vessel.runtime.valid_time("--tail")
+    assert !vessel.runtime.valid_time("2026-01-02T03:04:05Z; id")
+}
+
+test "what a terminal hands over survives any bytes" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..256u64 { b.push_byte(i.to_u8()) }
+    assert vessel.terminal.decoded(vessel.terminal.encoded(b.clone()))?.view_of() == b.view_of()
+    assert vessel.terminal.decoded("")?.len() == 0u64
+}
+
+test "only the owner reaches a terminal, and roles count" {
+    provide { std.sys.Clock.Test, std.sys.Net.Live, std.sys.Unix.Live, sql.sqlite.Memory } {
+        vessel.store.init_schema()?
+        let t = vessel.terminal.Sessions { all: [vessel.terminal.Session { id: 1i64, owner: "ann", container: "c", exec: "e", pid: "7", fd: -1i32, asked: 0i64 }], last: 1i64 }
+        let other: str = try { let _ = vessel.terminal.typed(mut t, vessel.terminal.TypeRequest { id: 1i64 }, vessel.rpc.Identity { name: "bob", role: "administrator" }, { _ => vessel.exec.RunResult {} })?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+        assert other == "not_found"
+        let roles: Vec<(str, str, str)> = [("observer", "staging", "forbidden"), ("deployment_agent", "production", "forbidden"), ("production_ci", "production", "forbidden"), ("deployment_agent", "staging", "not_found"), ("administrator", "production", "not_found")]
+        for (role, environment, want) in roles {
+            let got: str = try { let _ = vessel.terminal.open(mut t, vessel.terminal.OpenRequest { server: "box", project: "shop", environment: environment.clone(), workload: "web" }, vessel.rpc.Identity { name: "bob", role: role.clone() }, { _ => vessel.exec.RunResult {} })?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+            assert got == want
+            let ran: str = try { let _ = vessel.task.prepare(vessel.task.RunRequest { server: "box", project: "shop", environment: environment.clone(), workload: "web", command: ["id"] }, "bob", role.clone())?; "" } catch { e => vessel.err.detail(e.clone()).code.clone() }
+            assert ran == want
+        }
+    }
+}

@@ -105,7 +105,7 @@ pub fn derive(w: vessel.model.WorkloadSpec, p: vessel.preview.store.PreviewRow) 
     vessel.model.WorkloadSpec {
         name: p.name.clone(), port: w.port, host_port: w.git.previews.port, readiness: w.readiness.clone(), readiness_timeout: w.readiness_timeout,
         memory: if w.git.previews.memory.len() > 0u64 { w.git.previews.memory.clone() } else if w.memory.len() > 0u64 { w.memory.clone() } else { "512m" },
-        routes: [vessel.model.RouteSpec { host: p.host.clone(), exposure: p.exposure.clone() }], command: w.command.clone(), git,
+        routes: [vessel.model.RouteSpec { host: p.host.clone(), exposure: p.exposure.clone() }], command: w.command.clone(), release_command: w.release_command.clone(), git,
     }
 }
 

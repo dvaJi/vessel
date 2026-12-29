@@ -34,7 +34,7 @@ pub struct Place {
 }
 
 @derive(std.Json, std.Eq, std.Show)
-struct LogsQuery { server: str, project: str, environment: str, workload: str, lines: i64 }
+struct LogsQuery { server: str, project: str, environment: str, workload: str, lines: i64, since: str }
 
 /// What the commands need from the command line.
 pub struct Wish {
@@ -49,6 +49,10 @@ pub struct Wish {
     pub dry_run: bool = false,
     pub no_cache: bool = false,
     pub delete_data: bool = false,
+    /// Goes on with `logs` until somebody ends it.
+    pub follow: bool = false,
+    /// Everything after `--`.
+    pub rest: Vec<str> = [],
     /// Read from --file or --inventory, for `up`.
     pub manifest: str = "",
     pub inventory: str = "",
@@ -59,7 +63,7 @@ pub struct Wish {
 /// Whether a command is for a server that somebody logged in to. Those that existed before keep their old
 /// meaning with --db or --server, or without a login; `short` says that neither is so.
 pub fn takes(cmd: str, short: bool) -> bool {
-    let own: Vec<str> = ["login", "logins", "logout", "use", "ps", "up", "env", "jobs", "whoami", "restart"]
+    let own: Vec<str> = ["login", "logins", "logout", "use", "ps", "up", "env", "jobs", "whoami", "restart", "run", "tasks", "terminal"]
     let shared: Vec<str> = ["deploy", "build", "rollback", "stop", "start", "remove", "logs", "history", "usage"]
     own.contains(cmd.clone()) || (short && shared.contains(cmd.clone()))
 }
@@ -128,7 +132,7 @@ pub fn ssh_reply(l: vessel.client.Login, r: vessel.exec.RunResult) -> Result<str
 
 // ---- asking
 
-priv fn call<T: std.Json>(op: str, payload: str, ask: (str) -> Result<str, vessel.err.VError>) -> T fails { vessel.err.VError } {
+pub fn call<T: std.Json>(op: str, payload: str, ask: (str) -> Result<str, vessel.err.VError>) -> T fails { vessel.err.VError } {
     let line: str = match ask(std.json.encode(vessel.rpc.Request { id: "cli", op: op.clone(), payload: payload.clone() })) { Result.Ok(l) => l, Result.Err(e) => fail e }
     let r: vessel.rpc.Response = match vessel.model.decode_json<vessel.rpc.Response>(line) { Result.Ok(v) => v, Result.Err(_) => fail vessel.err.VError.Execution { message: "the server gave an answer that this version does not understand" } }
     if !r.ok {
@@ -176,7 +180,7 @@ pub fn pick(name: str, project: str, environment: str, all: Vec<vessel.store.Pla
     found[0].clone()
 }
 
-priv fn one(w: vessel.client.Wish, i: u64, ask: (str) -> Result<str, vessel.err.VError>) -> vessel.client.Place fails { vessel.err.VError } {
+pub fn one(w: vessel.client.Wish, i: u64, ask: (str) -> Result<str, vessel.err.VError>) -> vessel.client.Place fails { vessel.err.VError } {
     vessel.client.pick(w.words.get_cloned(i) ?? "", w.project.clone(), w.environment.clone(), vessel.client.call<vessel.rpc.PlacementsResult>("placements.list", "", ask)?.placements.clone())?
 }
 
@@ -214,12 +218,14 @@ priv fn follow(job: vessel.store.JobRow, w: vessel.client.Wish, ask: (str) -> Re
     let now: vessel.store.JobRow = job.clone()
     let stage: str = ""
     while now.state == "queued" || now.state == "running" {
-        if now.stage != stage && !w.json { say("  ${now.stage}") }
+        if now.stage != stage && !w.json && now.kind != vessel.task.JOB { say("  ${now.stage}") }
         stage = now.stage.clone()
         std.sys.Clock.sleep(std.time.millis(POLL_MS))
         now = vessel.client.call<vessel.store.JobRow>("job.get", "{\"id\":${job.id}}", ask)?
     }
     if w.json { say(std.json.encode(now.clone())); return now.state == "done" }
+    // What a command wrote is what somebody ran it for.
+    if now.kind == vessel.task.JOB && now.state == "done" { if now.output.trim_end().len() > 0u64 { say(now.output.trim_end()) }; return true }
     if now.state == "done" { say("${now.kind} of ${now.target}: done"); return true }
     say(now.output.trim())
     say("${now.kind} of ${now.target}: ${now.state} at '${now.stage}' (job ${now.id})")
@@ -322,6 +328,44 @@ priv fn env(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>,
     for n in r.redeploy_needed { if n.workload == p.workload { say("the app gets it with the next deploy: vessel deploy ${p.project}/${p.workload}@${p.environment}") } }
 }
 
+/// The time in front of the last line of a log.
+pub fn last_time(text: str) -> str {
+    let out: str = ""
+    for line in text.split("\n") { let t: str = line.split(" ").get_cloned(0u64) ?? ""; if vessel.runtime.valid_time(t.clone()) { out = t } }
+    out
+}
+
+/// The log, and with `follow` everything that comes after it, until the person ends the command.
+priv fn logs(p: vessel.client.Place, w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>, say: (str) -> ()) needs { std.sys.Clock } fails { vessel.err.VError } {
+    let q = LogsQuery { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), lines: w.lines, since: "" }
+    let first = vessel.client.call<vessel.runtime.AppLogs>("app.logs", std.json.encode(q.clone()), ask)?
+    if w.json { say(std.json.encode(first)); return }
+    if first.text.trim_end().len() > 0u64 { say(first.text.trim_end()) }
+    if !w.follow { return }
+    q.since = vessel.client.last_time(first.text.clone())
+    q.lines = vessel.runtime.MAX_LINES
+    let release: i64 = first.release
+    let failed: u64 = 0u64
+    while true {
+        std.sys.Clock.sleep(std.time.millis(1000i64))
+        let next: Result<vessel.runtime.AppLogs, vessel.err.VError> = try { Result.Ok(vessel.client.call<vessel.runtime.AppLogs>("app.logs", std.json.encode(q.clone()), ask)?) } catch { e => Result.Err(e) }
+        match next {
+            Result.Ok(l) => {
+                failed = 0u64
+                if l.release != release { say("--- release #${l.release} runs now"); release = l.release }
+                let text: str = l.text.trim_end().clone()
+                if text.len() == 0u64 { continue }
+                if text.split("\n").len().to_i64() >= vessel.runtime.MAX_LINES { say("--- too much at once; some lines are missing here") }
+                say(text.clone())
+                let at: str = vessel.client.last_time(text)
+                if at.len() > 0u64 { q.since = at }
+            }
+            // A deploy replaces the container, and a connection can break.
+            Result.Err(e) => { failed = failed + 1u64; if failed >= 10u64 || !(e is vessel.err.VError.Execution { .. }) { fail e } }
+        }
+    }
+}
+
 /// Plans, applies and deploys what a manifest says. An app that is like that already is left alone.
 priv fn up(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VError>, say: (str) -> ()) -> bool needs { std.sys.Clock } fails { vessel.err.VError } {
     let m: vessel.model.Manifest = match vessel.model.decode_json<vessel.model.Manifest>(w.manifest.clone()) { Result.Ok(v) => v, Result.Err(e) => fail e }
@@ -415,10 +459,21 @@ pub fn command(w: vessel.client.Wish, ask: (str) -> Result<str, vessel.err.VErro
         let req = vessel.lifecycle.RemoveRequest { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), delete_data: w.delete_data }
         return vessel.client.follow(vessel.client.call<vessel.store.JobRow>("app.remove", std.json.encode(req), ask)?, w, ask, say)?
     }
-    if cmd == "logs" {
-        let l = vessel.client.call<vessel.runtime.AppLogs>("app.logs", std.json.encode(LogsQuery { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), lines: w.lines }), ask)?
-        say(if w.json { std.json.encode(l) } else { l.text.trim_end().clone() })
+    if cmd == "logs" { vessel.client.logs(p, w, ask, say)?; return true }
+    if cmd == "tasks" {
+        let tasks = vessel.client.call<vessel.runtime.AppInfo>("app.get", std.json.encode(p.clone()), ask)?.spec.tasks.clone()
+        if w.json { say(std.json.encode(tasks)); return true }
+        let rows: Vec<Vec<str>> = [["TASK", "SCHEDULE (UTC)", "COMMAND"]]
+        for t in tasks { rows.push([t.name.clone(), t.schedule.clone(), std.text.join(t.command.clone(), " ")]) }
+        say(if rows.len() == 1u64 { "${named} has no tasks" } else { vessel.client.table(rows) })
         return true
+    }
+    if cmd == "run" {
+        let words: Vec<str> = w.rest.clone()
+        let task: str = w.words.get_cloned(2u64) ?? ""
+        if (task.len() > 0u64) == (words.len() > 0u64) { fail vessel.err.VError.BadRequest { message: "usage: vessel run APP TASK | vessel run APP -- COMMAND..." } }
+        let req = vessel.task.RunRequest { server: p.server.clone(), project: p.project.clone(), environment: p.environment.clone(), workload: p.workload.clone(), task, command: words }
+        return vessel.client.follow(vessel.client.call<vessel.store.JobRow>("app.run", std.json.encode(req), ask)?, w, ask, say)?
     }
     let releases = vessel.client.history(p.clone(), ask)?
     let now: i64 = vessel.client.call<vessel.runtime.AppInfo>("app.get", std.json.encode(p.clone()), ask)?.placement.active_release

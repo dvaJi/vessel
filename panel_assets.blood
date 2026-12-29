@@ -400,7 +400,7 @@ const pages = {
       table(['Release', 'State', 'Image', 'Made', ''], releases.map((r) => ['#' + r.id, state(r.state), el('code', { title: r.image }, image(r.image)), when(r.created_at),
         changes && r.id !== info.placement.active_release && r.state !== 'failed' && r.state !== 'pending' && active ? button('Roll back', () => rollback(a, r)) : null]), 'Nothing was deployed yet.'),
       pull ? [section('Variables and secrets'), p('muted', 'All previews of an app share theirs. They are on the page of the app, under its previews.')] : values(a, vars, git, 'Variables and secrets'),
-      changes ? [section('Output of the app'), logs(a, active)] : null,
+      changes ? [section('Output of the app'), logs(a, active), preview ? null : tasks(a, info.spec.tasks || [], active), active && !stopped ? terminal(a) : null] : null,
     ];
   },
 
@@ -852,22 +852,120 @@ function unset(a, s) {
     saved(await call(a.on, 'settings.unset', { ...scoped(a, s.build ? BUILD : s.workload), names: [s.name] })));
 }
 
+// Lines that come after the ones on screen, until the reader leaves the page or presses Stop.
 function logs(a, active) {
   if (!active) return p('muted', 'There is no running release.');
-  const box = el('div');
-  const load = button('Show the last 200 lines', async () => {
-    load.disabled = true;
-    held = true;
-    try {
-      const r = await call(a.on, 'app.logs', { ...place(a), lines: 200 });
-      const text = el('pre', { tabIndex: 0 }, r.text || 'The app wrote nothing.');
-      box.replaceChildren(text);
-      text.scrollTop = text.scrollHeight;
-      load.textContent = 'Refresh';
-    } catch (e) { box.replaceChildren(p('note warn', e.message)); }
-    load.disabled = false;
+  const text = el('pre', { className: 'log', tabIndex: 0, hidden: true });
+  const note = p('note warn');
+  note.hidden = true;
+  let since = '', on = false, release = 0;
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const read = async (lines) => {
+    const r = await call(a.on, 'app.logs', { ...place(a), lines, since });
+    const down = text.scrollHeight - text.scrollTop - text.clientHeight < 40;
+    if (release && r.release !== release) text.append('--- release #' + r.release + ' runs now\n');
+    release = r.release;
+    if (r.text) {
+      text.append(r.text.endsWith('\n') ? r.text : r.text + '\n');
+      const times = r.text.split('\n').map((l) => l.split(' ')[0]).filter((t) => /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(t));
+      if (times.length) since = times[times.length - 1];
+      // A page that is open all day must not grow without end.
+      if (text.textContent.length > 600000) text.textContent = text.textContent.slice(-400000).replace(/^.*\n/, '');
+      if (down) text.scrollTop = text.scrollHeight;
+    } else if (!text.textContent) text.append('The app wrote nothing so far.\n');
+  };
+  const go = button('Show the log', async () => {
+    if (on) { on = false; go.textContent = 'Go on'; return; }
+    on = held = true;
+    go.textContent = 'Stop';
+    text.hidden = false;
+    let lines = since ? 500 : 200;
+    while (on && document.contains(text)) {
+      try { await read(lines); lines = 500; note.hidden = true; } catch (e) {
+        if (e.code === 'signed_out') { on = false; lost(e); return; }
+        note.textContent = e.message;
+        note.hidden = false;
+        if (e.code === 'forbidden' || e.code === 'not_found') { on = false; go.textContent = 'Show the log'; return; }
+      }
+      await pause(document.hidden ? 5000 : 1500);
+    }
   });
-  return [box, el('p', null, load)];
+  return [text, note, el('p', null, go)];
+}
+
+function tasks(a, list, active) {
+  const run = (heading, kids, payload) => ask(heading, [kids, confirmField(a.environment, a.workload)], 'Run', async (v) => {
+    const j = await call(a.on, 'app.run', { ...place(a), ...payload(v) }, v.confirm);
+    follow(a.on, j.id);
+  });
+  return [section('Tasks'),
+    table(['Task', 'Schedule (UTC)', 'Command', ''], list.map((t) => [t.name, code(t.schedule), code(t.command.join(' ')),
+      active ? button('Run now', () => run('Run ' + t.name + '?', p('', 'It runs in a container of its own, next to the app.'), () => ({ task: t.name }))) : null]), 'Commands that run on a schedule are part of the manifest of an app, as “tasks”.'),
+    active ? el('p', null, button('Run a command', () => run('Run a command', field('command', 'Command', { className: 'code', required: true, placeholder: 'npm run migrate' }, 'Runs once with sh, in a container of its own with the variables, secrets and volume of the app.'),
+      (v) => ({ command: ['sh', '-c', v.command] })))) : null];
+}
+
+// A shell in the running container. Shows text only: programs that draw the whole screen need `vessel terminal`.
+function terminal(a) {
+  const box = el('div');
+  const plain = (s) => s.replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '').replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '').replace(/\x1b[()][A-Z0-9]|\x1b[=>78MDEHc]/g, '');
+  const start = async (confirm) => {
+    const t = await call(a.on, 'terminal.open', { ...place(a), rows: 30, cols: 120, plain: true }, confirm);
+    const text = el('pre', { className: 'log', tabIndex: 0 });
+    const line = el('input', { className: 'code', autocomplete: 'off', spellcheck: false, ariaLabel: 'Command' });
+    const decoder = new TextDecoder();
+    let waiting = '', ended = false, wake = null, row = '', left = 0;
+    // Carriage return and backspace go back in the last line; everything else is added.
+    const show = (s) => {
+      let done = '';
+      for (const c of s) {
+        if (c === '\n') { done += row + '\n'; row = ''; left = 0; }
+        else if (c === '\r') left = 0;
+        else if (c === '\b') left = Math.max(0, left - 1);
+        else if (c >= ' ' || c === '\t') { row = row.slice(0, left) + c + row.slice(left + 1); left++; }
+      }
+      const kept = text.textContent.slice(0, text.dataset.whole || 0) + done;
+      const whole = kept.length > 400000 ? kept.slice(-300000) : kept;
+      text.dataset.whole = whole.length;
+      text.textContent = whole + row;
+      text.scrollTop = text.scrollHeight;
+    };
+    const send = (s) => { waiting += s; if (wake) wake(); };
+    const f = el('form', { className: 'row' }, line, el('button', { className: 'main' }, 'Send'), button('Ctrl+C', () => send('\x03')), button('Close', () => { ended = true; if (wake) wake(); }));
+    f.onsubmit = (e) => { e.preventDefault(); send(line.value + '\n'); line.value = ''; };
+    box.replaceChildren(text, f);
+    held = true;
+    line.focus();
+    const add = (output) => {
+      const bytes = Uint8Array.from(atob(output), (c) => c.charCodeAt(0));
+      if (bytes.length) show(plain(decoder.decode(bytes, { stream: true })));
+      return bytes.length;
+    };
+    add(t.output);
+    let quiet = 0;
+    while (!ended && document.contains(text)) {
+      const now = waiting.slice(0, 8000);
+      waiting = waiting.slice(now.length);
+      try {
+        const r = await call(a.on, 'terminal.type', { id: t.id, input: btoa(String.fromCharCode(...new TextEncoder().encode(now))) });
+        quiet = add(r.output) || now ? 0 : quiet + 1;
+        if (r.ended) { ended = true; box.replaceChildren(text, p('muted', 'The shell ended.'), again('Open another')); return; }
+      } catch (e) {
+        if (e.code === 'signed_out') { lost(e); return; }
+        box.replaceChildren(text, p('note warn', e.message), again('Open another'));
+        return;
+      }
+      if (!waiting) await new Promise((r) => { wake = r; setTimeout(r, quiet < 20 ? 150 : 1000); });
+      wake = null;
+    }
+    call(a.on, 'terminal.type', { id: t.id, close: true }).catch(() => {});
+    box.replaceChildren(again('Open a terminal'));
+  };
+  const again = (text) => el('p', null, button(text, () => ask('Open a terminal in ' + a.workload, [
+    p('', 'You get a shell inside the running container. What you change there is gone with the next deploy, except in its volume. It is written down that you opened it.'),
+    confirmField(a.environment, a.workload)], 'Open', async (v) => { const c = v.confirm; close(); try { await start(c); } catch (e) { box.replaceChildren(p('note warn', e.message), again('Try again')); } })));
+  box.append(again('Open a terminal'));
+  return [section('Terminal'), box];
 }
 
 // ---- new app: manifest -> plan -> apply -> secrets -> deploy

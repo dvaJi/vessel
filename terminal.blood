@@ -1,0 +1,228 @@
+// vessel.terminal - a shell in the container of an app, for as long as somebody asks for more of it.
+//
+// Docker holds the terminal. The daemon holds the connection to it, and every request takes what was written since
+// the one before and hands over what was typed. So a terminal goes through the same single requests as everything
+// else, over SSH and through the panel, and needs no connection of its own.
+namespace vessel.terminal;
+
+const DOCKER: str = "/var/run/docker.sock"
+const SHORT_NS: u64 = 15_000_000_000u64
+const MOST: u64 = 10u64
+/// Nobody asked for so long: the browser or the computer is gone.
+const GONE_NS: i64 = 60_000_000_000i64
+const READ_BYTES: u64 = 65536u64
+/// Longest input of one request.
+const INPUT_BYTES: u64 = 32768u64
+/// Prints its number inside of the container, by which it is ended, then becomes the best shell there is.
+const START: str = r#"echo "$$"; if command -v bash >/dev/null 2>&1; then exec bash; fi; exec sh"#
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OpenRequest {
+    pub server: str,
+    pub project: str,
+    pub environment: str = "production",
+    pub workload: str,
+    pub rows: i64 = 30i64,
+    pub cols: i64 = 100i64,
+    /// For a reader that only shows text: no colours, no moving around.
+    pub plain: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Opened {
+    pub id: i64,
+    /// What the shell wrote so far, such as its prompt. Base64.
+    pub output: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TypeRequest {
+    pub id: i64,
+    /// Base64, as a key can be any bytes.
+    pub input: str = "",
+    /// New size of the window; 0 leaves it.
+    pub rows: i64 = 0i64,
+    pub cols: i64 = 0i64,
+    pub close: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Written {
+    /// Base64, as it may end in the middle of a letter.
+    pub output: str = "",
+    pub ended: bool = false,
+}
+
+pub struct Session {
+    pub id: i64,
+    pub owner: str,
+    pub container: str,
+    pub exec: str,
+    /// Of the shell, inside of the container.
+    pub pid: str,
+    pub fd: i32,
+    pub asked: i64,
+}
+
+pub struct Sessions {
+    pub all: Vec<vessel.terminal.Session> = [],
+    pub last: i64 = 0i64,
+}
+
+@derive(std.Json)
+struct Made { Id: str = "", message: str = "" }
+
+@derive(std.Json)
+struct Create { AttachStdin: bool, AttachStdout: bool, AttachStderr: bool, Tty: bool, ConsoleSize: Vec<i64>, Env: Vec<str>, Cmd: Vec<str> }
+
+pub fn encoded(b: std.bytes.Bytes) -> str { std.enc.base64_str(b.view_of(), std.enc.Base64.Standard) }
+
+pub fn decoded(s: str) -> std.bytes.Bytes fails { vessel.err.VError } {
+    try { std.bytes.Bytes.from_vec(std.enc.base64_decode_vec(std.bytes.of_str(s), std.enc.Base64.Standard)?) } catch { _ => fail vessel.err.VError.BadRequest { message: "that is not base64" } }
+}
+
+pub fn owns(op: str) -> bool { op == "terminal.open" || op == "terminal.type" }
+
+priv fn size_ok(n: i64) -> bool { n >= 1i64 && n <= 1000i64 }
+
+priv fn close_fd(raw: i32) needs { std.sys.Net } { let f = std.os.from_raw(raw); std.sys.Net.close_quiet(move f) }
+
+/// Ends the shell too: Docker lets it run on when only the connection ends.
+priv fn finish(s: vessel.terminal.Session, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { std.sys.Net } {
+    vessel.terminal.close_fd(s.fd)
+    if s.pid.len() > 0u64 { let _ = run(vessel.exec.RunSpec { argv: ["docker", "exec", "-d", s.container.clone(), "sh", "-c", "kill -HUP $1; sleep 2; kill -KILL $1", "sh", s.pid.clone()], timeout_ns: SHORT_NS }) }
+}
+
+/// Ends the terminals that nobody asks for any more.
+pub fn sweep(mut t: vessel.terminal.Sessions, now: i64, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) needs { std.sys.Net } {
+    let left: Vec<vessel.terminal.Session> = []
+    for s in t.all { if now - s.asked > GONE_NS { vessel.terminal.finish(s.clone(), run) } else { left.push(s.clone()) } }
+    t.all = left
+}
+
+/// What waits on the connection, and whether it ended.
+priv fn take(raw: i32) -> (std.bytes.Bytes, bool) needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let ended: bool = false
+    let more: bool = true
+    while more && got.len() < READ_BYTES {
+        more = try { let n: u64 = std.sys.Net.recv_upto(f, mut got, READ_BYTES - got.len())?; ended = n == 0u64; n > 0u64 } catch { e => { ended = !(e.kind is .WouldBlock); false } }
+    }
+    let _ = std.os.into_raw(move f)
+    (got, ended)
+}
+
+/// Sends all of it, or gives up after a second when the shell does not read.
+priv fn give(raw: i32, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let f = std.os.from_raw(raw)
+    let at: u64 = 0u64
+    let tries: u64 = 0u64
+    while at < bytes.len() && tries < 50u64 {
+        let n: i64 = try { std.sys.Net.send_from(f, bytes, at)?.to_i64() } catch { e => if e.kind is .WouldBlock { 0i64 } else { -1i64 } }
+        if n < 0i64 { tries = 50u64 } else if n == 0i64 { tries = tries + 1u64; std.sys.Clock.sleep(std.time.millis(20i64)) } else { at = at + n.to_u64() }
+    }
+    let _ = std.os.into_raw(move f)
+    at == bytes.len()
+}
+
+/// Where `what` begins in `b`, or its length.
+priv fn find(b: std.bytes.Bytes, what: str) -> u64 {
+    let i: u64 = 0u64
+    while i + what.len() <= b.len() {
+        let j: u64 = 0u64
+        while j < what.len() && b.view_of()[i + j] == what.byte(j) { j = j + 1u64 }
+        if j == what.len() { return i }
+        i = i + 1u64
+    }
+    b.len()
+}
+
+pub fn open(mut t: vessel.terminal.Sessions, q: vessel.terminal.OpenRequest, who: vessel.rpc.Identity, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.terminal.Opened needs { sql.Db, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    if !vessel.policy.allowed(who.role.clone(), "app.run") || !vessel.policy.env_allowed(who.role.clone(), "app.run", q.environment.clone()) { fail vessel.err.VError.Forbidden { message: "role '${who.role}' cannot open a terminal in '${q.environment}'" } }
+    if !vessel.terminal.size_ok(q.rows) || !vessel.terminal.size_ok(q.cols) { fail vessel.err.VError.BadRequest { message: "rows and cols must be 1..1000" } }
+    if vessel.store.get_placement(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone())? is Option.None { fail vessel.err.VError.NotFound { what: "app '${q.workload}' in '${q.server}/${q.project}/${q.environment}'" } }
+    if t.all.len() >= MOST { fail vessel.err.VError.Conflict { message: "${MOST} terminals are open on this server already; close one" } }
+    let container: str = ""
+    for c in vessel.runtime.containers(q.project.clone(), q.environment.clone(), q.workload.clone(), run) { if c.state == "running" { container = c.name.clone() } }
+    if container.len() == 0u64 { fail vessel.err.VError.Conflict { message: "'${q.workload}' has no container that runs" } }
+
+    let body: str = std.json.encode(Create {
+        AttachStdin: true, AttachStdout: true, AttachStderr: true, Tty: true, ConsoleSize: [q.rows, q.cols],
+        // A shell that is left open ends by itself after half an hour, also when the daemon was restarted.
+        Env: [if q.plain { "TERM=dumb" } else { "TERM=xterm-256color" }, "TMOUT=1800"], Cmd: ["/bin/sh", "-c", START.clone()],
+    })
+    let made = run(vessel.exec.RunSpec { argv: ["curl", "-sS", "--max-time", "10", "--unix-socket", DOCKER.clone(), "-H", "Content-Type: application/json", "--data-binary", body, "http://docker/containers/${container}/exec"], timeout_ns: SHORT_NS })
+    let id: str = match vessel.model.decode_json<Made>(made.stdout.clone()) { Result.Ok(m) => m.Id.clone(), Result.Err(_) => "" }
+    if id.len() == 0u64 { fail vessel.err.VError.Execution { message: "Docker does not open a terminal: ${vessel.deploy.clip(if made.stdout.len() > 0u64 { made.stdout.trim().clone() } else { made.stderr.trim().clone() }, 300u64)}" } }
+
+    let raw: i32 = try { let f = std.sys.Unix.connect(DOCKER.clone())?; std.os.into_raw(move f) } catch { _ => fail vessel.err.VError.Execution { message: "Docker does not answer on ${DOCKER}" } }
+    let start: str = "{\"Detach\":false,\"Tty\":true,\"ConsoleSize\":[${q.rows},${q.cols}]}"
+    let f = std.os.from_raw(raw)
+    let _ = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { _ => false }
+    let _ = std.os.into_raw(move f)
+    let ask: std.bytes.Bytes = std.bytes.Bytes.new()
+    ask.push_str("POST /exec/${id}/start HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: ${start.len()}\r\n\r\n${start}")
+    let _ = vessel.terminal.give(raw, ask)
+
+    // The answer of Docker, then the number that START prints.
+    let seen: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pid: str = ""
+    let ended: bool = false
+    let tries: u64 = 0u64
+    while pid.len() == 0u64 && !ended && tries < 250u64 {
+        let (part, over) = vessel.terminal.take(raw)
+        ended = over
+        seen.push_bytes(part.view_of())
+        let head: u64 = vessel.terminal.find(seen.clone(), "\r\n\r\n")
+        if head < seen.len() {
+            let text: str = std.text.from_utf8_lossy(seen.view_of())
+            let after: Vec<str> = vessel.settings.slice(text.clone(), head + 4u64, text.len()).split("\r\n")
+            if after.len() > 1u64 { pid = after[0].trim().clone(); rest.push_str(vessel.settings.slice(text.clone(), head + 4u64 + after[0].len() + 2u64, text.len())) }
+        }
+        if pid.len() == 0u64 { tries = tries + 1u64; std.sys.Clock.sleep(std.time.millis(20i64)) }
+    }
+    let number: bool = try { std.num.parse_i64(pid.clone())? > 0i64 } catch { _ => false }
+    if !number {
+        vessel.terminal.close_fd(raw)
+        fail vessel.err.VError.Unsupported { message: "the container of '${q.workload}' has no shell" }
+    }
+    t.last = t.last + 1i64
+    let now: i64 = vessel.store.now_ns()
+    t.all.push(Session { id: t.last, owner: who.name.clone(), container: container.clone(), exec: id, pid, fd: raw, asked: now })
+    vessel.store.insert_event(now, who.name.clone(), who.role.clone(), "terminal", vessel.deploy.job_target(q.server.clone(), q.project.clone(), q.environment.clone(), q.workload.clone()), "ok", container)?
+    Opened { id: t.last, output: vessel.terminal.encoded(rest) }
+}
+
+pub fn typed(mut t: vessel.terminal.Sessions, q: vessel.terminal.TypeRequest, who: vessel.rpc.Identity, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.terminal.Written needs { std.sys.Net, std.sys.Clock } fails { vessel.err.VError } {
+    let at: u64 = 0u64
+    // Somebody else's looks the same as none.
+    while at < t.all.len() && (t.all[at].id != q.id || t.all[at].owner != who.name) { at = at + 1u64 }
+    if at == t.all.len() { fail vessel.err.VError.NotFound { what: "terminal ${q.id}; it may have been closed because nobody used it" } }
+    let s = t.all[at].clone()
+    let input: std.bytes.Bytes = vessel.terminal.decoded(q.input.clone())?
+    if input.len() > INPUT_BYTES { fail vessel.err.VError.BadRequest { message: "at most ${INPUT_BYTES} bytes at once" } }
+    if vessel.terminal.size_ok(q.rows) && vessel.terminal.size_ok(q.cols) { let _ = run(vessel.exec.RunSpec { argv: ["curl", "-sS", "--max-time", "5", "--unix-socket", DOCKER.clone(), "-X", "POST", "http://docker/exec/${s.exec}/resize?h=${q.rows}&w=${q.cols}"], timeout_ns: SHORT_NS }) }
+    let alive: bool = input.len() == 0u64 || vessel.terminal.give(s.fd, input.clone())
+    // What was typed comes back at once, so that it does not take another request to see it.
+    if input.len() > 0u64 { std.sys.Clock.sleep(std.time.millis(15i64)) }
+    let (out, over) = vessel.terminal.take(s.fd)
+    let ended: bool = over || !alive || q.close
+    if ended {
+        vessel.terminal.finish(s.clone(), run)
+        let left: Vec<vessel.terminal.Session> = []
+        for x in t.all { if x.id != s.id { left.push(x.clone()) } }
+        t.all = left
+    } else { t.all[at].asked = vessel.store.now_ns() }
+    Written { output: vessel.terminal.encoded(out), ended }
+}
+
+/// One request for a terminal.
+pub fn handle(mut t: vessel.terminal.Sessions, peer: vessel.rpc.Identity, req: vessel.rpc.Request, run: (vessel.exec.RunSpec) -> vessel.exec.RunResult) -> vessel.rpc.Response needs { sql.Db, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let outcome: Result<str, vessel.err.VError> = try {
+        let who = match vessel.rpc.acting(peer, req.clone()) { Result.Ok(w) => w, Result.Err(e) => fail e }
+        Result.Ok(if req.op == "terminal.open" { std.json.encode(vessel.terminal.open(mut t, vessel.rpc.payload<vessel.terminal.OpenRequest>(req)?, who, run)?) } else { std.json.encode(vessel.terminal.typed(mut t, vessel.rpc.payload<vessel.terminal.TypeRequest>(req)?, who, run)?) })
+    } catch { e => Result.Err(e) }
+    vessel.rpc.respond(req.id.clone(), outcome)
+}
