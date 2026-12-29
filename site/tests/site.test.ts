@@ -348,7 +348,7 @@ describe("agent-first surfaces", () => {
     const facts = JSON.parse(read(".well-known/vessel.json"));
     expect(facts.schema).toBe("vessel.well-known/v1");
     expect(facts.name).toBe("Vessel");
-    expect(facts.version).toBe("v0.3.0");
+    expect(facts.version).toBe("v0.4.0");
     expect(facts.license).toBe("MIT");
     expect(facts.agent.llmsTxt).toBe("https://vesselops.dev/llms.txt");
     expect(facts.agent.brief).toBe("https://vesselops.dev/agents.md");
@@ -512,7 +512,7 @@ describe("comparison page", () => {
     const table = html.slice(html.indexOf('<table class="versus-table">'), html.indexOf("</table>"));
     const got = [...table.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].slice(1).map((r) => [...r[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)].map((c) => plain(c[1])));
     expect(got).toEqual(wanted);
-    expect([...html.matchAll(/data-dots="(\d+)"/g)].map((m) => Number(m[1]))).toEqual([7.5, 45, 354, 649].map(dotsFor));
+    expect([...html.matchAll(/data-dots="(\d+)"/g)].map((m) => Number(m[1]))).toEqual([32, 45, 354, 649].map(dotsFor));
     expect(html).toContain("Different machines and scripts");
   });
 
